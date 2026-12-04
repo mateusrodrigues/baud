@@ -1,0 +1,23 @@
+[package]
+name = "baud-netsim"
+version = "0.1.0"
+description = "User-space network simulator (delay, jitter, loss, bandwidth, bottleneck buffer) for testing Baud's sync protocol"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+bytes = "1"
+quinn = "0.11"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["full"] }
+
+[[example]]
+name = "sync_bench"
+path = "examples/sync_bench/main.rs"
