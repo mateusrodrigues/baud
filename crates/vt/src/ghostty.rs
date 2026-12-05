@@ -1,0 +1,267 @@
+//! Backend on libghostty-vt 1.0.2, through the `libghostty-vt` bindings.
+//!
+//! OSCs reach the [`Terminal`] trait's handler through the shared
+//! [`OscTap`], like the fallback backend, so both report the same set (every
+//! OSC) and the handler never runs inside an FFI callback, where a panic
+//! would abort the process. libghostty-vt 1.0 also has native hooks for this
+//! (an unknown-sequence callback and a typed OSC 7501 effect); the tests at
+//! the bottom exercise them. See the crate README for the trade-off.
+
+use libghostty_vt::effect::{self, OnPtyWrite};
+use libghostty_vt::error::Error;
+use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::screen::CellWide;
+
+use crate::{
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal, clamp_size,
+};
+
+type Engine = libghostty_vt::Terminal<'static>;
+
+/// Effect handler registered with libghostty-vt.
+#[derive(Default)]
+struct Effects {
+    pty_writer: Option<PtyWriter>,
+}
+
+impl OnPtyWrite for Effects {
+    fn on_pty_write<'t>(&mut self, _terminal: &'t libghostty_vt::Terminal<'_>, data: &'t [u8]) {
+        if let Some(w) = &mut self.pty_writer {
+            w(data);
+        }
+    }
+}
+
+/// [`Terminal`] on libghostty-vt.
+///
+/// Not `Send`: libghostty-vt is not thread-safe.
+pub struct GhosttyTerminal {
+    term: Engine,
+    tap: OscTap,
+    osc_handler: Option<OscHandler>,
+}
+
+impl GhosttyTerminal {
+    fn cell_at(&self, x: u16, y: u16, buf: &mut Vec<char>) -> Cell {
+        let Ok(r) = self
+            .term
+            .grid_ref(Point::Active(Coordinate { x, y: u32::from(y) }))
+        else {
+            return Cell::default();
+        };
+        let width = match r.cell().and_then(|c| c.wide()) {
+            Ok(CellWide::Wide) => 2,
+            Ok(CellWide::SpacerTail) => 0,
+            _ => 1,
+        };
+        if width == 0 {
+            return Cell {
+                text: String::new(),
+                width,
+            };
+        }
+        let mut n = r.graphemes(buf);
+        if let Err(Error::OutOfSpace { .. }) = n {
+            // Grapheme clusters are short; one generous retry is enough.
+            buf.resize(64, '\0');
+            n = r.graphemes(buf);
+        }
+        let n = n.unwrap_or(0);
+        Cell {
+            text: buf[..n].iter().collect(),
+            width,
+        }
+    }
+}
+
+impl Terminal for GhosttyTerminal {
+    fn new(config: Config) -> Self {
+        let size = clamp_size(config.size);
+        let mut term =
+            Engine::new(size.cols, size.rows).expect("libghostty-vt: terminal allocation failed");
+        term.set_scrollback_max_lines(Some(config.scrollback_lines))
+            .expect("libghostty-vt: setting the scrollback limit failed");
+        term.register_effects(Effects::default())
+            .and_then(effect::Effects::with_on_pty_write)
+            .expect("libghostty-vt: registering effects failed");
+        Self {
+            term,
+            tap: OscTap::default(),
+            osc_handler: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let Self {
+            term,
+            tap,
+            osc_handler,
+        } = self;
+        tap.feed(
+            bytes,
+            |chunk| term.vt_write(chunk),
+            |osc| {
+                if let Some(h) = osc_handler {
+                    h(osc);
+                }
+            },
+        );
+    }
+
+    fn resize(&mut self, size: Size) {
+        let size = clamp_size(size);
+        // Pixel sizes only matter for image protocols and size reports; the
+        // client supplies real ones once it has a renderer.
+        let _ = self.term.resize(size.cols, size.rows, 0, 0);
+    }
+
+    fn size(&self) -> Size {
+        Size::new(self.term.cols().unwrap_or(0), self.term.rows().unwrap_or(0))
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            col: self.term.cursor_x().unwrap_or(0),
+            row: self.term.cursor_y().unwrap_or(0),
+            visible: self.term.is_cursor_visible().unwrap_or(true),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        // Cell-by-cell grid refs are the simple, slow path; the render state,
+        // formatter and snapshot APIs are the fast ones for real snapshots.
+        let size = self.size();
+        let mut buf = vec!['\0'; 8];
+        let rows = (0..size.rows)
+            .map(|y| {
+                let cells = (0..size.cols)
+                    .map(|x| self.cell_at(x, y, &mut buf))
+                    .collect();
+                let wrapped = self
+                    .term
+                    .grid_ref(Point::Active(Coordinate {
+                        x: 0,
+                        y: u32::from(y),
+                    }))
+                    .and_then(|r| r.row())
+                    .and_then(|r| r.is_wrapped())
+                    .unwrap_or(false);
+                Row { cells, wrapped }
+            })
+            .collect();
+        Snapshot {
+            size,
+            cursor: self.cursor(),
+            rows,
+        }
+    }
+
+    fn set_osc_handler(&mut self, handler: OscHandler) {
+        self.osc_handler = Some(handler);
+    }
+
+    fn set_pty_writer(&mut self, writer: PtyWriter) {
+        if let Ok(e) = self.term.effect_handler_mut::<Effects>() {
+            e.pty_writer = Some(writer);
+        }
+    }
+}
+
+/// libghostty-vt 1.0's own hooks, used directly: the answer to "does the
+/// engine let us see OSC 7501 and OSC 7577?".
+#[cfg(test)]
+mod native_hooks {
+    use libghostty_vt::effect::{
+        self, OnProgramStatus, OnPtyWrite, OnUnknownSequence, ProgramStatus, ProgramStatusState,
+        UnknownSequence,
+    };
+    use libghostty_vt::osc::Terminator;
+
+    use super::Engine;
+
+    #[derive(Default)]
+    struct Recorder {
+        unknown_oscs: Vec<(Vec<u8>, bool)>,
+        status: Vec<(Option<ProgramStatusState>, Vec<u8>)>,
+        pty: Vec<u8>,
+    }
+
+    impl OnPtyWrite for Recorder {
+        fn on_pty_write<'t>(&mut self, _t: &'t libghostty_vt::Terminal<'_>, data: &'t [u8]) {
+            self.pty.extend_from_slice(data);
+        }
+    }
+
+    impl OnUnknownSequence for Recorder {
+        fn on_unknown_sequence<'t>(
+            &mut self,
+            _t: &'t libghostty_vt::Terminal<'_>,
+            seq: UnknownSequence<'t>,
+        ) {
+            // Record, never panic: a panic here aborts the process.
+            if let UnknownSequence::Osc {
+                content,
+                truncated,
+                terminator,
+                ..
+            } = seq
+            {
+                self.unknown_oscs.push((
+                    content.to_vec(),
+                    terminator == Terminator::Bel && !truncated,
+                ));
+            }
+        }
+    }
+
+    impl OnProgramStatus for Recorder {
+        fn on_program_status<'t>(
+            &mut self,
+            _t: &'t libghostty_vt::Terminal<'_>,
+            report: ProgramStatus<'t>,
+        ) {
+            self.status
+                .push((report.state().ok(), report.message().to_vec()));
+        }
+    }
+
+    fn engine() -> Engine {
+        let mut t = Engine::new(80, 24).unwrap();
+        t.set_unknown_max_bytes(64 * 1024).unwrap();
+        t.register_effects(Recorder::default())
+            .and_then(effect::Effects::with_on_pty_write)
+            .and_then(effect::Effects::with_on_unknown_sequence)
+            .and_then(effect::Effects::with_on_program_status)
+            .unwrap();
+        t
+    }
+
+    #[test]
+    fn osc_7577_reaches_unknown_sequence_callback() {
+        let mut t = engine();
+        t.vt_write(b"\x1b]7577;pid=1:time=2:argv=dmlt:mac=00\x07");
+        // Implemented OSCs (title) are not reported as unknown.
+        t.vt_write(b"\x1b]2;title\x07");
+        let r = t.effect_handler::<Recorder>().unwrap();
+        assert_eq!(
+            r.unknown_oscs,
+            [(b"7577;pid=1:time=2:argv=dmlt:mac=00".to_vec(), true)]
+        );
+    }
+
+    #[test]
+    fn osc_7501_is_implemented_natively() {
+        let mut t = engine();
+        // "QnVpbGRpbmc=" is base64 for "Building".
+        t.vt_write(b"\x1b]7501;state=working:msg=QnVpbGRpbmc=\x1b\\");
+        t.vt_write(b"\x1b]7501;?\x1b\\");
+        let r = t.effect_handler::<Recorder>().unwrap();
+        assert_eq!(
+            r.status,
+            [(Some(ProgramStatusState::Working), b"Building".to_vec())]
+        );
+        // The support query is answered by the engine, not reported as unknown.
+        assert!(r.pty.starts_with(b"\x1b]7501;?:states="), "{:?}", r.pty);
+        assert!(r.unknown_oscs.is_empty());
+    }
+}
