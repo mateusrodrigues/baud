@@ -1,1 +1,4 @@
 /target
+
+# Local offline copies of the design docs (see CLAUDE.md)
+/.claude-docs/

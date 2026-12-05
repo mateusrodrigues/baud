@@ -1,0 +1,61 @@
+# Baud
+
+Open-source (MIT) terminal and multiplexer. A server keeps terminals alive;
+native clients on Linux, macOS, Windows, iOS/iPadOS and Android pick them up.
+
+## Read the design docs first
+
+Before design or architecture work (protocol, server, client core, any UI),
+read the relevant docs. They live on claude.ai, not in this repo:
+
+| Doc | Link | How to read it |
+|---|---|---|
+| Plan (scope, architecture, **Decisions**) | https://claude.ai/artifact/46RYwh1vYH53S7R4RF3wSd | Claude Docs connector (`read`) |
+| Design system | https://claude.ai/artifact/Tx29uLeMXMLfAVuuntBLkE | claude.ai artifacts connector (`list_files`, then `read_file`) |
+| Client designs | https://claude.ai/artifact/PhMyjGAEgLF3JoFfLqWDp9 | claude.ai artifacts connector (`list_files`, then `read_file`) |
+
+- The plan's **Decisions** section is the source of truth for decisions. If
+  code or an issue disagrees with it, flag the conflict instead of picking one.
+  When a decision changes, the plan's Decisions section is updated too.
+- If the connectors aren't available, look in `.claude-docs/` for local copies
+  (gitignored; may be stale). If neither works, say so rather than guess.
+- This repo is public. Don't copy private plan content into code, commits,
+  issues or PRs beyond what the change needs.
+
+## Fixed constraints
+
+- Implement OSC 7501 and OSC 7577 to spec.
+- No network listener without key authentication.
+- Resume trust rules are default-deny.
+- Never resume a session as root.
+
+Settled direction: Rust server and shared client core on libghostty-vt; native
+UI shell per platform (SwiftUI, Compose, GTK4/libadwaita, WinUI 3); Linux ships
+first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
+
+## Repo layout
+
+Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
+Push relay and distro packaging live in separate repos.
+
+- `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
+  jitter, loss, bandwidth cap per direction; no root needed) plus the
+  `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+
+## Commands
+
+```sh
+cargo fmt --all --check
+cargo clippy -p baud-netsim --all-targets -- -D warnings
+cargo test -p baud-netsim
+
+# Sync protocol CI gate (LAN and 3G, about 1-2 min)
+cargo run --release -p baud-netsim --example sync_bench -- --gate
+# Full suite (~15 min); update crates/netsim/results.md if numbers change
+cargo run --release -p baud-netsim --example sync_bench
+# Subset
+cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
+```
+
+CI (`.github/workflows/netsim.yml`) runs exactly the first four on PRs that
+touch the netsim crate or workspace manifests. Run them before pushing.
