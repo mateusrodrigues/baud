@@ -62,14 +62,18 @@ jobs:
           )
           if [ "$EVENT" = pull_request ]; then
             # --no-renames lists a rename as a delete plus an add, so a file
-            # moved out of a crate still triggers that crate's job.
-            changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            # moved out of a crate still triggers that crate's job. -z gives
+            # NUL-terminated, unquoted paths: without it git quotes a path
+            # with non-ASCII or control characters ("crates/...), and the
+            # quoted path would match no pattern.
+            changed="$RUNNER_TEMP/changed"
+            git diff --name-only --no-renames -z HEAD^1 HEAD >"$changed"
             echo "Changed files:"
-            printf '  %s\n' $changed
+            tr '\0' '\n' <"$changed" | sed 's/^/  /'
           fi
           for t in "${!pattern[@]}"; do
             if [ "$EVENT" != pull_request ] ||
-               grep -qE "^(${pattern[$t]}|$shared)" <<<"$changed"; then
+               grep -qzE "^(${pattern[$t]}|$shared)" "$changed"; then
               v=true
             else
               v=false
