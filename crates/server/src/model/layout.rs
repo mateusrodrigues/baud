@@ -448,6 +448,23 @@ impl Layout {
         block: BlockId,
         direction: Direction,
     ) -> Result<&mut Split, LayoutError> {
+        let (path, depth) = self.divider_path(block, direction)?;
+        let depth = depth.ok_or(LayoutError::NoDivider(block, direction))?;
+        match self.root.at_mut(&path[..depth]) {
+            Node::Split(s) => Ok(s),
+            Node::Block(_) => unreachable!("found a split at this depth"),
+        }
+    }
+
+    /// The path to `block`, and the depth of the deepest split on it that
+    /// has `block` on one side and its divider on the `direction` side of
+    /// `block`, if there is one. Every deeper split with that orientation has
+    /// `block` on its other side, so `block` touches that divider.
+    fn divider_path(
+        &self,
+        block: BlockId,
+        direction: Direction,
+    ) -> Result<(Vec<Side>, Option<usize>), LayoutError> {
         let path = self
             .root
             .path_to(block)
@@ -457,18 +474,12 @@ impl Layout {
         } else {
             Side::Second
         };
-        let depth = (0..path.len())
-            .rev()
-            .find(|&i| {
-                path[i] == wanted_side
-                    && matches!(self.root.at(&path[..i]),
-                        Node::Split(s) if s.orientation == direction.orientation())
-            })
-            .ok_or(LayoutError::NoDivider(block, direction))?;
-        match self.root.at_mut(&path[..depth]) {
-            Node::Split(s) => Ok(s),
-            Node::Block(_) => unreachable!("found a split at this depth"),
-        }
+        let depth = (0..path.len()).rev().find(|&i| {
+            path[i] == wanted_side
+                && matches!(self.root.at(&path[..i]),
+                    Node::Split(s) if s.orientation == direction.orientation())
+        });
+        Ok((path, depth))
     }
 
     /// Every block with its area, in reading order.
@@ -497,42 +508,57 @@ impl Layout {
         block: BlockId,
         direction: Direction,
     ) -> Result<Option<BlockId>, LayoutError> {
-        const EPS: f64 = 1e-9;
-        let rects = self.rects();
-        let from = rects
-            .iter()
-            .find(|(id, _)| *id == block)
-            .map(|(_, r)| *r)
-            .ok_or(LayoutError::NotFound(block))?;
-        // (edge position, span start, span end) on each axis.
-        let edge = |r: &Rect, d: Direction| match d {
-            Direction::Left => r.x,
-            Direction::Right => r.x + r.width,
-            Direction::Up => r.y,
-            Direction::Down => r.y + r.height,
+        // The edge to cross is the divider of the deepest split that has
+        // `block` on its near side, so adjacency comes from the tree and
+        // never from comparing coordinates.
+        let (path, depth) = self.divider_path(block, direction)?;
+        let Some(depth) = depth else {
+            return Ok(None);
         };
-        let span = |r: &Rect| match direction.orientation() {
-            Orientation::Horizontal => (r.y, r.y + r.height),
-            Orientation::Vertical => (r.x, r.x + r.width),
+        let Node::Split(split) = self.root.at(&path[..depth]) else {
+            unreachable!("found a split at this depth");
         };
-        let opposite = match direction {
-            Direction::Left => Direction::Right,
-            Direction::Right => Direction::Left,
-            Direction::Up => Direction::Down,
-            Direction::Down => Direction::Up,
+        let near = path[depth];
+        let across = match near {
+            Side::First => Side::Second,
+            Side::Second => Side::First,
         };
-        let line = edge(&from, direction);
-        let (lo, hi) = span(&from);
-        let best = rects
-            .iter()
-            .filter(|(id, r)| *id != block && (edge(r, opposite) - line).abs() < EPS)
-            .filter_map(|(id, r)| {
-                let (a, b) = span(r);
-                let overlap = hi.min(b) - lo.max(a);
-                (overlap > EPS).then_some((*id, overlap, a))
-            })
-            .max_by(|x, y| x.1.total_cmp(&y.1).then(y.2.total_cmp(&x.2)));
-        Ok(best.map(|(id, _, _)| id))
+
+        // Spans along the divider. Each divider position is computed once
+        // and inherited, so blocks that meet on a line get the same value.
+        let along = direction.orientation();
+        let (mut span, mut divider_span) = ((0.0, 1.0), (0.0, 1.0));
+        for (i, &side) in path.iter().enumerate() {
+            if i == depth {
+                divider_span = span;
+            }
+            span = narrow(self.root.at(&path[..i]), along, span, side);
+        }
+        let (lo, hi) = span;
+
+        // Blocks on the far side that touch the divider, in reading order,
+        // which along a divider is top to bottom or left to right.
+        let mut touching = Vec::new();
+        touching_edge(
+            split.child(across),
+            along,
+            near,
+            divider_span,
+            &mut touching,
+        );
+        let overlaps: Vec<(BlockId, f64)> = touching
+            .into_iter()
+            .map(|(id, (a, b))| (id, hi.min(b) - lo.max(a)))
+            .filter(|&(_, overlap)| overlap > 0.0)
+            .collect();
+        let longest = overlaps.iter().map(|&(_, o)| o).fold(0.0, f64::max);
+        // Overlaps that differ by no more than rounding are a tie, which
+        // goes to the first in reading order.
+        let tie = (longest * TIE_RELATIVE).max(TIE_ABSOLUTE);
+        Ok(overlaps
+            .into_iter()
+            .find(|&(_, o)| o >= longest - tie)
+            .map(|(id, _)| id))
     }
 
     /// Checks the invariants: ratios in range, no block twice.
@@ -564,6 +590,51 @@ impl Layout {
 
 fn clamp_ratio(r: f64) -> f64 {
     r.clamp(MIN_RATIO, 1.0 - MIN_RATIO)
+}
+
+/// Overlaps within this share of the longest one count as equal.
+const TIE_RELATIVE: f64 = 1e-9;
+/// Overlaps within this much of the longest one count as equal, far above
+/// the rounding error of any realistic tree depth and far below a pixel.
+const TIE_ABSOLUTE: f64 = 1e-12;
+
+/// The span along a divider with `along` orientation that `side` of `node`
+/// covers, given the span `node` covers. Only splits across that divider
+/// (of the other orientation) narrow it.
+fn narrow(node: &Node, along: Orientation, (lo, hi): (f64, f64), side: Side) -> (f64, f64) {
+    match node {
+        Node::Split(s) if s.orientation != along => {
+            let mid = lo + (hi - lo) * s.ratio;
+            match side {
+                Side::First => (lo, mid),
+                Side::Second => (mid, hi),
+            }
+        }
+        _ => (lo, hi),
+    }
+}
+
+/// The blocks of `node` on its `edge` side for a divider with `along`
+/// orientation, with their spans along it, in reading order.
+fn touching_edge(
+    node: &Node,
+    along: Orientation,
+    edge: Side,
+    span: (f64, f64),
+    out: &mut Vec<(BlockId, (f64, f64))>,
+) {
+    match node {
+        Node::Block(id) => out.push((*id, span)),
+        Node::Split(s) if s.orientation == along => {
+            touching_edge(s.child(edge), along, edge, span, out);
+        }
+        Node::Split(s) => {
+            for side in [Side::First, Side::Second] {
+                let part = narrow(node, along, span, side);
+                touching_edge(s.child(side), along, edge, part, out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -701,6 +772,57 @@ mod tests {
         // Equal overlap picks the top one.
         l.set_divider(b, Direction::Down, 0.5).unwrap();
         assert_eq!(l.neighbor(a, Direction::Right), Ok(Some(b)));
+    }
+
+    #[test]
+    fn neighbor_ties_survive_rounding() {
+        // From the review: the two right-hand blocks are both 0.35 high, but
+        // their overlaps with `a` round differently.
+        let [top, a, b, c] = ids();
+        let mut l = Layout::new(top);
+        l.split(top, Direction::Down, a).unwrap();
+        l.set_divider(top, Direction::Down, 0.3).unwrap();
+        l.split(a, Direction::Right, b).unwrap();
+        l.split(b, Direction::Down, c).unwrap();
+        assert_eq!(l.neighbor(a, Direction::Right), Ok(Some(b)));
+        assert_eq!(l.neighbor(b, Direction::Left), Ok(Some(a)));
+        assert_eq!(l.neighbor(c, Direction::Left), Ok(Some(a)));
+    }
+
+    #[test]
+    fn neighbor_in_deeply_nested_layouts() {
+        // Eight splits at the minimum ratio leave `first` 0.05^8 wide; moving
+        // left from it must not land on a block to its right.
+        let [first, rest @ ..] = ids::<9>();
+        let mut l = Layout::new(first);
+        for &b in &rest {
+            l.split(first, Direction::Right, b).unwrap();
+            l.set_divider(first, Direction::Right, 0.0).unwrap();
+        }
+        let width = l.rects()[0].1.width;
+        assert!(width < 1e-9, "{width}");
+        assert_eq!(l.neighbor(first, Direction::Left), Ok(None));
+        assert_eq!(l.neighbor(first, Direction::Right), Ok(Some(rest[7])));
+        assert_eq!(l.neighbor(rest[7], Direction::Left), Ok(Some(first)));
+        assert_eq!(l.neighbor(rest[0], Direction::Right), Ok(None));
+
+        // Seven splits leave `top` 0.05^7 high, sharing that much edge with
+        // `side`. It is still a neighbor.
+        let [side, top, rest @ ..] = ids::<9>();
+        let mut l = Layout::new(side);
+        l.split(side, Direction::Right, top).unwrap();
+        for &b in &rest[..7] {
+            l.split(top, Direction::Down, b).unwrap();
+            l.set_divider(top, Direction::Down, 0.0).unwrap();
+        }
+        let height = l.rects()[1].1.height;
+        assert!(height < 1e-9, "{height}");
+        assert_eq!(l.neighbor(top, Direction::Left), Ok(Some(side)));
+        assert_eq!(l.neighbor(top, Direction::Right), Ok(None));
+        assert_eq!(l.neighbor(top, Direction::Up), Ok(None));
+        assert_eq!(l.neighbor(top, Direction::Down), Ok(Some(rest[6])));
+        // The longest shared edge from `side` is the first, 0.95-high split.
+        assert_eq!(l.neighbor(side, Direction::Right), Ok(Some(rest[0])));
     }
 
     #[test]
