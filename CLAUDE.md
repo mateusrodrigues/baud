@@ -41,6 +41,8 @@ Push relay and distro packaging live in separate repos.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed) plus the
   `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+- `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
+  `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
 ## Commands
 
@@ -59,3 +61,9 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 CI (`.github/workflows/netsim.yml`) runs exactly the first four on PRs that
 touch the netsim crate or workspace manifests. Run them before pushing.
+
+```sh
+# xtask: build | test | fmt [--check] | lint | ci, per target
+# (server, core, netsim, all; default all). `ci netsim` runs the four above.
+cargo xtask ci netsim
+```
