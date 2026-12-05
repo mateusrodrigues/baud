@@ -1,0 +1,8 @@
+[package]
+name = "baud-auth"
+version = "0.1.0"
+description = "Device keys, pairing and access scopes for Baud"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

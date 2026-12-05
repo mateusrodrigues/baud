@@ -1,0 +1,8 @@
+[package]
+name = "baud-client-core"
+version = "0.1.0"
+description = "Client logic shared by every Baud shell"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

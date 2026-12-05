@@ -1,0 +1,12 @@
+[package]
+name = "baud-server"
+version = "0.1.0"
+description = "Baud's server daemon: keeps terminals alive for clients to attach to"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+portable-pty = "0.9.0"
+rustix = { version = "1.1.6", features = ["event"] }

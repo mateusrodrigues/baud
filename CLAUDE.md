@@ -38,9 +38,28 @@ first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
 Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
 Push relay and distro packaging live in separate repos.
 
+- `crates/server` (`baud-server`): server daemon, including the PTY layer.
+- `crates/client-core` (`baud-client-core`): client logic shared by every shell.
+- `crates/proto` (`baud-proto`): wire protocol types.
+- `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
+- `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
+  shells.
+- `crates/cli` (`baud-cli`): the `baud` binary.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed) plus the
   `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+- `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
+  `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
+
+All crates but `netsim` are stubs so far. `crates/xtask` (`cargo xtask`) and
+`crates/vt` (libghostty-vt) are coming from sibling PRs.
+
+Outside the crates:
+
+- `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
+- `design/`: design tokens and terminal themes, generated per platform.
+- `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
+- `packaging/`: build recipes only.
 
 ## Commands
 
@@ -59,3 +78,9 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 CI (`.github/workflows/netsim.yml`) runs exactly the first four on PRs that
 touch the netsim crate or workspace manifests. Run them before pushing.
+
+```sh
+# xtask: build | test | fmt [--check] | lint | ci, per target
+# (server, core, netsim, all; default all). `ci netsim` runs the four above.
+cargo xtask ci netsim
+```
