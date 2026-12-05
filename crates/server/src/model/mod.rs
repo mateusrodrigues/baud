@@ -25,6 +25,15 @@
 //! - every block appears in exactly one layout, that of its window;
 //! - an attached client points at an existing session.
 //!
+//! Focus has two levels: each window's focused block, and each session's
+//! active window. Only [`Model::create_window`], [`Model::select_window`] and
+//! [`Model::focus`] change the active window; [`Model::split`] and
+//! [`Model::move_block`] focus a block within its window only, so work done in
+//! a background window (by a script, say) doesn't change what a client shows.
+//! A caller that wants the view to follow calls [`Model::select_window`]. The
+//! one exception: when a move empties and closes the active window, its
+//! session's destination window becomes active.
+//!
 //! Closing the last block of a window closes the window, and closing the last
 //! window of a session closes the session. Closing operations return the
 //! removed objects in [`Removed`], so the caller can stop their terminals.
@@ -450,7 +459,8 @@ impl<H> Model<H> {
     }
 
     /// Splits `target` and puts a new block on the `direction` side. The new
-    /// block gets focus.
+    /// block becomes its window's focused block; the session's active window
+    /// doesn't change.
     pub fn split(
         &mut self,
         target: BlockId,
@@ -629,20 +639,34 @@ impl<H> Model<H> {
     }
 
     /// Moves `block` next to `target` (possibly in another window), on
-    /// `target`'s `direction` side, and focuses it there. `block`'s old place
-    /// goes to its sibling; if it was alone in its window, that window closes.
+    /// `target`'s `direction` side, and makes it that window's focused block.
+    /// `block`'s old place goes to its sibling; if it was alone in its window,
+    /// that window closes.
+    ///
+    /// The active window doesn't change, except that if the closed window was
+    /// active and `target`'s window is in the same session, `target`'s window
+    /// becomes active, rather than whichever tab took the closed one's place.
     pub fn move_block(
         &mut self,
         block: BlockId,
         target: BlockId,
         direction: Direction,
     ) -> Result<Removed<H>, ModelError> {
-        self.block_ref(block)?;
+        let source = self.block_ref(block)?.window;
         let dest = self.block_ref(target)?.window;
         if block == target {
             return Err(LayoutError::SameBlock(block).into());
         }
+        let session = self.windows[&dest].session;
+        let follow = self.windows[&source].session == session
+            && self.sessions[&session].active_window == source;
         let removed = self.unlink_block(block)?;
+        if follow && removed.windows.contains(&source) {
+            self.sessions
+                .get_mut(&session)
+                .expect("dest's session survives")
+                .active_window = dest;
+        }
         let w = self
             .windows
             .get_mut(&dest)

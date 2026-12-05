@@ -43,6 +43,65 @@ fn split_focuses_the_new_block() {
 }
 
 #[test]
+fn background_split_and_move_leave_the_active_window() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let w2 = m.create_window(n.session, None).unwrap();
+    m.select_window(n.window).unwrap();
+
+    // Split in background window 2: focused there, window 1 stays active.
+    let b = m.split(w2.block, Direction::Right, None).unwrap();
+    assert_eq!(m.window(w2.window).unwrap().focused(), b);
+    assert_eq!(m.session(n.session).unwrap().active_window(), n.window);
+
+    // Move a block from active window 1 into window 2: same.
+    let a = m.split(n.block, Direction::Down, None).unwrap();
+    m.move_block(a, b, Direction::Down).unwrap();
+    assert_eq!(m.window(w2.window).unwrap().focused(), a);
+    assert_eq!(m.window(n.window).unwrap().focused(), n.block);
+    assert_eq!(m.session(n.session).unwrap().active_window(), n.window);
+    ok(&m);
+}
+
+#[test]
+fn moving_the_active_windows_last_block_follows_it() {
+    // Tabs 1, 2, 3 with 2 active; move 2's only block into 1. Tab 2 closes
+    // and tab 1, where the block went, becomes active, not tab 3.
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let w2 = m.create_window(n.session, None).unwrap();
+    let w3 = m.create_window(n.session, None).unwrap();
+    m.select_window(w2.window).unwrap();
+    let r = m.move_block(w2.block, n.block, Direction::Right).unwrap();
+    assert_eq!(r.windows, [w2.window]);
+    let s = m.session(n.session).unwrap();
+    assert_eq!(s.windows(), [n.window, w3.window]);
+    assert_eq!(s.active_window(), n.window);
+    assert_eq!(m.window(n.window).unwrap().focused(), w2.block);
+    ok(&m);
+
+    // Emptying an inactive window leaves the active one alone.
+    let w4 = m.create_window(n.session, None).unwrap();
+    m.select_window(w3.window).unwrap();
+    m.move_block(w4.block, n.block, Direction::Down).unwrap();
+    assert_eq!(m.session(n.session).unwrap().active_window(), w3.window);
+    ok(&m);
+
+    // Into another session: the source session falls back to a neighbour,
+    // and the destination session's active window doesn't change.
+    let o = m.create_session(None);
+    let o2 = m.create_window(o.session, None).unwrap();
+    m.select_window(o2.window).unwrap();
+    m.select_window(w3.window).unwrap();
+    m.move_block(w3.block, o.block, Direction::Right).unwrap();
+    assert_eq!(m.session(n.session).unwrap().windows(), [n.window]);
+    assert_eq!(m.session(n.session).unwrap().active_window(), n.window);
+    assert_eq!(m.session(o.session).unwrap().active_window(), o2.window);
+    assert_eq!(m.window(o.window).unwrap().focused(), w3.block);
+    ok(&m);
+}
+
+#[test]
 fn closing_last_block_cascades_to_window_and_session() {
     let mut m: Model<&'static str> = Model::new();
     let n = m.create_session(None);
