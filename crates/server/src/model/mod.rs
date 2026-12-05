@@ -33,7 +33,7 @@ mod id;
 mod label;
 mod layout;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -805,6 +805,7 @@ impl<H> Model<H> {
     /// Checks every invariant listed in the [module docs](self).
     pub fn check_invariants(&self) -> Result<(), InvariantError> {
         let fail = |msg: String| Err(InvariantError(msg));
+        let mut listed = BTreeSet::new();
         for (&id, s) in &self.sessions {
             if s.id != id {
                 return fail(format!("session stored under {id} has ID {}", s.id));
@@ -816,15 +817,19 @@ impl<H> Model<H> {
                 return fail(format!("{id}'s active window is not one of its windows"));
             }
             for w in &s.windows {
+                if !listed.insert(*w) {
+                    return fail(format!("{w} is listed more than once"));
+                }
                 match self.windows.get(w) {
                     Some(win) if win.session == id => {}
                     _ => return fail(format!("{id} lists {w}, which is missing or elsewhere")),
                 }
             }
         }
-        let listed: usize = self.sessions.values().map(|s| s.windows.len()).sum();
-        if listed != self.windows.len() {
-            return fail("a window is not listed by exactly one session".into());
+        // Every listed window exists and is distinct, so equal counts mean
+        // every window is listed.
+        if listed.len() != self.windows.len() {
+            return fail("a window is not listed by any session".into());
         }
         let mut in_layouts = 0;
         for (&id, w) in &self.windows {

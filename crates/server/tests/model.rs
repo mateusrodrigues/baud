@@ -229,10 +229,33 @@ fn resolution_order() {
     let hyph = b3.as_uuid().hyphenated().to_string().to_ascii_uppercase();
     assert_eq!(m.resolve_block(&hyph[20..], Scope::Server), Ok(b3));
 
-    for bad in ["", "nope", "0", "99", "block:zz"] {
+    for bad in ["", "nope", "block:zz"] {
         assert!(
             matches!(
                 m.resolve_block(bad, Scope::Server),
+                Err(ResolveError::NotFound(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    // An out-of-range position falls through to suffix matching, so check
+    // those misses on a model whose one block ID ends in letters.
+    let mut one: Model = Model::new();
+    let only = one.create_session(None);
+    let pinned = "01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8dfa";
+    let json = serde_json::to_string(&one)
+        .unwrap()
+        .replace(&only.block.as_uuid().hyphenated().to_string(), pinned);
+    let one: Model = serde_json::from_str(&json).unwrap();
+    assert_eq!(one.blocks_in(Scope::Server).len(), 1);
+    assert_eq!(
+        one.blocks_in(Scope::Server)[0].as_uuid().to_string(),
+        pinned
+    );
+    for bad in ["0", "2", "99"] {
+        assert!(
+            matches!(
+                one.resolve_block(bad, Scope::Server),
                 Err(ResolveError::NotFound(_))
             ),
             "{bad:?}"
@@ -286,6 +309,14 @@ fn serde_round_trip_validates_and_drops_handles() {
     let mut orphan = bad["blocks"][&key].clone();
     orphan["id"] = extra.clone().into();
     bad["blocks"][&extra] = orphan;
+    assert!(serde_json::from_value::<Model<String>>(bad).is_err());
+
+    // A window listed twice is rejected, even when the counts add up.
+    let mut bad = json.clone();
+    let sid = n.session.to_string();
+    let first = bad["sessions"][&sid]["windows"][0].clone();
+    bad["sessions"][&sid]["windows"][1] = first.clone();
+    bad["sessions"][&sid]["active_window"] = first;
     assert!(serde_json::from_value::<Model<String>>(bad).is_err());
 
     // A session with no windows is rejected.

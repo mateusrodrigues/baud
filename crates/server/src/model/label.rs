@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// 1 to [`Label::MAX_LEN`] ASCII letters, digits, `-`, `_` and `.`, starting
 /// with a letter, digit or `_`. A label can't be all digits, so it never
-/// shadows a position, and it has no `:`, so it never looks like an ID.
+/// shadows a position, it has no `:`, and it can't be a bare UUID, so it never
+/// looks like an ID.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Label(String);
@@ -41,6 +42,10 @@ impl Label {
         }
         if s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(LabelError::AllDigits);
+        }
+        // Resolution reads a bare UUID as a full ID before it tries labels.
+        if uuid::Uuid::try_parse(&s).is_ok() {
+            return Err(LabelError::LooksLikeId);
         }
         Ok(Self(s))
     }
@@ -98,6 +103,7 @@ pub enum LabelError {
     InvalidChar(char),
     InvalidStart,
     AllDigits,
+    LooksLikeId,
 }
 
 impl fmt::Display for LabelError {
@@ -110,6 +116,7 @@ impl fmt::Display for LabelError {
             }
             Self::InvalidStart => f.write_str("label must start with a letter, digit or _"),
             Self::AllDigits => f.write_str("label can't be all digits"),
+            Self::LooksLikeId => f.write_str("label can't be a UUID"),
         }
     }
 }
@@ -141,6 +148,14 @@ mod tests {
         assert_eq!(Label::new("-x"), Err(LabelError::InvalidStart));
         assert_eq!(Label::new(".x"), Err(LabelError::InvalidStart));
         assert_eq!(Label::new("42"), Err(LabelError::AllDigits));
+        for id in [
+            "01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a",
+            "01938F6E6B8A7C4E9D3A2F1B0C9E8D7A",
+        ] {
+            assert_eq!(Label::new(id), Err(LabelError::LooksLikeId));
+        }
+        // Suffixes are fine: a label match takes precedence over them.
+        assert!(Label::new("9d3a-2f1b0c9e8d7a").is_ok());
     }
 
     #[test]
