@@ -1,0 +1,8 @@
+[package]
+name = "baud-ffi"
+version = "0.1.0"
+description = "Bindings that expose Baud's client core to native shells"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

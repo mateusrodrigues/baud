@@ -1,0 +1,12 @@
+[package]
+name = "baud-cli"
+version = "0.1.0"
+description = "The baud command-line interface"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "baud"
+path = "src/main.rs"
