@@ -76,11 +76,28 @@ cargo run --release -p baud-netsim --example sync_bench
 cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
 ```
 
-CI (`.github/workflows/netsim.yml`) runs exactly the first four on PRs that
-touch the netsim crate or workspace manifests. Run them before pushing.
-
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
 # (server, core, netsim, all; default all). `ci netsim` runs the four above.
 cargo xtask ci netsim
+
+# libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
+cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
+cargo test -p baud-vt --features ghostty
 ```
+
+CI is one workflow, `.github/workflows/ci.yml`, on Linux, for every PR and
+every push to `main`. A `changes` job diffs the PR against its base and runs
+only the jobs whose paths changed: `server`, `core` and `netsim` (each runs
+`cargo xtask ci <target>`), `vt-ghostty` (the two commands above, on
+`crates/vt/**`) and `xtask` (clippy and tests for xtask itself). A target's
+paths are its crates, the workspace crates they depend on, and the shared
+files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
+`crates/xtask/`, the workflow). When a crate gains a path dependency on
+another workspace crate, update the patterns in the `changes` job. A push to
+`main` runs everything. Run the matching `cargo xtask ci <target>` before
+pushing.
+
+The `ci-ok` job is the one to make a required check in branch protection: it
+always runs, fails if any other job failed or was cancelled, and passes when
+they succeeded or were skipped. Add every new job to its `needs`.

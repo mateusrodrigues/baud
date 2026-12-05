@@ -1,0 +1,175 @@
+name: ci
+
+# No workflow-level `paths:` filter: the workflow runs on every PR and every
+# push to main, so `ci-ok` (below) always reports. The `changes` job decides
+# which of the other jobs have work to do; the rest are skipped.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Supersede older runs of the same PR; let every push to main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      core: ${{ steps.filter.outputs.core }}
+      netsim: ${{ steps.filter.outputs.netsim }}
+      vt: ${{ steps.filter.outputs.vt }}
+      xtask: ${{ steps.filter.outputs.xtask }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A PR checks out its merge commit, whose first parent is the base
+          # branch tip, so HEAD^1..HEAD is exactly what the PR changes.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        # Each target's paths: its own crates (the packages `cargo xtask ci
+        # <target>` covers), the workspace crates they depend on, and the
+        # files every build shares.
+        #
+        # Dependency edges come from the crates' manifests. Today no
+        # workspace crate depends on another, so each target lists only its
+        # own crates. When a crate gains a path dependency on another
+        # workspace crate, add that crate's directory to the dependent
+        # target's pattern (e.g. if baud-server depends on baud-vt, add `vt`
+        # to `server`).
+        run: |
+          shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
+          declare -A pattern=(
+            [server]="crates/(server|proto|auth|cli)/"
+            [core]="crates/(client-core|ffi|vt|proto)/"
+            [netsim]="crates/netsim/"
+            [vt]="crates/vt/"
+            [xtask]="crates/xtask/"
+          )
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "Changed files:"
+            printf '  %s\n' $changed
+          fi
+          for t in "${!pattern[@]}"; do
+            if [ "$EVENT" != pull_request ] ||
+               grep -qE "^(${pattern[$t]}|$shared)" <<<"$changed"; then
+              v=true
+            else
+              v=false
+            fi
+            echo "$t=$v" | tee -a "$GITHUB_OUTPUT"
+          done
+
+  server:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask ci server
+
+  core:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask ci core
+
+  # fmt, clippy -D warnings, tests and the sync protocol gate (simulated LAN
+  # and 3G), as the old netsim workflow ran them.
+  netsim:
+    needs: changes
+    if: needs.changes.outputs.netsim == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask ci netsim
+
+  # The `core` job checks baud-vt with its default (alacritty) backend; this
+  # one builds the libghostty-vt backend, which needs Zig.
+  vt-ghostty:
+    needs: changes
+    if: needs.changes.outputs.vt == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      # setup-zig points ZIG_GLOBAL_CACHE_DIR at its own directory; put it
+      # back on Zig's default so the cache below is the one zig uses.
+      - run: echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
+      # ghostty's Zig packages. The ghostty commit is pinned (through the
+      # bindings' git rev) in crates/vt/Cargo.toml.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: zig-0.17.1-${{ runner.os }}-${{ hashFiles('crates/vt/Cargo.toml') }}
+          restore-keys: zig-0.17.1-${{ runner.os }}-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
+      - run: cargo test -p baud-vt --features ghostty
+
+  # No `cargo xtask ci` target lints or tests xtask itself (only `ci all`
+  # does), so check it here when it changes.
+  xtask:
+    needs: changes
+    if: needs.changes.outputs.xtask == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p xtask --all-targets -- -D warnings
+      - run: cargo test -p xtask
+
+  # ci-ok is the one check to mark as required in branch protection. It
+  # always runs and reports, so it is never left "expected" on a PR whose
+  # paths skip every other job. It fails if any job it needs failed or was
+  # cancelled, and passes when each one succeeded or was skipped because
+  # its paths didn't change. When you add a job, add it to `needs`.
+  ci-ok:
+    if: always()
+    needs: [changes, server, core, netsim, vt-ghostty, xtask]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          bad=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")' <<<"$NEEDS")
+          if [ -n "$bad" ]; then
+            echo "::error::Failed or cancelled: $bad"
+            exit 1
+          fi
