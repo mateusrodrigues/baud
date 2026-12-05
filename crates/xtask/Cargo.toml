@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+description = "Workspace task runner: `cargo xtask <build|test|fmt|lint|ci> [target]`"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
