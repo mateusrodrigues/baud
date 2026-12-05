@@ -1,0 +1,8 @@
+[package]
+name = "baud-proto"
+version = "0.1.0"
+description = "Wire protocol types shared by Baud's server and clients"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false

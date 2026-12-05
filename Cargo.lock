@@ -60,6 +60,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "baud-auth"
+version = "0.1.0"
+
+[[package]]
+name = "baud-cli"
+version = "0.1.0"
+
+[[package]]
+name = "baud-client-core"
+version = "0.1.0"
+
+[[package]]
+name = "baud-ffi"
+version = "0.1.0"
+
+[[package]]
 name = "baud-netsim"
 version = "0.1.0"
 dependencies = [
@@ -70,6 +86,14 @@ dependencies = [
  "rustls",
  "tokio",
 ]
+
+[[package]]
+name = "baud-proto"
+version = "0.1.0"
+
+[[package]]
+name = "baud-server"
+version = "0.1.0"
 
 [[package]]
 name = "bit-vec"

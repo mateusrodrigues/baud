@@ -1,0 +1,8 @@
+[package]
+name = "baud-server"
+version = "0.1.0"
+description = "Baud's server daemon: keeps terminals alive for clients to attach to"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
