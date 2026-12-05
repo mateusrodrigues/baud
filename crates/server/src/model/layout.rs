@@ -524,17 +524,15 @@ impl Layout {
             Side::Second => Side::First,
         };
 
-        // Spans along the divider. Each divider position is computed once
-        // and inherited, so blocks that meet on a line get the same value.
+        // Spans along the divider.
         let along = direction.orientation();
-        let (mut span, mut divider_span) = ((0.0, 1.0), (0.0, 1.0));
+        let (mut from, mut divider_span) = (Span::UNIT, Span::UNIT);
         for (i, &side) in path.iter().enumerate() {
             if i == depth {
-                divider_span = span;
+                divider_span = from;
             }
-            span = narrow(self.root.at(&path[..i]), along, span, side);
+            from = from.narrow(self.root.at(&path[..i]), along, side);
         }
-        let (lo, hi) = span;
 
         // Blocks on the far side that touch the divider, in reading order,
         // which along a divider is top to bottom or left to right.
@@ -547,18 +545,26 @@ impl Layout {
             &mut touching,
         );
         let overlaps: Vec<(BlockId, f64)> = touching
-            .into_iter()
-            .map(|(id, (a, b))| (id, hi.min(b) - lo.max(a)))
+            .iter()
+            .map(|&(id, span)| (id, from.overlap(span)))
             .filter(|&(_, overlap)| overlap > 0.0)
             .collect();
         let longest = overlaps.iter().map(|&(_, o)| o).fold(0.0, f64::max);
         // Overlaps that differ by no more than rounding are a tie, which
         // goes to the first in reading order.
-        let tie = (longest * TIE_RELATIVE).max(TIE_ABSOLUTE);
-        Ok(overlaps
-            .into_iter()
-            .find(|&(_, o)| o >= longest - tie)
-            .map(|(id, _)| id))
+        if let Some(&(id, _)) = overlaps.iter().find(|&&(_, o)| o >= longest * (1.0 - TIE)) {
+            return Ok(Some(id));
+        }
+        // The touching blocks tile the whole divider, `block`'s edge
+        // included, so one is always across. Only when `block` is too small
+        // for any overlap to register is there none; take the one where its
+        // edge starts.
+        Ok(touching
+            .iter()
+            .rev()
+            .find(|(_, span)| span.start <= from.start)
+            .or(touching.first())
+            .map(|&(id, _)| id))
     }
 
     /// Checks the invariants: ratios in range, no block twice.
@@ -593,24 +599,55 @@ fn clamp_ratio(r: f64) -> f64 {
 }
 
 /// Overlaps within this share of the longest one count as equal.
-const TIE_RELATIVE: f64 = 1e-9;
-/// Overlaps within this much of the longest one count as equal, far above
-/// the rounding error of any realistic tree depth and far below a pixel.
-const TIE_ABSOLUTE: f64 = 1e-12;
+const TIE: f64 = 1e-9;
 
-/// The span along a divider with `along` orientation that `side` of `node`
-/// covers, given the span `node` covers. Only splits across that divider
-/// (of the other orientation) narrow it.
-fn narrow(node: &Node, along: Orientation, (lo, hi): (f64, f64), side: Side) -> (f64, f64) {
-    match node {
-        Node::Split(s) if s.orientation != along => {
-            let mid = lo + (hi - lo) * s.ratio;
-            match side {
-                Side::First => (lo, mid),
-                Side::Second => (mid, hi),
+/// A stretch along a divider, as a start and a length rather than two ends:
+/// the length of a small span far from the origin stays exact enough to
+/// compare, where its two ends would round to the same number.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: f64,
+    len: f64,
+}
+
+impl Span {
+    const UNIT: Span = Span {
+        start: 0.0,
+        len: 1.0,
+    };
+
+    /// The part of this span, which `node` covers, that `side` of `node`
+    /// covers along a divider with `along` orientation. Only splits across
+    /// that divider (of the other orientation) narrow it.
+    fn narrow(self, node: &Node, along: Orientation, side: Side) -> Span {
+        match node {
+            Node::Split(s) if s.orientation != along => {
+                let first = self.len * s.ratio;
+                match side {
+                    Side::First => Span {
+                        start: self.start,
+                        len: first,
+                    },
+                    Side::Second => Span {
+                        start: self.start + first,
+                        len: self.len * (1.0 - s.ratio),
+                    },
+                }
             }
+            _ => self,
         }
-        _ => (lo, hi),
+    }
+
+    /// The length the two spans share, or zero or less if none. Written as
+    /// the shortest of the two lengths and the two cross distances, with
+    /// starts subtracted before lengths are added, so a short span's length
+    /// survives however far it is from the origin.
+    fn overlap(self, other: Span) -> f64 {
+        let gap = self.start - other.start;
+        self.len
+            .min(other.len)
+            .min(gap + self.len)
+            .min(other.len - gap)
     }
 }
 
@@ -620,8 +657,8 @@ fn touching_edge(
     node: &Node,
     along: Orientation,
     edge: Side,
-    span: (f64, f64),
-    out: &mut Vec<(BlockId, (f64, f64))>,
+    span: Span,
+    out: &mut Vec<(BlockId, Span)>,
 ) {
     match node {
         Node::Block(id) => out.push((*id, span)),
@@ -630,7 +667,7 @@ fn touching_edge(
         }
         Node::Split(s) => {
             for side in [Side::First, Side::Second] {
-                let part = narrow(node, along, span, side);
+                let part = span.narrow(node, along, side);
                 touching_edge(s.child(side), along, edge, part, out);
             }
         }
@@ -823,6 +860,23 @@ mod tests {
         assert_eq!(l.neighbor(top, Direction::Down), Ok(Some(rest[6])));
         // The longest shared edge from `side` is the first, 0.95-high split.
         assert_eq!(l.neighbor(side, Direction::Right), Ok(Some(rest[0])));
+
+        // From the review: thirteen splits below y = 0.5 leave `tiny` so
+        // short that its two ends round to the same number.
+        let [side, top, tiny, rest @ ..] = ids::<16>();
+        let mut l = Layout::new(side);
+        l.split(side, Direction::Right, top).unwrap();
+        l.split(top, Direction::Down, tiny).unwrap();
+        for &b in &rest {
+            l.split(tiny, Direction::Down, b).unwrap();
+            l.set_divider(tiny, Direction::Down, 0.0).unwrap();
+        }
+        let r = l.rects()[2].1;
+        assert!(r.height > 0.0 && r.y + r.height == r.y, "{r:?}");
+        assert_eq!(l.neighbor(tiny, Direction::Left), Ok(Some(side)));
+        assert_eq!(l.neighbor(tiny, Direction::Up), Ok(Some(top)));
+        assert_eq!(l.neighbor(tiny, Direction::Down), Ok(Some(rest[12])));
+        assert_eq!(l.neighbor(side, Direction::Right), Ok(Some(top)));
     }
 
     #[test]
