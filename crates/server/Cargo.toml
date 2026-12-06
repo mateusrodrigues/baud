@@ -13,7 +13,11 @@ uuid = { version = "1.29.3", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]
 portable-pty = "0.9.0"
-rustix = { version = "1.1.6", features = ["event"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
+
+# getpeereid for the local listener's peer check on macOS and the BSDs.
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 serde_json = "1.0.154"
