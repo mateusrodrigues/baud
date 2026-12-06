@@ -96,6 +96,25 @@ mod tests {
         assert_eq!(state_dir_from(env(&[("HOME", "home")])), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_support_under_home() {
+        let dir = state_dir_from(env(&[("HOME", "/Users/u"), ("XDG_STATE_HOME", "/x")]));
+        assert_eq!(
+            dir,
+            Some(PathBuf::from("/Users/u/Library/Application Support/baud"))
+        );
+        assert_eq!(state_dir_from(env(&[("HOME", "rel")])), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_app_data() {
+        let dir = state_dir_from(env(&[("LOCALAPPDATA", r"C:\Users\u\AppData\Local")]));
+        assert_eq!(dir, Some(PathBuf::from(r"C:\Users\u\AppData\Local\baud")));
+        assert_eq!(state_dir_from(env(&[("LOCALAPPDATA", "rel")])), None);
+    }
+
     #[test]
     fn server_ids_are_one_path_component() {
         let base = Path::new("/s");
