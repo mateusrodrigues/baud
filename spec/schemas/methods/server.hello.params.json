@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HelloParams",
+  "type": "object",
+  "properties": {
+    "client": {
+      "$ref": "#/$defs/Software"
+    },
+    "protocol": {
+      "description": "The protocol versions the client speaks.",
+      "$ref": "#/$defs/VersionRange"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "client"
+  ],
+  "$defs": {
+    "Software": {
+      "description": "A program and its version, as each side reports it in the handshake.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Program name, such as `baud-gtk` or `baud-server`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its release version, such as `0.3.0`. Informational only: peers decide\ncompatibility by protocol version, never by this.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "VersionRange": {
+      "description": "An inclusive range of protocol versions.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "min": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max"
+      ]
+    }
+  }
+}

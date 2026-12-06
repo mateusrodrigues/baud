@@ -1,0 +1,140 @@
+# Control plane
+
+Status: **skeleton**. Tracked in #24. See [protocol.md](protocol.md) for
+transports, the connection lifecycle and the version handshake.
+
+The control plane is [JSON-RPC 2.0](https://www.jsonrpc.org/specification).
+It carries everything that isn't terminal I/O. The API describes itself:
+every method has a JSON Schema for its params and its result, generated from
+the Rust types in `crates/proto` and checked in under [schemas/](schemas/).
+
+## Envelope
+
+Three kinds of message, each a JSON object:
+
+| Kind | Members | Answer |
+|---|---|---|
+| Request | `jsonrpc`, `id`, `method`, optional `params` | exactly one response with the same `id` |
+| Notification | `jsonrpc`, `method`, optional `params` (no `id`) | none |
+| Response | `jsonrpc`, `id`, and exactly one of `result` or `error` | — |
+
+Schemas: [request](schemas/jsonrpc/request.json),
+[notification](schemas/jsonrpc/notification.json),
+[response](schemas/jsonrpc/response.json),
+[error](schemas/jsonrpc/error.json).
+
+Baud's rules on top of JSON-RPC 2.0:
+
+- `jsonrpc` MUST be exactly `"2.0"`.
+- `id` is a string or an integer. Fractional numbers and `null` are not valid
+  request ids. A response's `id` is `null` only when the request's id couldn't
+  be read (for a parse error or an invalid request).
+- `params`, when present, is an object or an array. Baud's methods take an
+  object (named params); a method with no params accepts `{}` or no `params`
+  member.
+- Unknown members in the envelope are an invalid request. Inside `params`,
+  unknown fields are rejected as invalid params unless a method's schema says
+  otherwise.
+- Both sides may send requests and notifications. The server uses
+  notifications to push events.
+
+Receivers classify a message by its members: `method` and `id` make a request,
+`method` alone a notification, anything else a response.
+
+- **TODO**: batches (a top-level array). JSON-RPC allows them; Baud may reject
+  them with `invalid_request` instead. (#24)
+- **TODO**: how messages are delimited on each transport. (#25)
+- **TODO**: request ids: whether each side picks its own freely, limits on
+  in-flight requests, cancellation of a long call. (#24)
+
+## Method naming
+
+`family.verb`, lowercase, words joined with `_`: `session.new_split`,
+`block.set_label`. A name has at least two dot-separated segments; each starts
+with a lowercase letter and contains only lowercase ASCII letters, digits and
+`_`. Methods specific to a kind of block nest one level deeper, such as
+`block.terminal.title`, so non-terminal blocks can add their own.
+
+Families:
+
+| Family | For |
+|---|---|
+| `server.*` | the server itself: handshake, info |
+| `api.*` | introspection: list and describe methods |
+| `session.*` | sessions, windows and layout |
+| `block.*` | panes and other blocks |
+| `client.*` | connected clients |
+| `events.*` | event subscriptions |
+
+- **TODO**: the methods in each family beyond the placeholders below.
+- **TODO**: event notifications (state changes from the server's event bus):
+  subscription, names and payloads.
+- **TODO**: pane size: which control plane calls carry it and how the
+  "most recently active client sets the size" policy is expressed. (#30)
+
+## Methods so far
+
+Placeholders. Their shapes may change until protocol version 1.
+
+| Method | Params | Result | What it does |
+|---|---|---|---|
+| `server.hello` | [params](schemas/methods/server.hello.params.json) | [result](schemas/methods/server.hello.result.json) | the version handshake ([protocol.md](protocol.md#version-handshake)) |
+| `api.list` | [params](schemas/methods/api.list.params.json) | [result](schemas/methods/api.list.result.json) | every method the server offers, with a one-line summary |
+| `api.describe` | [params](schemas/methods/api.describe.params.json) | [result](schemas/methods/api.describe.result.json) | one method's params and result schemas |
+
+`api.list` and `api.describe` back `baud api list` and `baud api describe`.
+`api.describe` returns the same schemas as the files under `schemas/methods/`.
+
+- **TODO**: whether `api.list` shows only what the connection's scope allows.
+- **TODO**: examples and validation notes per method, as `api.describe` output.
+
+## Errors
+
+An error response's `error` member has an integer `code`, a short `message`,
+and optional `data` whose shape depends on the code. Clients match on `code`,
+never on `message`. Codes -32768 to -32000 are reserved by JSON-RPC; Baud's
+own codes use the server-error range -32099 to -32000. A receiver MUST accept
+codes it doesn't know.
+
+| Code | Name | Meaning | `data` |
+|---|---|---|---|
+| -32700 | `parse_error` | the message isn't valid JSON | — |
+| -32600 | `invalid_request` | valid JSON, not a valid message | — |
+| -32601 | `method_not_found` | no such method, or not available on this connection | — |
+| -32602 | `invalid_params` | params don't match the method's schema | — |
+| -32603 | `internal_error` | the server failed handling a valid call | — |
+| -32000 | `handshake_required` | a call came before `server.hello` succeeded | — |
+| -32001 | `unsupported_version` | no protocol version in common | [`{"supported": {"min", "max"}}`](schemas/errors/unsupported_version.data.json) |
+| -32002 | `permission_denied` | the connection's access scope doesn't allow this call | — |
+| -32003 | `not_found` | the target session, window, block or client doesn't exist | — |
+| -32004 | `ambiguous` | the target matches more than one object | — |
+
+The names are stable and are what logs and the CLI's `--json` output show.
+The Baud codes (-32000 and below) are provisional until the methods that
+return them exist. A test in `crates/proto` checks that this table lists every
+code `baud-proto` defines.
+
+- **TODO**: whether `data` carries the name, so clients can show it without a
+  code table. (#24)
+- **TODO**: how the CLI's exit codes map from these (for example `not_found`
+  and `ambiguous` to "target not found or ambiguous").
+
+## Schemas
+
+[schemas/](schemas/) holds JSON Schema (draft 2020-12) files generated from
+the Rust types with `schemars`:
+
+- `jsonrpc/`: the envelope.
+- `methods/<method>.params.json` and `methods/<method>.result.json`: one pair
+  per method.
+- `errors/<name>.data.json`: the `data` of errors that carry any.
+
+Don't edit them by hand. After changing a type in `crates/proto`, regenerate:
+
+```sh
+BAUD_UPDATE_SCHEMAS=1 cargo test -p baud-proto --test schemas
+```
+
+Without the variable, that test fails when a checked-in file is missing,
+stale, or no longer generated, so CI catches a type change that forgot the
+schemas.

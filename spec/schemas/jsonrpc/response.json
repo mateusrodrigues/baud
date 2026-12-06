@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Response",
+  "description": "The answer to a request: exactly one of `result` or `error`. `id` is null only when the request's id couldn't be read.",
+  "type": "object",
+  "oneOf": [
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "jsonrpc": {
+          "$ref": "#/$defs/JsonRpcVersion"
+        },
+        "result": true
+      },
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorObject"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jsonrpc": {
+          "$ref": "#/$defs/JsonRpcVersion"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "error"
+      ]
+    }
+  ],
+  "$defs": {
+    "ErrorCode": {
+      "description": "An error code. Known codes are listed in `examples`; receivers accept any integer.",
+      "type": "integer",
+      "format": "int32",
+      "examples": [
+        -32700,
+        -32600,
+        -32601,
+        -32602,
+        -32603,
+        -32000,
+        -32001,
+        -32002,
+        -32003,
+        -32004
+      ]
+    },
+    "ErrorObject": {
+      "title": "Error",
+      "description": "The `error` member of a failed response.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "data": {
+          "description": "Extra detail, shaped per error code."
+        },
+        "message": {
+          "description": "A short, human-readable description. Clients match on `code`, never on\nthis text.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "Id": {
+      "description": "A request id: a string or an integer.\n\nJSON-RPC also allows fractional numbers but discourages them; Baud\nrejects them, and rejects `null` in a request (a request with a null id is\nnot a request).",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "JsonRpcVersion": {
+      "description": "JSON-RPC protocol version; always \"2.0\".",
+      "const": "2.0"
+    }
+  }
+}

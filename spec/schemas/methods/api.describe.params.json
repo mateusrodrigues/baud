@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiDescribeParams",
+  "type": "object",
+  "properties": {
+    "method": {
+      "description": "The method name, such as `server.hello`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "method"
+  ]
+}

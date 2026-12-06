@@ -1,0 +1,140 @@
+# Baud wire protocol
+
+Status: **skeleton**. Sections marked **TODO** are not decided yet; each links
+the issue that tracks it. Nothing here is stable until protocol version 1.
+
+This is the protocol between a Baud server and its clients (the native apps,
+the `baud` CLI and anything else that speaks it). It has two planes:
+
+- The **control plane** ([control-plane.md](control-plane.md)): JSON-RPC 2.0
+  calls and notifications, for everything that isn't terminal I/O: the
+  handshake, sessions, windows, layout, events, the API itself.
+- The **data plane** ([data-plane.md](data-plane.md)): binary frames for
+  terminal output, keystrokes and resizes, with per-frame acks that drive flow
+  control.
+
+The JSON Schemas for the control plane are generated from the Rust types in
+`crates/proto` (`baud-proto`) and checked in under [schemas/](schemas/).
+
+## Terms
+
+- **Server**: the daemon that owns the PTYs and the terminal state. It is the
+  source of truth for every screen.
+- **Client**: anything connected to a server. A client parses output into its
+  own terminal state; it never owns a terminal.
+- **Pane**: one terminal. In the object model a pane is a *block* (ids like
+  `block:<uuid>`); the protocol says pane when it means a terminal block.
+- **Connection**: one authenticated transport session between a client and a
+  server. It carries one control plane and one data plane.
+
+The words MUST, SHOULD and MAY are used as in RFC 2119.
+
+## Transports
+
+| Transport | Used for | Streams | Authentication |
+|---|---|---|---|
+| Unix socket (`$XDG_RUNTIME_DIR`) / named pipe | local clients | one ordered byte stream | peer credentials |
+| QUIC | remote, primary | many: control, input, one per pane for output | mutual TLS 1.3, pinned device keys |
+| WebSocket over HTTPS | remote when UDP is blocked; a future web client | one ordered stream of messages | mutual TLS 1.3, pinned device keys |
+| SSH bridge (`ssh host baud proxy`) | remote over the user's SSH | one ordered byte stream (stdio, bridged to the local socket) | SSH, then the local socket's rules |
+
+A server MUST NOT accept connections on a network listener without key
+authentication.
+
+Only QUIC gives each pane its own stream. On every other transport all panes,
+the input and the control plane share **one ordered stream**, so nothing in
+flow control may rely on per-pane transport streams (see
+[data-plane.md](data-plane.md#ordering-per-transport)).
+
+- **TODO**: how control and data are framed on single-stream transports, and
+  how a receiver tells them apart. (#25)
+- **TODO**: QUIC stream layout: which stream is opened by whom, stream ids,
+  ALPN string. (#25)
+- **TODO**: mapping onto WebSocket messages (one frame per message, or a byte
+  stream). (#25)
+
+## Connection lifecycle
+
+1. The transport connects and authenticates (or, locally, the server checks
+   peer credentials).
+2. The client sends the version handshake (below). Nothing else is allowed
+   until it succeeds.
+3. The client attaches to panes and starts receiving output on the data plane.
+   See [data-plane.md](data-plane.md#attach).
+4. Either side closes the transport. Panes keep running on the server.
+
+- **TODO**: reconnect and resume after a network change (QUIC connection
+  migration covers some of it; WebSocket and SSH need a story). (#26)
+- **TODO**: keepalives and idle timeouts.
+
+## Version handshake
+
+Tracked in #31.
+
+A protocol version is a single non-negative integer. It goes up on every
+incompatible change. Compatible additions, such as a new method or a new
+optional field, don't change it; peers discover those with `api.list`.
+Version **0** is the unstable development protocol: until version 1, any
+change may break it and both sides must run the same build line.
+
+The handshake is the control plane method `server.hello`, the client's first
+call on every connection:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "server.hello",
+ "params": {"protocol": {"min": 0, "max": 0},
+            "client": {"name": "baud-gtk", "version": "0.1.0"}}}
+```
+
+The server picks the highest version in both its range and the client's:
+
+```json
+{"jsonrpc": "2.0", "id": 1,
+ "result": {"protocol": 0, "server": {"name": "baud-server", "version": "0.1.0"}}}
+```
+
+If the ranges don't overlap, the server answers with `unsupported_version`
+(-32001), puts its own range in `data`
+([schema](schemas/errors/unsupported_version.data.json)), and closes the
+connection:
+
+```json
+{"jsonrpc": "2.0", "id": 1,
+ "error": {"code": -32001, "message": "Unsupported protocol version",
+           "data": {"supported": {"min": 2, "max": 3}}}}
+```
+
+Rules:
+
+- The client MUST send `server.hello` before anything else, and only once.
+- The server MUST answer any other request before a successful handshake with
+  `handshake_required` (-32000), and MUST ignore notifications sent before it.
+- The server sends nothing on the data plane before the handshake succeeds.
+- `name` and `version` are informational (logs, the client list). Neither side
+  may decide compatibility from them.
+
+Open:
+
+- **TODO**: the handshake has to be readable before the peers agree on a
+  version, so its framing must never change. Decide that outer framing
+  together with the single-stream framing. (#25, #31)
+- **TODO**: capability flags for optional features, or whether `api.list` is
+  enough. (#31)
+- **TODO**: whether the result reports the connection's access scope (full,
+  input-only, read-only) so a client can hide what it can't do. (#31)
+- **TODO**: whether the server may support several versions at once, and for
+  how long after a bump. (#31)
+- **TODO**: the method name. `server.hello` is a placeholder. (#31)
+
+## Related issues
+
+| Issue | Topic |
+|---|---|
+| #24 | Control plane: JSON-RPC 2.0 with JSON Schemas generated from Rust types |
+| #25 | Data plane: binary frames with per-frame acks |
+| #26 | Attach: snapshot, scrollback and sequenced output |
+| #27 | Downstream flow control from app-level acks |
+| #28 | Snapshot-on-lag with a bounded client backlog |
+| #29 | Input stream, output coalescing and flush on input |
+| #30 | Pane size policy for multiple clients |
+| #31 | Protocol version handshake |

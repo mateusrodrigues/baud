@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HelloResult",
+  "type": "object",
+  "properties": {
+    "protocol": {
+      "description": "The version both sides use from here on: the highest one in both\nranges.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "server": {
+      "$ref": "#/$defs/Software"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "server"
+  ],
+  "$defs": {
+    "Software": {
+      "description": "A program and its version, as each side reports it in the handshake.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Program name, such as `baud-gtk` or `baud-server`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its release version, such as `0.3.0`. Informational only: peers decide\ncompatibility by protocol version, never by this.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ]
+    }
+  }
+}

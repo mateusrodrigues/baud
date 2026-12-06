@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Notification",
+  "description": "A one-way message: no `id`, no response.",
+  "type": "object",
+  "properties": {
+    "jsonrpc": {
+      "$ref": "#/$defs/JsonRpcVersion"
+    },
+    "method": {
+      "type": "string"
+    },
+    "params": {
+      "description": "Method parameters. Baud's methods take an object (named parameters).",
+      "type": [
+        "object",
+        "array"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "jsonrpc",
+    "method"
+  ],
+  "$defs": {
+    "JsonRpcVersion": {
+      "description": "JSON-RPC protocol version; always \"2.0\".",
+      "const": "2.0"
+    }
+  }
+}
