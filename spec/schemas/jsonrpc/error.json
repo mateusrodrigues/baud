@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Error",
+  "description": "The `error` member of a failed response.",
+  "type": "object",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ErrorCode"
+    },
+    "data": {
+      "description": "Extra detail, shaped per error code. An explicit `null` is kept\napart from a missing member."
+    },
+    "message": {
+      "description": "A short, human-readable description. Clients match on `code`, never on\nthis text.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "code",
+    "message"
+  ],
+  "$defs": {
+    "ErrorCode": {
+      "description": "An error code. Known codes are listed in `examples`; receivers accept any integer.",
+      "type": "integer",
+      "format": "int32",
+      "examples": [
+        -32700,
+        -32600,
+        -32601,
+        -32602,
+        -32603,
+        -32000,
+        -32001,
+        -32002,
+        -32003,
+        -32004
+      ],
+      "maximum": 2147483647,
+      "minimum": -2147483648
+    }
+  }
+}

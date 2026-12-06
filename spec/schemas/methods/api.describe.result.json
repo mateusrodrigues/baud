@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiDescribeResult",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "params": {
+      "description": "JSON Schema (draft 2020-12) for the method's params."
+    },
+    "result": {
+      "description": "JSON Schema (draft 2020-12) for the method's result."
+    },
+    "summary": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "summary",
+    "params",
+    "result"
+  ]
+}

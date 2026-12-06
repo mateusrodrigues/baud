@@ -1,0 +1,199 @@
+//! Control plane methods: each has a name, typed params and a typed result,
+//! and the JSON Schemas in `spec/schemas/methods/` are generated from them.
+//!
+//! Only placeholders so far: the version handshake and the two
+//! introspection calls behind `baud api list` and `baud api describe`. Their
+//! shapes are provisional; the spec tracks the open questions.
+//!
+//! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
+
+use schemars::{JsonSchema, Schema, schema_for};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::version::{ProtocolVersion, VersionRange};
+
+/// A control plane method.
+pub trait Method {
+    /// The wire name, such as `server.hello`.
+    const NAME: &'static str;
+    /// One line for `baud api list`.
+    const SUMMARY: &'static str;
+    type Params: Serialize + DeserializeOwned + JsonSchema;
+    type Result: Serialize + DeserializeOwned + JsonSchema;
+}
+
+/// Params for a method that takes none. Sent as `{}` or left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
+
+/// A program and its version, as each side reports it in the handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Software {
+    /// Program name, such as `baud-gtk` or `baud-server`.
+    pub name: String,
+    /// Its release version, such as `0.3.0`. Informational only: peers decide
+    /// compatibility by protocol version, never by this.
+    pub version: String,
+}
+
+/// `server.hello`: the version handshake. The client's first call on every
+/// connection.
+pub struct Hello;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HelloParams {
+    /// The protocol versions the client speaks.
+    pub protocol: VersionRange,
+    pub client: Software,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HelloResult {
+    /// The version both sides use from here on: the highest one in both
+    /// ranges.
+    #[schemars(range(max = u32::MAX))]
+    pub protocol: ProtocolVersion,
+    pub server: Software,
+}
+
+impl Method for Hello {
+    const NAME: &'static str = "server.hello";
+    const SUMMARY: &'static str = "Agree on a protocol version; the first call on a connection";
+    type Params = HelloParams;
+    type Result = HelloResult;
+}
+
+/// The `data` of an `unsupported_version` error: what the server speaks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnsupportedVersionData {
+    pub supported: VersionRange,
+}
+
+/// `api.list`: every method this server offers.
+pub struct ApiList;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApiListResult {
+    pub methods: Vec<MethodSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MethodSummary {
+    pub name: String,
+    pub summary: String,
+}
+
+impl Method for ApiList {
+    const NAME: &'static str = "api.list";
+    const SUMMARY: &'static str = "List the methods this server offers";
+    type Params = NoParams;
+    type Result = ApiListResult;
+}
+
+/// `api.describe`: one method's schemas.
+pub struct ApiDescribe;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApiDescribeParams {
+    /// The method name, such as `server.hello`.
+    pub method: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApiDescribeResult {
+    pub name: String,
+    pub summary: String,
+    /// JSON Schema (draft 2020-12) for the method's params.
+    pub params: serde_json::Value,
+    /// JSON Schema (draft 2020-12) for the method's result.
+    pub result: serde_json::Value,
+}
+
+impl Method for ApiDescribe {
+    const NAME: &'static str = "api.describe";
+    const SUMMARY: &'static str = "Describe one method: its params and result schemas";
+    type Params = ApiDescribeParams;
+    type Result = ApiDescribeResult;
+}
+
+/// A method's name, summary and schemas, without its Rust types.
+#[derive(Clone, Copy)]
+pub struct MethodInfo {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params_schema: fn() -> Schema,
+    pub result_schema: fn() -> Schema,
+}
+
+impl MethodInfo {
+    pub fn of<M: Method>() -> Self {
+        MethodInfo {
+            name: M::NAME,
+            summary: M::SUMMARY,
+            params_schema: || schema_for!(M::Params),
+            result_schema: || schema_for!(M::Result),
+        }
+    }
+
+    pub fn summary(&self) -> MethodSummary {
+        MethodSummary {
+            name: self.name.to_owned(),
+            summary: self.summary.to_owned(),
+        }
+    }
+
+    pub fn describe(&self) -> ApiDescribeResult {
+        ApiDescribeResult {
+            name: self.name.to_owned(),
+            summary: self.summary.to_owned(),
+            params: (self.params_schema)().to_value(),
+            result: (self.result_schema)().to_value(),
+        }
+    }
+}
+
+/// Every method in this crate, sorted by name.
+pub fn all() -> Vec<MethodInfo> {
+    let mut v = vec![
+        MethodInfo::of::<Hello>(),
+        MethodInfo::of::<ApiList>(),
+        MethodInfo::of::<ApiDescribe>(),
+    ];
+    v.sort_by_key(|m| m.name);
+    v
+}
+
+/// Looks up a method by its wire name.
+pub fn find(name: &str) -> Option<MethodInfo> {
+    all().into_iter().find(|m| m.name == name)
+}
+
+/// Whether `name` follows the naming rule: `family.verb` and optionally more
+/// dot-separated segments, each lowercase ASCII letters, digits and `_`,
+/// starting with a letter.
+pub fn is_valid_name(name: &str) -> bool {
+    let mut segments = 0;
+    for seg in name.split('.') {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_lowercase()
+            || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
+}
