@@ -95,8 +95,10 @@ doesn't list it under Decisions yet, so it should be added there.
    lays out at its own minimum. So no snapshot is undersized in cells.
    *Recommend:* accept these snapshots with no repair. Focus moves work on
    whole cells, so tiny fractions in a hand-edited snapshot can't confuse
-   them either. Optionally, reject layouts whose `min_size` saturates
-   `u16::MAX`.
+   them either. Layouts that would need more than `u16::MAX` cells in either
+   direction are rejected (`LayoutError::TooLarge`) on load and on
+   ratio-only splits, so the effective size can always give every block its
+   minimum.
 4. **Divider cells** (new). `DIVIDER_CELLS = 0`, because graphical clients
    draw dividers between cells. A text client that draws borders would want
    1, but that changes every PTY size for every client. *Recommend:* 0, and

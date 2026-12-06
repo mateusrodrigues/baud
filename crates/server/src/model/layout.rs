@@ -319,6 +319,9 @@ pub enum LayoutError {
         have: u16,
         need: u16,
     },
+    /// The layout would need `need` cells along `orientation` to give every
+    /// block [`MIN_BLOCK`], more than any window has (`u16::MAX`).
+    TooLarge { orientation: Orientation, need: u32 },
 }
 
 impl fmt::Display for LayoutError {
@@ -349,6 +352,17 @@ impl fmt::Display for LayoutError {
                     f,
                     "no space to split {block}: it has {have} {unit}{plural} \
                      and needs at least {need}"
+                )
+            }
+            Self::TooLarge { orientation, need } => {
+                let unit = match orientation {
+                    Orientation::Horizontal => "columns",
+                    Orientation::Vertical => "rows",
+                };
+                write!(
+                    f,
+                    "the layout needs {need} {unit}, more than a window can have ({})",
+                    u16::MAX
                 )
             }
         }
@@ -444,6 +458,24 @@ impl Layout {
             first: Box::new(Node::Block(first)),
             second: Box::new(Node::Block(second)),
         });
+        // Only a split without a window size can get here with a layout too
+        // big for any window; undo it.
+        if let Err(e) = self.check_fits() {
+            *self.root.at_mut(&path) = Node::Block(target);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Fails if even the largest window can't give every block
+    /// [`MIN_BLOCK`].
+    fn check_fits(&self) -> Result<(), LayoutError> {
+        for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+            let need = self.root.min_extent(orientation);
+            if need > u32::from(u16::MAX) {
+                return Err(LayoutError::TooLarge { orientation, need });
+            }
+        }
         Ok(())
     }
 
@@ -652,12 +684,14 @@ impl Layout {
     }
 
     /// The smallest window, in cells, in which every block gets at least
-    /// [`MIN_BLOCK`].
+    /// [`MIN_BLOCK`]. Always representable: layouts that would need more than
+    /// `u16::MAX` cells either way are rejected.
     pub fn min_size(&self) -> Size {
-        let cap = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
+        let extent =
+            |o| u16::try_from(self.root.min_extent(o)).expect("validated layouts fit in a window");
         Size::new(
-            cap(self.root.min_extent(Orientation::Horizontal)),
-            cap(self.root.min_extent(Orientation::Vertical)),
+            extent(Orientation::Horizontal),
+            extent(Orientation::Vertical),
         )
     }
 
@@ -833,7 +867,8 @@ impl Layout {
             .map(|&(id, _)| id))
     }
 
-    /// Checks the invariants: ratios in range, no block twice.
+    /// Checks the invariants: ratios in range, no block twice, and a minimum
+    /// size that a window can have.
     pub fn validate(&self) -> Result<(), LayoutError> {
         fn ratios(node: &Node) -> Result<(), LayoutError> {
             if let Node::Split(s) = node {
@@ -846,6 +881,7 @@ impl Layout {
             Ok(())
         }
         ratios(&self.root)?;
+        self.check_fits()?;
         let mut seen = std::collections::HashSet::new();
         let mut dup = None;
         self.root.for_each_block(&mut |b| {
@@ -1268,5 +1304,57 @@ mod tests {
         // Nothing was rewritten, so the proportions return at full size.
         assert_eq!(l, before);
         assert_eq!(cell_of(&l, SIZE, a).cols, 20);
+    }
+
+    /// `n` blocks side by side (or stacked), split as evenly as possible.
+    fn row(blocks: &[BlockId], orientation: Orientation) -> Node {
+        match blocks {
+            [b] => Node::Block(*b),
+            _ => {
+                let (first, second) = blocks.split_at(blocks.len() / 2);
+                Node::Split(Split {
+                    orientation,
+                    ratio: 0.5,
+                    first: Box::new(row(first, orientation)),
+                    second: Box::new(row(second, orientation)),
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn layouts_too_large_for_any_window_are_rejected() {
+        // From review: 32,768 blocks side by side need 65,536 columns.
+        let blocks: Vec<BlockId> = (0..32_768).map(|_| BlockId::new()).collect();
+        assert_eq!(
+            Layout::try_from(row(&blocks, Orientation::Horizontal)),
+            Err(LayoutError::TooLarge {
+                orientation: Orientation::Horizontal,
+                need: 65_536,
+            })
+        );
+        // Stacked, they need only 32,768 rows.
+        let stacked = Layout::try_from(row(&blocks, Orientation::Vertical)).unwrap();
+        assert_eq!(stacked.min_size(), Size::new(2, 32_768));
+
+        // One fewer fits, exactly at 65,534 columns, and every block gets its
+        // minimum at the largest window.
+        let mut l = Layout::try_from(row(&blocks[1..], Orientation::Horizontal)).unwrap();
+        assert_eq!(l.min_size(), Size::new(65_534, 1));
+        let max = Size::new(u16::MAX, u16::MAX);
+        assert!(l.cells(max).iter().all(|(_, r)| r.cols >= MIN_BLOCK.cols));
+        // A ratio-only split that would cross the limit fails and changes
+        // nothing; across it is fine.
+        let before = l.clone();
+        let e = l
+            .split(blocks[1], Direction::Right, blocks[0], None)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the layout needs 65536 columns, more than a window can have (65535)"
+        );
+        assert_eq!(l, before);
+        l.split(blocks[1], Direction::Down, blocks[0], None)
+            .unwrap();
     }
 }
