@@ -784,7 +784,8 @@ impl<H> Model<H> {
         Ok(())
     }
 
-    /// Moves `window`'s focus to the neighbouring block in `direction`.
+    /// Moves `window`'s focus to the neighbouring block in `direction`, as
+    /// the window is laid out in cells (see [`Layout::cell_neighbor`]).
     /// Returns the newly focused block, or `None` (focus unchanged) if there
     /// is no block that way.
     pub fn focus_direction(
@@ -796,7 +797,7 @@ impl<H> Model<H> {
             .windows
             .get_mut(&window)
             .ok_or(ModelError::NotFound(window.into()))?;
-        let next = w.layout.neighbor(w.focused, direction)?;
+        let next = w.layout.cell_neighbor(w.focused, direction, w.size)?;
         if let Some(b) = next {
             w.focused = b;
         }

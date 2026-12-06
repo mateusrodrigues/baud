@@ -713,7 +713,59 @@ impl Layout {
         out
     }
 
-    /// The block across `block`'s edge on the `direction` side, if any.
+    /// The block across `block`'s edge on the `direction` side, as laid out
+    /// in cells in a window of `size` (see [`cells`](Self::cells)), if any.
+    ///
+    /// This is what a user sees, so focus moves use it. Rounding and the
+    /// minimum block size can make cell adjacency differ from the ratios'
+    /// ([`neighbor`](Self::neighbor)): a block that shares a long stretch of
+    /// edge in ratios may only touch a corner in cells. Of the blocks across
+    /// the edge, picks the one sharing the most cells of it, then the first
+    /// in reading order. Cells are whole numbers, so there is no rounding.
+    pub fn cell_neighbor(
+        &self,
+        block: BlockId,
+        direction: Direction,
+        size: Size,
+    ) -> Result<Option<BlockId>, LayoutError> {
+        let cells = self.cells(size);
+        let &(_, r) = cells
+            .iter()
+            .find(|(id, _)| *id == block)
+            .ok_or(LayoutError::NotFound(block))?;
+        // (position of the edge, start and end of its span) of a rect's side,
+        // in i32 so the far side of a divider is a plain addition.
+        let side = |r: &CellRect, d: Direction| -> (i32, i32, i32) {
+            let (c, w) = (i32::from(r.col), i32::from(r.cols));
+            let (y, h) = (i32::from(r.row), i32::from(r.rows));
+            match d {
+                Direction::Left => (c, y, y + h),
+                Direction::Right => (c + w, y, y + h),
+                Direction::Up => (y, c, c + w),
+                Direction::Down => (y + h, c, c + w),
+            }
+        };
+        let (opposite, gap) = match direction {
+            Direction::Left => (Direction::Right, -i32::from(DIVIDER_CELLS)),
+            Direction::Right => (Direction::Left, i32::from(DIVIDER_CELLS)),
+            Direction::Up => (Direction::Down, -i32::from(DIVIDER_CELLS)),
+            Direction::Down => (Direction::Up, i32::from(DIVIDER_CELLS)),
+        };
+        let (edge, start, end) = side(&r, direction);
+        let mut best: Option<(BlockId, i32)> = None;
+        for (id, other) in &cells {
+            let (e, s, t) = side(other, opposite);
+            let shared = end.min(t) - start.max(s);
+            if *id != block && e == edge + gap && shared > 0 && best.is_none_or(|(_, n)| shared > n)
+            {
+                best = Some((*id, shared));
+            }
+        }
+        Ok(best.map(|(id, _)| id))
+    }
+
+    /// The block across `block`'s edge on the `direction` side, if any, by
+    /// the layout's ratios, independent of any window size.
     ///
     /// Of the blocks touching that edge, picks the one sharing the longest
     /// stretch of it, then the top- or left-most.

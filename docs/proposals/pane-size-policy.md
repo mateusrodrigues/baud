@@ -37,6 +37,11 @@ doesn't list it under Decisions yet, so it should be added there.
 - A window smaller than its layout's minimum is laid out at
   `effective_size = max(size, layout.min_size())`. Ratios are never
   rewritten, so the proportions come back when the window grows again.
+- Focus moves (`Model::focus_direction`) use `Layout::cell_neighbor`, which
+  finds the block across an edge in the cells as laid out. Rounding and the
+  minimum can make cell adjacency differ from the ratios', so the
+  ratio-based `Layout::neighbor` is kept as it was but no longer drives
+  focus.
 - `MIN_RATIO` (0.05) still applies.
 
 ## Open for #30
@@ -88,9 +93,9 @@ doesn't list it under Decisions yet, so it should be added there.
 3. **Snapshots with undersized blocks.** The window size is now persisted
    (snapshots without it get the default), and any layout with valid ratios
    lays out at its own minimum. So no snapshot is undersized in cells.
-   *Recommend:* accept these snapshots with no repair. One caveat: neighbor
-   lookup works on ratios, so a hand-edited snapshot can still hold vanishing
-   fractions. Optionally, reject layouts whose `min_size` saturates
+   *Recommend:* accept these snapshots with no repair. Focus moves work on
+   whole cells, so tiny fractions in a hand-edited snapshot can't confuse
+   them either. Optionally, reject layouts whose `min_size` saturates
    `u16::MAX`.
 4. **Divider cells** (new). `DIVIDER_CELLS = 0`, because graphical clients
    draw dividers between cells. A text client that draws borders would want

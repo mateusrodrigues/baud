@@ -516,6 +516,61 @@ fn check_neighbors(m: &Model) {
     }
 }
 
+/// Focus moves agree with a scan of the cells along each block's edge: the
+/// block owning the most cells just across it, ties to the first in reading
+/// order.
+fn check_cell_neighbors(m: &Model) {
+    for w in m.windows_in(Scope::Server) {
+        let win = m.window(w).unwrap();
+        let eff = win.effective_size();
+        let cells = win.cells();
+        // Which block (by reading-order index) owns each cell.
+        let mut owner = vec![usize::MAX; usize::from(eff.cols) * usize::from(eff.rows)];
+        for (i, (_, r)) in cells.iter().enumerate() {
+            for row in r.row..r.row + r.rows {
+                for col in r.col..r.col + r.cols {
+                    owner[usize::from(row) * usize::from(eff.cols) + usize::from(col)] = i;
+                }
+            }
+        }
+        let at = |col: i32, row: i32| -> Option<usize> {
+            let inside =
+                (0..i32::from(eff.cols)).contains(&col) && (0..i32::from(eff.rows)).contains(&row);
+            inside.then(|| owner[row as usize * usize::from(eff.cols) + col as usize])
+        };
+        let gap = i32::from(baud_server::model::DIVIDER_CELLS);
+        for &(b, r) in &cells {
+            let (c0, r0) = (i32::from(r.col), i32::from(r.row));
+            let (c1, r1) = (c0 + i32::from(r.cols), r0 + i32::from(r.rows));
+            for dir in [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ] {
+                let across: Vec<Option<usize>> = match dir {
+                    Direction::Left => (r0..r1).map(|y| at(c0 - 1 - gap, y)).collect(),
+                    Direction::Right => (r0..r1).map(|y| at(c1 + gap, y)).collect(),
+                    Direction::Up => (c0..c1).map(|x| at(x, r0 - 1 - gap)).collect(),
+                    Direction::Down => (c0..c1).map(|x| at(x, r1 + gap)).collect(),
+                };
+                let mut counts = vec![0; cells.len()];
+                for i in across.into_iter().flatten() {
+                    counts[i] += 1;
+                }
+                let most = counts.iter().copied().max().unwrap_or(0);
+                let expected =
+                    (most > 0).then(|| cells[counts.iter().position(|&n| n == most).unwrap()].0);
+                assert_eq!(
+                    win.layout().cell_neighbor(b, dir, win.size()),
+                    Ok(expected),
+                    "{b} {dir:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn random_operations_keep_invariants() {
     for seed in 1..=64u64 {
@@ -599,11 +654,10 @@ fn random_operations_keep_invariants() {
                                 Direction::Up => Direction::Down,
                                 Direction::Down => Direction::Up,
                             };
+                            let win = m.window(w).unwrap();
                             assert!(
-                                m.window(w)
-                                    .unwrap()
-                                    .layout()
-                                    .neighbor(n, back)
+                                win.layout()
+                                    .cell_neighbor(n, back, win.size())
                                     .unwrap()
                                     .is_some()
                             );
@@ -644,6 +698,7 @@ fn random_operations_keep_invariants() {
             check_tiling(&m);
             check_cells(&m);
             check_neighbors(&m);
+            check_cell_neighbors(&m);
         }
         // The state survives a serde round trip unchanged.
         let json = serde_json::to_value(&m).unwrap();
@@ -864,4 +919,38 @@ fn sizes_serialize_and_old_snapshots_get_the_default() {
     let back: Model = serde_json::from_value(old).unwrap();
     assert_eq!(window_size(&back, n.window), DEFAULT_WINDOW_SIZE);
     assert_eq!(back.client(c).unwrap().size(), None);
+}
+
+#[test]
+fn focus_moves_follow_the_cells_not_the_ratios() {
+    // From review: a | c over b | d, with the left divider at 0.9 and the
+    // right one at 0.2. At 4x2 every block is 2x1, so a only touches c.
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let a = n.block;
+    let c = m.split(a, Direction::Right, None).unwrap();
+    let b = m.split(a, Direction::Down, None).unwrap();
+    let d = m.split(c, Direction::Down, None).unwrap();
+    m.set_divider(a, Direction::Down, 0.9).unwrap();
+    m.set_divider(c, Direction::Down, 0.2).unwrap();
+    let client = m.connect_client(None);
+    m.attach(client, n.session).unwrap();
+    m.set_client_size(client, Some(Size::new(4, 2))).unwrap();
+
+    let w = m.window(n.window).unwrap();
+    for (_, r) in w.cells() {
+        assert_eq!((r.cols, r.rows), (2, 1));
+    }
+    // By ratios, d shares 0.7 of a's edge and c only 0.2.
+    assert_eq!(w.layout().neighbor(a, Direction::Right), Ok(Some(d)));
+    assert_eq!(
+        w.layout().cell_neighbor(a, Direction::Right, w.size()),
+        Ok(Some(c))
+    );
+    m.focus(a).unwrap();
+    assert_eq!(m.focus_direction(n.window, Direction::Right), Ok(Some(c)));
+    m.focus(b).unwrap();
+    assert_eq!(m.focus_direction(n.window, Direction::Right), Ok(Some(d)));
+    assert_eq!(m.focus_direction(n.window, Direction::Up), Ok(Some(c)));
+    assert_eq!(m.focus_direction(n.window, Direction::Right), Ok(None));
 }
