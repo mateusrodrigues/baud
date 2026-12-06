@@ -247,17 +247,38 @@ fn dropping_a_pane_with_input_queued_does_not_hang() {
 
 #[test]
 fn large_input_and_output_do_not_deadlock() {
-    // 2 MiB in through cat and back out. Writing input on the pane thread
-    // would deadlock here: cat blocks on output while the pane blocks on
-    // input. No echo, so cat's whole-line writes are all the output.
+    // 512 KiB in through cat and back out: more than the PTY layer's 256 KiB
+    // output buffer plus the kernel's buffers, so writing input on the pane
+    // thread would deadlock here (cat blocks on output while the pane blocks
+    // on input). No echo, so cat's whole-line writes are all the output.
+    // Lines are numbered so a failure shows whether output was slow or stuck.
+    const LINES: usize = 512 * 1024 / 64;
     let (pane, events) = spawn(&sh("stty -echo; echo ready; exec cat"));
     wait_screen(&pane, "ready", |s| lines(s)[0] == "ready");
-    let line = format!("{}\n", "x".repeat(63));
-    let paste = line.repeat(2 * 1024 * 1024 / line.len());
+    let paste: String = (0..LINES).map(|n| format!("{n:>63}\n")).collect();
     within_timeout(move || {
         pane.write(paste).unwrap();
         pane.write("END\n").unwrap();
-        wait_screen(&pane, "END", |s| lines(s).iter().any(|l| l == "END"));
+        // The highest line number on screen, sampled about every 100 ms.
+        let mut progress = Vec::new();
+        let deadline = Instant::now() + TIMEOUT - Duration::from_secs(1);
+        loop {
+            let snapshot = pane.snapshot().unwrap();
+            let lines = lines(&snapshot);
+            if lines.iter().any(|l| l == "END") {
+                break;
+            }
+            let last = lines
+                .iter()
+                .filter_map(|l| l.trim().parse::<usize>().ok())
+                .max();
+            progress.push(last);
+            assert!(
+                Instant::now() < deadline,
+                "END never showed; last line number every 100 ms (of {LINES}): {progress:?}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
         pane.write([0x04]).unwrap();
         assert!(wait_exit(&events).success());
     });
