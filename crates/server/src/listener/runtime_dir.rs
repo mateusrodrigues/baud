@@ -54,6 +54,18 @@ pub(crate) fn open(base: &Path, uid: u32) -> Result<RuntimeDir, BindError> {
     if !base.is_absolute() {
         return Err(BindError::NoRuntimeDir);
     }
+    // Resolve symlinks once, then make sure nobody else can change what the
+    // resolved path names. Later steps (the liveness probe, bind, the
+    // post-bind check) go through this path, so it must not be redirectable
+    // between those steps and the checks on the held descriptors.
+    let base = &std::fs::canonicalize(base).map_err(|e| match e.raw_os_error() {
+        Some(code) if code == Errno::NOTDIR.raw_os_error() => BindError::UnsafeRuntimeDir {
+            path: base.to_owned(),
+            reason: "it is not a directory".into(),
+        },
+        _ => BindError::io("cannot resolve runtime directory", base, e),
+    })?;
+    check_ancestors(base, uid)?;
     let base_fd = fs::open(
         base,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -104,6 +116,31 @@ pub(crate) fn open(base: &Path, uid: u32) -> Result<RuntimeDir, BindError> {
         return Err(BindError::LoosePermissions { path, mode });
     }
     Ok(RuntimeDir { path, fd })
+}
+
+/// Checks every directory above `base` (a canonical path): each must be
+/// owned by root or `uid`, and if group or others can write to it, it must be
+/// sticky (like `/tmp`), so nobody else can rename or replace the entry
+/// leading to `base`.
+fn check_ancestors(base: &Path, uid: u32) -> Result<(), BindError> {
+    for dir in base.ancestors().skip(1) {
+        let st = fs::statat(fs::CWD, dir, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| BindError::io("cannot stat", dir, e.into()))?;
+        let unsafe_dir = |reason: String| BindError::UnsafeRuntimeDir {
+            path: base.to_owned(),
+            reason: format!("its parent {} {reason}", dir.display()),
+        };
+        if st.st_uid != 0 && st.st_uid != uid {
+            return Err(unsafe_dir(format!("is owned by uid {}", st.st_uid)));
+        }
+        let mode = mode_bits(&st);
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(unsafe_dir(format!(
+                "has mode {mode:04o}: other users can write to it and it is not sticky"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Opens `baud` under `base_fd` without following a symlink, creating it

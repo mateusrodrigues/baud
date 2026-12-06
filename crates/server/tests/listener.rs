@@ -51,7 +51,9 @@ impl RuntimeDir {
             .mode(0o700)
             .create(&path)
             .unwrap();
-        Self(path)
+        // The listener works on the resolved path (macOS's temp dir sits
+        // behind a symlink).
+        Self(std::fs::canonicalize(path).unwrap())
     }
 
     fn config(&self) -> ListenerConfig {
@@ -496,4 +498,60 @@ fn owner_masking_umask_still_binds_twice() {
         assert_eq!(mode(&rt.baud()), 0o700, "umask {mask}");
         assert_eq!(mode(&rt.baud().join("default.lock")), 0o600, "umask {mask}");
     }
+}
+
+#[test]
+fn refuses_a_fifo_at_the_lock_path_without_hanging() {
+    let rt = RuntimeDir::new();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(rt.baud())
+        .unwrap();
+    let lock = rt.baud().join("default.lock");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let config = rt.config();
+    thread::spawn(move || tx.send(Listener::bind(&config).map(drop)).unwrap());
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("bind hung on a FIFO lock");
+    assert!(matches!(result, Err(BindError::Io { .. })), "{result:?}");
+}
+
+#[test]
+fn refuses_a_runtime_dir_under_a_parent_others_can_write() {
+    let parent = RuntimeDir::new();
+    // World-writable, not sticky: anyone could swap the runtime dir.
+    std::fs::set_permissions(&parent.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let base = parent.0.join("rt");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let err = Listener::bind(&ListenerConfig::new(&base)).unwrap_err();
+    assert!(matches!(err, BindError::UnsafeRuntimeDir { .. }), "{err:?}");
+    assert!(err.to_string().contains("not sticky"), "{err}");
+
+    // With the sticky bit (like /tmp) it is fine.
+    std::fs::set_permissions(&parent.0, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    Listener::bind(&ListenerConfig::new(&base)).unwrap();
+}
+
+#[test]
+fn resolves_a_symlinked_runtime_dir_to_its_target() {
+    let rt = RuntimeDir::new();
+    let links = RuntimeDir::new();
+    let link = links.0.join("rt");
+    std::os::unix::fs::symlink(&rt.0, &link).unwrap();
+    let listener = Listener::bind(&ListenerConfig::new(&link)).unwrap();
+    // Every later path operation uses the resolved path, which the link's
+    // owner can no longer redirect.
+    assert_eq!(listener.path(), rt.baud().join("default.sock"));
 }

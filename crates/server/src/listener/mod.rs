@@ -4,8 +4,11 @@
 //! [`Listener::bind`] sets up the socket and refuses to start on anything it
 //! can't trust:
 //!
-//! - The runtime directory (`$XDG_RUNTIME_DIR`) must belong to the server's
-//!   uid, with no group or other write bit.
+//! - The runtime directory (`$XDG_RUNTIME_DIR`) is resolved to its canonical
+//!   path and must belong to the server's uid, with no group or other write
+//!   bit. Every directory above it must be owned by root or the server's uid
+//!   and, if others can write to it, be sticky (like `/tmp`), so no other
+//!   user can redirect the path the socket is bound and probed through.
 //! - `baud/` inside it is created with mode 0700, or, if it exists, must be a
 //!   real directory (not a symlink) owned by the server's uid with mode 0700.
 //!   It is opened with `O_NOFOLLOW` and checked with `fstat` on the open
@@ -323,7 +326,9 @@ fn take_lock(
         lock_name,
         // Read-only is enough for flock, and still opens a file that a
         // umask masking owner bits created as 0400.
-        OFlags::CREATE | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        // NONBLOCK so a FIFO planted here fails the type check below
+        // instead of blocking the open; it doesn't change flock on a file.
+        OFlags::CREATE | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
     .map_err(|e| match e {
