@@ -1,9 +1,9 @@
 //! Protocol versions and the handshake's version choice.
 //!
 //! A protocol version is one integer, raised on every incompatible change.
-//! Compatible additions (a new method, a new optional field) don't raise it;
-//! peers find those through `api.list`. Both sides send the range they speak
-//! and use the highest version in both.
+//! Which changes count as compatible is settled when the protocol freezes for
+//! version 1 (#106); see `spec/protocol.md`. Both sides send the range they
+//! speak and use the highest version in both.
 
 use serde::{Deserialize, Serialize};
 

@@ -72,10 +72,22 @@ flow control may rely on per-pane transport streams (see
 Tracked in #31.
 
 A protocol version is a single non-negative integer. It goes up on every
-incompatible change. Compatible additions, such as a new method or a new
-optional field, don't change it; peers discover those with `api.list`.
-Version **0** is the unstable development protocol: until version 1, any
-change may break it and both sides must run the same build line.
+incompatible change. Version **0** is the unstable development protocol:
+until version 1, any change may break it and both sides must run the same
+build line. Which changes count as compatible takes effect when the protocol
+freezes for version 1 (#106). A new method is compatible; peers discover it
+with `api.list`.
+
+**TODO** (#106): whether adding an optional field is compatible. Today every
+decoder rejects unknown fields, so a new field in a result would break an
+older client. Two options:
+
+- Lenient (recommended): decoders ignore unknown fields in results, error
+  `data` and server notifications, and those schemas allow extra members.
+  Params stay strict; a client checks `api.describe` before sending a new
+  optional param. Adding a field is then compatible.
+- Strict: keep every object closed and count any added field as an
+  incompatible change that raises the version.
 
 The handshake is the control plane method `server.hello`, the client's first
 call on every connection:
