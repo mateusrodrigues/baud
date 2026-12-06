@@ -56,6 +56,7 @@ pub struct HelloParams {
 pub struct HelloResult {
     /// The version both sides use from here on: the highest one in both
     /// ranges.
+    #[schemars(range(max = u32::MAX))]
     pub protocol: ProtocolVersion,
     pub server: Software,
 }

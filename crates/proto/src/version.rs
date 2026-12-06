@@ -26,7 +26,9 @@ pub const SUPPORTED: VersionRange = VersionRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VersionRange {
+    #[schemars(range(max = u32::MAX))]
     pub min: ProtocolVersion,
+    #[schemars(range(max = u32::MAX))]
     pub max: ProtocolVersion,
 }
 

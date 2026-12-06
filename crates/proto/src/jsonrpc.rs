@@ -67,7 +67,7 @@ impl JsonSchema for V2 {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Id {
-    Number(i64),
+    Number(#[schemars(range(min = i64::MIN, max = i64::MAX))] i64),
     String(String),
 }
 

@@ -260,3 +260,42 @@ fn describe_matches_checked_in_files() {
         assert_eq!(d.result, result, "{}", m.name);
     }
 }
+
+/// Integers the schemas accept are exactly the ones the Rust types decode:
+/// the bounds of i32 (error codes), i64 (request ids) and u32 (protocol
+/// versions).
+#[test]
+fn integer_bounds_match_rust_types() {
+    let error = |code: Value| json!({"code": code, "message": "x"});
+    assert_valid("jsonrpc/error.json", &error(json!(i32::MIN)));
+    assert_valid("jsonrpc/error.json", &error(json!(i32::MAX)));
+    assert_invalid("jsonrpc/error.json", &error(json!(i64::from(i32::MAX) + 1)));
+    assert_invalid("jsonrpc/error.json", &error(json!(i64::from(i32::MIN) - 1)));
+    assert!(serde_json::from_value::<ErrorObject>(error(json!(i32::MAX))).is_ok());
+    assert!(serde_json::from_value::<ErrorObject>(error(json!(i64::from(i32::MAX) + 1))).is_err());
+
+    let request = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "api.list"});
+    assert_valid("jsonrpc/request.json", &request(json!(i64::MIN)));
+    assert_valid("jsonrpc/request.json", &request(json!(i64::MAX)));
+    assert_invalid("jsonrpc/request.json", &request(json!(i64::MAX as u64 + 1)));
+    assert_invalid("jsonrpc/request.json", &request(json!(u64::MAX)));
+    assert!(serde_json::from_value::<Request>(request(json!(i64::MAX))).is_ok());
+    assert!(serde_json::from_value::<Request>(request(json!(i64::MAX as u64 + 1))).is_err());
+
+    let range = |max: Value| {
+        json!({"protocol": {"min": 0, "max": max},
+               "client": {"name": "a", "version": "b"}})
+    };
+    let params = method_file::<Hello>("params");
+    assert_valid(&params, &range(json!(u32::MAX)));
+    assert_invalid(&params, &range(json!(u64::from(u32::MAX) + 1)));
+    assert!(serde_json::from_value::<HelloParams>(range(json!(u32::MAX))).is_ok());
+    assert!(serde_json::from_value::<HelloParams>(range(json!(u64::from(u32::MAX) + 1))).is_err());
+
+    let result =
+        |protocol: Value| json!({"protocol": protocol, "server": {"name": "a", "version": "b"}});
+    let file = method_file::<Hello>("result");
+    assert_valid(&file, &result(json!(u32::MAX)));
+    assert_invalid(&file, &result(json!(u64::from(u32::MAX) + 1)));
+    assert_invalid(&file, &result(json!(-1)));
+}

@@ -134,6 +134,8 @@ impl JsonSchema for ErrorCode {
             "description": "An error code. Known codes are listed in `examples`; receivers accept any integer.",
             "type": "integer",
             "format": "int32",
+            "minimum": i32::MIN,
+            "maximum": i32::MAX,
             "examples": known
         })
     }

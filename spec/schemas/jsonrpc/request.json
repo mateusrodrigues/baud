@@ -33,7 +33,9 @@
       "anyOf": [
         {
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808
         },
         {
           "type": "string"

@@ -7,6 +7,7 @@
       "description": "The version both sides use from here on: the highest one in both\nranges.",
       "type": "integer",
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 0
     },
     "server": {

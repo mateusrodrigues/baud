@@ -64,7 +64,9 @@
         -32002,
         -32003,
         -32004
-      ]
+      ],
+      "maximum": 2147483647,
+      "minimum": -2147483648
     },
     "ErrorObject": {
       "title": "Error",
@@ -93,7 +95,9 @@
       "anyOf": [
         {
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808
         },
         {
           "type": "string"
