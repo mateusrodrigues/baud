@@ -282,16 +282,21 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     // No EOF (the background `sleep` holds the PTY), so the exit is reported
     // once output goes quiet; everything the shell printed comes first. A
     // short scrollback keeps debug builds of the engine fast.
+    //
+    // FreeBSD revokes the controlling terminal when the session leader (the
+    // shell) exits, which ends the PTY (EOF) whatever holds it and discards
+    // output not read yet. There the shell waits before exiting so its
+    // output is read first; the exit then comes at EOF.
+    let tail = if cfg!(target_os = "freebsd") {
+        "; sleep 1"
+    } else {
+        ""
+    };
     let config = PaneConfig {
         scrollback_lines: 100,
     };
-    let (pane, events) = spawn_with(
-        &sh(concat!(
-            "sleep 100 & seq 1 2000; ",
-            r"printf '\033]7501;state=done\007'",
-        )),
-        config,
-    );
+    let script = format!(r"sleep 100 & seq 1 2000; printf '\033]7501;state=done\007'{tail}");
+    let (pane, events) = spawn_with(&sh(&script), config);
     let mut oscs = 0;
     let status = loop {
         match next_event(&events) {
