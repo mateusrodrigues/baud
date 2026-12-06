@@ -16,7 +16,9 @@ read the relevant docs. They live on claude.ai, not in this repo:
 
 - The plan's **Decisions** section is the source of truth for decisions. If
   code or an issue disagrees with it, flag the conflict instead of picking one.
-  When a decision changes, the plan's Decisions section is updated too.
+  When a decision changes, the plan's Decisions section is updated too, and
+  so are the sections of the plan and the other design docs that describe
+  the old choice, so no doc keeps arguing for an option that was dropped.
 - If the connectors aren't available, look in `.claude-docs/` for local copies
   (gitignored; may be stale). If neither works, say so rather than guess.
 - This repo is public. Don't copy private plan content into code, commits,
