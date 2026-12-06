@@ -385,3 +385,24 @@ fn null_error_data_survives_a_round_trip() {
     assert_eq!(missing.data, None);
     roundtrip(&Response::error(Some(1.into()), e));
 }
+
+#[test]
+fn error_data_decodes_from_objects_only() {
+    use baud_proto::methods::UnsupportedVersionData;
+    let err = |data: Value| ErrorObject::from_code(ErrorCode::UnsupportedVersion).with_data(data);
+
+    let ok = err(json!({"supported": {"min": 1, "max": 2}}));
+    let data: UnsupportedVersionData = ok.data_as().unwrap().unwrap();
+    assert_eq!(data.supported, VersionRange { min: 1, max: 2 });
+
+    for bad in [json!({"supported": [1, 2]}), json!([{"min": 1, "max": 2}])] {
+        assert!(
+            err(bad)
+                .data_as::<UnsupportedVersionData>()
+                .unwrap()
+                .is_err()
+        );
+    }
+    let none = ErrorObject::from_code(ErrorCode::UnsupportedVersion);
+    assert!(none.data_as::<UnsupportedVersionData>().is_none());
+}

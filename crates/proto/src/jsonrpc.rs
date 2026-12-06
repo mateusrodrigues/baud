@@ -396,6 +396,14 @@ impl ErrorObject {
         self.data = Some(data);
         self
     }
+
+    /// The `data` member decoded as `T` (such as
+    /// [`UnsupportedVersionData`](crate::methods::UnsupportedVersionData)),
+    /// accepting structs only as objects, like every other decode in this
+    /// crate. `None` if the error carries no `data`.
+    pub fn data_as<T: DeserializeOwned>(&self) -> Option<Result<T, serde_json::Error>> {
+        self.data.clone().map(strict::from_value)
+    }
 }
 
 impl fmt::Display for ErrorObject {
