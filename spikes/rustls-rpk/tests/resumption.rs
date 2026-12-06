@@ -305,3 +305,98 @@ async fn tcp_resumption_skips_verifier_too() {
         assert_eq!(out[1].1.as_deref(), Some(pair.client_key.spki()));
     }
 }
+
+/// Review of #132: on the server, quinn's `RecvStream::is_0rtt()` is
+/// `is_handshaking()` at the moment the application *accepts* the stream,
+/// not whether its data arrived in 0-RTT packets. A stream the client sent
+/// as 0-RTT, accepted after the handshake completes, reports `false`.
+///
+/// That is safe (a replayed 0-RTT flight can never complete the handshake,
+/// so anything read after completion is from a live, authenticated client),
+/// but it means the #61 rule has to be "act only on resync before the
+/// handshake completes", keyed on handshake state, not on the stream flag.
+#[tokio::test]
+async fn is_0rtt_reflects_accept_time() {
+    let pair = Pair::new(KeyAlg::Ed25519, KeyAlg::Ed25519);
+    let side = Side::new(Provider::AwsLcRs, Mode::RawPublicKey);
+    let server = quic::server_endpoint(pair.server_config(&side), true).unwrap();
+    let addr = server.local_addr().unwrap();
+    let ep = server.clone();
+    let srv = tokio::spawn(async move {
+        let mut flags = vec![];
+        for _ in 0..2 {
+            let incoming = ep.accept().await.unwrap();
+            let (conn, established) = incoming.accept().unwrap().into_0rtt().unwrap();
+            // Wait for the handshake before accepting the stream.
+            established.await;
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            flags.push(recv.is_0rtt());
+            recv.read_to_end(64).await.unwrap();
+            send.write_all(b"ok").await.unwrap();
+            send.finish().unwrap();
+            let _ = timeout(LIMIT, conn.closed()).await;
+        }
+        flags
+    });
+
+    let client = quic::client_endpoint(pair.client_config(&side)).unwrap();
+    full_handshake(&client, addr).await;
+    let (conn, accepted) = quic::connect(&client, addr)
+        .unwrap()
+        .into_0rtt()
+        .unwrap_or_else(|_| panic!("no 0-RTT"));
+    // Written before the handshake: this goes out as 0-RTT.
+    assert_eq!(request(&conn, b"resync 1").await.unwrap(), b"ok");
+    assert!(accepted.await, "server accepted the 0-RTT data");
+    conn.close(0u32.into(), b"");
+
+    let flags = srv.await.unwrap();
+    assert_eq!(
+        flags,
+        [false, false],
+        "early data accepted after the handshake is not flagged"
+    );
+    server.close(0u32.into(), b"");
+}
+
+/// Review of #132: the client side has the same resumption gap. A client
+/// that unpins a server but keeps its `ClientConfig` (and so its session
+/// cache) still resumes to that server and sends 0-RTT data, because TLS 1.3
+/// resumption doesn't run `verify_server_cert`. Building a new
+/// `ClientConfig` (fresh session cache) on every pin change closes it.
+#[tokio::test]
+async fn client_resumes_to_unpinned_server_unless_config_rebuilt() {
+    for provider in Provider::ALL {
+        let pair = Pair::new(KeyAlg::Ed25519, KeyAlg::P256);
+        let side = Side::new(provider, Mode::RawPublicKey);
+        let server = quic::server_endpoint(pair.server_config(&side), true).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut seen = spawn_server(server.clone(), pair.server_pins.clone(), Mode::RawPublicKey);
+        let client = quic::client_endpoint(pair.client_config(&side)).unwrap();
+
+        full_handshake(&client, addr).await;
+        seen.recv().await.unwrap().unwrap();
+
+        pair.client_pins.unpin(pair.server_key.spki());
+
+        // Same config: resumes, and the 0-RTT request reaches the server.
+        let (conn, accepted) = quic::connect(&client, addr)
+            .unwrap()
+            .into_0rtt()
+            .unwrap_or_else(|_| panic!("{provider:?}: no 0-RTT"));
+        assert_eq!(request(&conn, b"resync 9").await.unwrap(), b"ok");
+        assert!(
+            accepted.await,
+            "{provider:?}: resumed to an unpinned server"
+        );
+        let early = seen.recv().await.unwrap().unwrap();
+        assert!(early.is_0rtt && early.data == b"resync 9", "{provider:?}");
+        conn.close(0u32.into(), b"");
+
+        // Rebuilt config (fresh session cache): the verifier runs and refuses.
+        let fresh = quic::client_endpoint(pair.client_config(&side)).unwrap();
+        let err = quic::connect(&fresh, addr).unwrap().await.unwrap_err();
+        assert!(err.to_string().contains("NotPinned"), "{provider:?}: {err}");
+        server.close(0u32.into(), b"");
+    }
+}

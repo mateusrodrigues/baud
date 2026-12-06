@@ -451,6 +451,11 @@ impl Side {
 
 /// The client's rustls config: TLS 1.3 only, pinned server key, the device
 /// key as client auth, no SNI, early data on (quinn needs it for 0-RTT).
+///
+/// The config owns the TLS session cache. Resumption skips
+/// `verify_server_cert`, so a cached ticket would still resume (and send
+/// 0-RTT) to a server whose key has since been unpinned. Build a new config
+/// whenever `server_pins` changes for that server.
 pub fn client_config(
     side: &Side,
     key: &DeviceKey,

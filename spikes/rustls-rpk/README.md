@@ -4,9 +4,10 @@ Mutual TLS 1.3 with RFC 7250 raw public keys (RPK) works in rustls 0.23.48.
 It works on both crypto providers, with Ed25519 and P-256 keys, through
 quinn and through tokio-rustls + tokio-tungstenite, using one rustls config
 per side for both paths. Peers are pinned by a custom verifier, and every
-negative case below is refused during the handshake. Two things the server
-must handle itself: session resumption (and so 0-RTT) skips the client
-verifier, and quinn doesn't turn on 0-RTT for a custom rustls config.
+negative case below is refused during the handshake. Three things Baud
+must handle itself: session resumption (and so 0-RTT) skips the pin check on
+both sides, quinn doesn't turn on 0-RTT for a custom rustls config, and
+quinn's per-stream 0-RTT flag can't tell the server which data was early.
 
 This is throwaway code that answers questions with tests. It isn't the shape
 of `baud-auth`.
@@ -23,7 +24,7 @@ netsim's dev-dependencies and CI job.
 
 ```sh
 cd spikes/rustls-rpk
-cargo test                                    # 18 tests, about 10 s
+cargo test                                    # 20 tests, about 10 s
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo run --release --example rpk_demo        # size/CPU table below
@@ -119,8 +120,18 @@ rustls configs.
 - **0-RTT works with raw public keys** on both providers and both key types.
   - The server sees the device's SPKI while the early data is still arriving;
     rustls restores it from the ticket.
-  - `RecvStream::is_0rtt()` marks the streams that arrived as early data.
-    That is the hook #61 needs to allow only resync requests in 0-RTT.
+  - **The hook for #61 is the handshake state, not `RecvStream::is_0rtt()`.**
+    On the server, quinn 0.11 sets `is_0rtt()` from `is_handshaking()` at the
+    moment the application *accepts* the stream, not from the packets the
+    data came in. A stream the client sent as 0-RTT but the server accepts
+    after the handshake completes reports `false`
+    (`is_0rtt_reflects_accept_time`). That case is safe: a replayed 0-RTT
+    flight can never complete the handshake, so anything handled after
+    completion comes from a live, authenticated client. So the rule for #61
+    is: before the handshake completes (the server's `ZeroRttAccepted` from
+    `into_0rtt()` resolves on completion), act only on a resync request.
+    Defer everything else until completion. `is_0rtt() == true` is a correct
+    "accepted early" signal, but `false` doesn't mean "not early data".
 - **Gotcha 1:** quinn's `QuicServerConfig::try_from(rustls::ServerConfig)`
   keeps `max_early_data_size` as given, which is 0 by default. Only quinn's own
   `with_single_cert` helpers set `u32::MAX`. So with a custom rustls config,
@@ -135,6 +146,16 @@ rustls configs.
   the server re-checks the pin store on every connection, resumed or not,
   before acting on any request, 0-RTT included. Tests cover both the gap and
   the re-check.
+- **The client has the same gap.** A client that unpins a server key but
+  keeps using the same `ClientConfig`, and so the same session cache, still
+  resumes to that server and sends it 0-RTT data. `verify_server_cert` isn't
+  run on resumption either
+  (`client_resumes_to_unpinned_server_unless_config_rebuilt`). The exposure
+  is limited: resuming needs the server's own session state. It matters
+  when a server key is rotated or reported compromised. The fix: build a new
+  `ClientConfig`, with a fresh session cache, whenever the client's pin set
+  for a server changes. Re-checking `peer_identity()` after connecting comes
+  too late, because the 0-RTT data has already been sent.
 - **Rejection reasons don't reach the client.** If the server rejects a
   client key, the client has already finished its side of the TLS 1.3
   handshake, so it sees "connection lost". quinn reports the connect itself as
@@ -240,9 +261,13 @@ is about the same in both modes.
   with `signature_algorithms` limited to those two.
 - Re-check the pin store on every connection, resumed or not, before handling
   any request, and log the SPKI fingerprint of every failure.
-- Turn on 0-RTT (`max_early_data_size = u32::MAX`) only together with #61,
-  where streams with `is_0rtt()` may carry only a resync request and the pin
-  re-check runs first.
+- Turn on 0-RTT (`max_early_data_size = u32::MAX`) only together with #61.
+  Before the handshake completes, the server acts only on a resync request,
+  after the pin re-check. Everything else waits for completion. Don't rely
+  on `RecvStream::is_0rtt()` for this (see question 2).
+- On the client, rebuild the `ClientConfig` (fresh session cache) whenever
+  the pins for a server change, so a cached ticket can't resume to an
+  unpinned server.
 
 **#62 (WebSocket fallback).** Use tokio-rustls with tokio-tungstenite, built
 from the same client and server configs. Leave early data off and refuse
