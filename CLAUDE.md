@@ -96,10 +96,10 @@ target's paths) and `vt-ghostty-macos` (the ghostty commands, on
 `crates/vt/**`). On FreeBSD: `freebsd` runs `cargo xtask ci server` in a
 FreeBSD VM (`vmactions/freebsd-vm`) on the server's paths. The libghostty-vt
 bindings can't build for FreeBSD yet, so the server must keep building with
-baud-vt's default (alacritty) backend there. netsim runs on Linux only. A
-target's
-paths are its crates, the workspace crates they depend on, and the shared
-files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
+baud-vt's default (alacritty) backend there. netsim runs on Linux only.
+
+A target's paths are its crates, the workspace crates they depend on, and the
+shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
 `crates/xtask/`, the workflow). When a crate gains a path dependency on
 another workspace crate, update the patterns in the `changes` job. A push to
 `main` runs everything. Run the matching `cargo xtask ci <target>` before
