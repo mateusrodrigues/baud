@@ -40,9 +40,15 @@ first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
 Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
 Push relay and distro packaging live in separate repos.
 
-- `crates/server` (`baud-server`): server daemon, including the PTY layer.
+- `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
+  panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
+  local Unix socket listener (`listener`), the object model (`model`), its
+  persistence across restarts (`persist`) and the event bus (`events`).
+  Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
-- `crates/proto` (`baud-proto`): wire protocol types.
+- `crates/proto` (`baud-proto`): wire protocol types. So far the control
+  plane: the JSON-RPC envelope, error codes, methods, versions and the JSON
+  Schemas generated from them (spec in `spec/protocol.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
@@ -50,11 +56,13 @@ Push relay and distro packaging live in separate repos.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed) plus the
   `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+- `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
+  libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
+  fallback (default). See its README.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-All crates but `netsim` are stubs so far. `crates/xtask` (`cargo xtask`) and
-`crates/vt` (libghostty-vt) are coming from sibling PRs.
+`client-core`, `auth`, `ffi` and `cli` are still stubs.
 
 Outside the crates:
 
@@ -62,6 +70,9 @@ Outside the crates:
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
 - `packaging/`: build recipes only.
+- `spikes/`: throwaway prototypes that answer a question with tests, each its
+  own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
+  QUIC and WebSocket). See each one's README.
 
 ## Commands
 
@@ -86,19 +97,22 @@ cargo xtask ci netsim
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
+cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
+cargo test -p baud-server --features ghostty
 ```
 
 CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
-`cargo xtask ci <target>`), `vt-ghostty` (the two commands above, on
-`crates/vt/**`) and `xtask` (clippy and tests for xtask itself). On macOS:
-`macos` (`cargo xtask ci server` and `cargo xtask ci core`, each on its own
-target's paths) and `vt-ghostty-macos` (the ghostty commands, on
-`crates/vt/**`). On FreeBSD: `freebsd` runs `cargo xtask ci server` in a
-FreeBSD VM (`vmactions/freebsd-vm`) on the server's paths. The libghostty-vt
-bindings can't build for FreeBSD yet, so the server must keep building with
-baud-vt's default (alacritty) backend there. netsim runs on Linux only.
+`cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
+on `crates/vt/**` and `crates/server/**`) and `xtask` (clippy and tests for
+xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
+ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
+four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
+`cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
+server's paths. The libghostty-vt bindings can't build for FreeBSD yet, so
+the server must keep building with baud-vt's default (alacritty) backend
+there. netsim runs on Linux only.
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,

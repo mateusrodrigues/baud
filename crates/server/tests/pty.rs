@@ -311,3 +311,86 @@ fn login_shell_rejects_arguments() {
     let err = Pty::spawn(PtyCommand::login_shell().arg("-c")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn notify_runs_when_output_arrives_and_at_eof() {
+    let (mut pty, output) = Pty::spawn(&sh("read _; printf done")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    output.set_notify(move || {
+        let _ = tx.send(());
+    });
+    // Nothing buffered yet, so no call until the program prints.
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    // Input through a second handle, from another thread.
+    let input = pty.input().unwrap();
+    thread::spawn(move || input.write_all(b"\n").unwrap())
+        .join()
+        .unwrap();
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while !output.is_eof() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(left).expect("no notify");
+        while let Ok(bytes) = output.try_recv() {
+            seen.extend_from_slice(&bytes);
+        }
+    }
+    assert!(
+        contains(&seen, b"done"),
+        "{:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(pty.wait().unwrap().success());
+}
+
+#[test]
+fn notify_set_after_eof_runs_at_once() {
+    let (mut pty, output) = Pty::spawn(PtyCommand::new("echo").arg("hi")).unwrap();
+    read_to_eof(&output);
+    let (tx, rx) = mpsc::channel();
+    output.set_notify(move || {
+        let _ = tx.send(());
+    });
+    // On the calling thread, before `set_notify` returns.
+    assert!(rx.try_recv().is_ok());
+    assert!(pty.wait().unwrap().success());
+}
+
+#[test]
+fn a_blocked_input_write_can_be_cancelled() {
+    // `sleep` never reads, so once the PTY's input queue is full a write
+    // waits for good, unless it is cancelled. Raw mode, because in canonical
+    // mode the kernel discards input past a full line instead of pushing
+    // back. The program stays alive throughout, so nothing but the cancel
+    // can end the write.
+    let (mut pty, output) = Pty::spawn(&sh("stty raw -echo; echo ready; exec sleep 100")).unwrap();
+    read_until(&output, "ready");
+    let input = pty.input().unwrap();
+    let canceller = input.canceller();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(input.write_all(&vec![b'x'; 1024 * 1024]));
+    });
+    // Still blocked after a while.
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    canceller.cancel();
+    let err = rx
+        .recv_timeout(TIMEOUT)
+        .expect("write not cancelled")
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(pty.try_wait().unwrap().is_none(), "sleep exited");
+    // The Pty's own (uncancellable) writes still work on the shared,
+    // now non-blocking, master.
+    let (mut cat, output) = Pty::spawn(&PtyCommand::new("cat")).unwrap();
+    let paste = vec![b'y'; 256 * 1024];
+    let reader = thread::spawn(move || read_until(&output, "END").len());
+    // Canonical mode caps a line at 4096 bytes, so write it in lines.
+    for line in paste.chunks(1023) {
+        cat.write_all(line).unwrap();
+        cat.write_all(b"\n").unwrap();
+    }
+    cat.write_all(b"END\n").unwrap();
+    assert!(reader.join().unwrap() > paste.len());
+    cat.kill().unwrap();
+}

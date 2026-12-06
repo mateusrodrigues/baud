@@ -172,6 +172,7 @@ dependencies = [
 name = "baud-server"
 version = "0.1.0"
 dependencies = [
+ "baud-vt",
  "crc32fast",
  "libc",
  "portable-pty",
