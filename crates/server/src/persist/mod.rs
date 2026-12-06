@@ -9,7 +9,8 @@
 //! - `snapshot.journal`: the changes made since that snapshot, appended and
 //!   fsynced as they happen, because a crash gives no chance to save. It
 //!   starts with a header naming the snapshot generation it belongs to; each
-//!   record is a length, a CRC-32 and a JSON list of upserts and removals.
+//!   record is a length with its own CRC-32, a CRC-32 of the payload, and a
+//!   JSON list of upserts and removals.
 //!
 //! Clients are not persisted: none are connected after a restart. Terminal
 //! contents, scrollback and processes are not persisted either. A restored
@@ -158,7 +159,12 @@ impl Store {
         dir: impl AsRef<Path>,
         options: Options,
     ) -> Result<(Self, Model<H>), PersistError> {
-        let dir = dir.as_ref().to_owned();
+        // Absolute, so the store keeps working if the current directory
+        // changes, and every directory it creates has a parent to sync.
+        let dir = std::path::absolute(dir.as_ref()).map_err(|source| PersistError::Io {
+            path: dir.as_ref().to_owned(),
+            source,
+        })?;
         let io_err = |path: &Path| {
             let path = path.to_owned();
             move |source| PersistError::Io { path, source }
@@ -227,6 +233,8 @@ impl Store {
         // off a torn record.
         if recovery.created {
             file::write_snapshot(&dir, 0, &image)?;
+        } else {
+            file::restrict_path(&snapshot_path)?;
         }
         let (journal, journal_len) = match keep_journal {
             Some(good_len) => {
@@ -291,6 +299,11 @@ impl Store {
         let next = Image::of(model);
         let ops = self.recorded.diff(&next);
         if ops.is_empty() {
+            // Nothing new, but a failed compaction may have left a snapshot
+            // ahead of the recorded state; finish it before reporting success.
+            if self.unfinished_compaction {
+                self.compact()?;
+            }
             return Ok(false);
         }
         let record = Record {

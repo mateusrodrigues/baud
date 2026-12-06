@@ -26,8 +26,10 @@ const SNAPSHOT_FORMAT: &str = "baud-snapshot";
 const JOURNAL_MAGIC: &[u8; 8] = b"BAUDJRNL";
 /// Magic, version (u32 LE), generation (u64 LE).
 pub const JOURNAL_HEADER_LEN: u64 = 20;
-/// Payload length (u32 LE), CRC-32 of the payload (u32 LE).
-const FRAME_HEADER_LEN: usize = 8;
+/// Payload length (u32 LE), CRC-32 of those 4 length bytes (u32 LE), CRC-32
+/// of the payload (u32 LE). The length has its own checksum so a damaged
+/// length can't pass for a record cut short by a crash.
+const FRAME_HEADER_LEN: usize = 12;
 /// Larger records are treated as damage, not allocated.
 const MAX_RECORD_LEN: u32 = 64 << 20;
 
@@ -153,11 +155,11 @@ pub fn open_journal(path: &Path) -> Result<File, PersistError> {
     Ok(file)
 }
 
-/// Reads a journal. A record that runs past the end of the file, or the last
-/// record failing its checksum, or an all-zero tail is what a crash in the
-/// middle of an append leaves: it ends the journal. Anything else that
-/// doesn't check out, with bytes after it, is corruption, because dropping
-/// it would also drop the whole records that follow.
+/// Reads a journal. What a crash in the middle of an append leaves ends it:
+/// a frame cut short by the end of the file, a last frame failing its
+/// checksum, or zeros where the rest of a frame should be (a file extended
+/// but not yet written). Anything else that doesn't check out is corruption,
+/// because dropping it would also drop the whole records that follow.
 pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
     let bytes = fs::read(path).map_err(io_err(path))?;
     let header_len = JOURNAL_HEADER_LEN as usize;
@@ -167,19 +169,29 @@ pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
     check_version(path, version)?;
     let generation = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
+    let zeros_from = |i: usize| {
+        bytes
+            .get(i..)
+            .is_none_or(|rest| rest.iter().all(|&b| b == 0))
+    };
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
 
     let mut records = Vec::new();
     let mut pos = header_len;
     while pos < bytes.len() {
-        // A file extended but not yet written (after a crash) reads as zeros.
-        if bytes[pos..].iter().all(|&b| b == 0) {
+        if zeros_from(pos) || bytes.len() - pos < FRAME_HEADER_LEN {
             break;
         }
-        let Some(frame) = bytes.get(pos..pos + FRAME_HEADER_LEN) else {
-            break;
-        };
-        let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes"));
-        let crc = u32::from_le_bytes(frame[4..].try_into().expect("4 bytes"));
+        let len = u32_at(pos);
+        if crc32fast::hash(&bytes[pos..pos + 4]) != u32_at(pos + 4) {
+            if zeros_from(pos + 4) {
+                break;
+            }
+            return Err(corrupt(
+                path,
+                format!("record at byte {pos} has a damaged length"),
+            ));
+        }
         if len > MAX_RECORD_LEN {
             return Err(corrupt(
                 path,
@@ -191,7 +203,7 @@ pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
         let Some(payload) = bytes.get(start..end) else {
             break;
         };
-        if crc32fast::hash(payload) != crc {
+        if crc32fast::hash(payload) != u32_at(pos + 8) {
             if end == bytes.len() {
                 break;
             }
@@ -242,6 +254,7 @@ pub fn frame(record: &Record, limit: u64) -> Option<Vec<u8>> {
         .filter(|&len| len <= MAX_RECORD_LEN && u64::from(len) <= limit)?;
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&len.to_le_bytes()).to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
     out.extend_from_slice(&payload);
     Some(out)
@@ -279,6 +292,18 @@ fn create_private(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Makes an existing file owner-only.
+pub fn restrict_path(path: &Path) -> Result<(), PersistError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io_err(path))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn restrict_file(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -303,8 +328,13 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)?;
     // Outermost first, so each parent's own entry is durable before it.
     for created in missing.iter().rev() {
-        if let Some(parent) = created.parent().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(parent)?;
+        if let Some(parent) = created.parent() {
+            // A relative path's first component lives in the current directory.
+            sync_dir(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })?;
         }
     }
     #[cfg(unix)]

@@ -213,7 +213,9 @@ fn a_checksummed_record_that_does_not_parse_is_corruption() {
     let path = dir.join(JOURNAL_FILE);
     let mut journal = fs::read(&path).unwrap();
     let payload = b"{\"seq\":2,\"ops\":[{\"explode\":1}]}";
-    journal.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let len = (payload.len() as u32).to_le_bytes();
+    journal.extend_from_slice(&len);
+    journal.extend_from_slice(&crc32fast::hash(&len).to_le_bytes());
     journal.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     journal.extend_from_slice(payload);
     fs::write(&path, &journal).unwrap();
@@ -418,12 +420,15 @@ fn files_are_0600_and_directories_0700() {
     assert_eq!(mode(&dir.join(JOURNAL_FILE)), 0o600);
     drop(store);
 
-    // Loose permissions from elsewhere are tightened on open.
+    // Loose permissions from elsewhere are tightened on open, without
+    // waiting for a compaction.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(dir.join(JOURNAL_FILE), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(dir.join(SNAPSHOT_FILE), fs::Permissions::from_mode(0o644)).unwrap();
     let (mut store, _) = open(&dir, never_compact());
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(&dir.join(JOURNAL_FILE)), 0o600);
+    assert_eq!(mode(&dir.join(SNAPSHOT_FILE)), 0o600);
     fs::set_permissions(dir.join(SNAPSHOT_FILE), fs::Permissions::from_mode(0o644)).unwrap();
     store.compact().unwrap();
     assert_eq!(mode(&dir.join(SNAPSHOT_FILE)), 0o600);
@@ -667,4 +672,40 @@ fn refused_state_is_not_repaired() {
         journal,
         "stale journal kept"
     );
+}
+
+#[test]
+fn a_damaged_length_before_the_last_record_is_refused() {
+    let dir = test_dir("damaged_length");
+    let steps = record_steps(&dir, 3);
+    let path = dir.join(JOURNAL_FILE);
+    let mut journal = fs::read(&path).unwrap();
+    // Bit 16 of record 2's length: it would now run past the end of the file.
+    journal[steps[0].1 as usize + 2] ^= 0x01;
+    fs::write(&path, &journal).unwrap();
+
+    let err = Store::open::<()>(&dir, never_compact()).unwrap_err();
+    assert!(matches!(err, PersistError::Corrupt { .. }), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), journal);
+}
+
+#[test]
+fn an_unchanged_model_still_finishes_a_failed_compaction() {
+    let dir = test_dir("unchanged_after_failure");
+    // Every change is too large for this journal, so it goes to a snapshot.
+    let (mut store, mut m) = open(&dir, opts(100));
+    let blocker = dir.join(format!("{JOURNAL_FILE}.tmp"));
+    fs::create_dir(&blocker).unwrap();
+    let n = m.create_session(label("gone"));
+    // The new snapshot lands, then starting its journal fails.
+    assert!(store.record(&m).is_err());
+    // The caller rolls back, so there is nothing new to record.
+    m.close_session(n.session).unwrap();
+    fs::remove_dir(&blocker).unwrap();
+    assert!(!store.record(&m).unwrap());
+    drop(store);
+
+    let (_, back) = open(&dir, opts(100));
+    assert_eq!(state(&back), state(&m));
+    assert_eq!(back.sessions().count(), 0);
 }
