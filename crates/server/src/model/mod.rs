@@ -40,9 +40,10 @@
 //!
 //! Sizes: every window has a size in cells ([`Window::size`]), shared by all
 //! its blocks' terminals through [`Layout::cells`]. Clients report their
-//! viewport with [`Model::set_client_size`], and the [`SizePolicy`] picks
-//! which attached client's viewport sets the size of all of a session's
-//! windows (by default the latest active one; see [`Model::touch_client`]).
+//! viewport with [`Model::set_client_size`], and the [`SizePolicy`] (the
+//! server default, or the session's own) picks the size of all of a
+//! session's windows: by default the latest active client's (see
+//! [`Model::touch_client`]), or the smallest, or a fixed size.
 //! Windows whose size changed are collected for [`Model::take_resized`].
 //! Splits and moves fail with [`LayoutError::NoSpace`] rather than make a
 //! block smaller than [`MIN_BLOCK`], and dividers stop before that.
@@ -62,7 +63,7 @@ pub use label::{Label, LabelError};
 pub use layout::{
     CellRect, Direction, Layout, LayoutError, MIN_RATIO, Node, Orientation, Rect, Split,
 };
-pub use size::{DEFAULT_WINDOW_SIZE, DIVIDER_CELLS, MIN_BLOCK, Size, SizePolicy};
+pub use size::{DEFAULT_WINDOW_SIZE, DIVIDER_CELLS, MIN_BLOCK, Size, SizeCause, SizePolicy};
 
 /// A group of related work, holding one or more windows (tabs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,9 +72,17 @@ pub struct Session {
     label: Option<Label>,
     windows: Vec<WindowId>,
     active_window: WindowId,
+    /// Overrides the server's default size policy for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_policy: Option<SizePolicy>,
 }
 
 impl Session {
+    /// This session's own size policy, if it overrides the server default.
+    pub fn size_policy(&self) -> Option<SizePolicy> {
+        self.size_policy
+    }
+
     pub fn id(&self) -> SessionId {
         self.id
     }
@@ -496,8 +505,12 @@ impl<H> Model<H> {
                 label,
                 windows: vec![window],
                 active_window: window,
+                size_policy: None,
             },
         );
+        // A fixed default size applies from the start.
+        self.apply_size_policy(session);
+        self.resized.remove(&window);
         NewSession {
             session,
             window,
@@ -886,23 +899,31 @@ impl<H> Model<H> {
 
     /// Records `client`'s viewport in cells (`None` if it has none, say while
     /// minimized) and resizes its session's windows if the policy says so.
-    /// Reporting a size is not activity by itself.
+    /// A resize the user made counts as activity; others don't (see
+    /// [`SizeCause`]).
     pub fn set_client_size(
         &mut self,
         client: ClientId,
         size: Option<Size>,
+        cause: SizeCause,
     ) -> Result<(), ModelError> {
-        let c = self.client_mut(client)?;
-        c.size = size;
-        if let Some(s) = c.attached {
-            self.apply_size_policy(s);
+        self.client_mut(client)?.size = size;
+        match cause {
+            SizeCause::User => self.touch_client(client),
+            SizeCause::Automatic => {
+                if let Some(s) = self.clients[&client].attached {
+                    self.apply_size_policy(s);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    /// Marks `client` as the most recently active one, as when it sends
-    /// input. Under [`SizePolicy::LatestActive`] its viewport then sets its
-    /// session's size.
+    /// Marks `client` as the most recently active one. Call it for input the
+    /// user sends: keystrokes, pastes, mouse clicks and scrolls in a pane.
+    /// Not for focus alone, so glancing at another device doesn't take the
+    /// size. Under [`SizePolicy::LatestActive`] the client's viewport then
+    /// sets its session's size.
     pub fn touch_client(&mut self, client: ClientId) -> Result<(), ModelError> {
         self.clock += 1;
         let clock = self.clock;
@@ -914,17 +935,44 @@ impl<H> Model<H> {
         Ok(())
     }
 
-    pub fn size_policy(&self) -> SizePolicy {
+    /// The server's default size policy, from its config.
+    pub fn default_size_policy(&self) -> SizePolicy {
         self.size_policy
     }
 
-    /// Sets the server's size policy and applies it to every session.
-    pub fn set_size_policy(&mut self, policy: SizePolicy) {
+    /// Sets the server's default size policy and applies it to every
+    /// session without an override.
+    pub fn set_default_size_policy(&mut self, policy: SizePolicy) {
         self.size_policy = policy;
         let sessions: Vec<_> = self.sessions.keys().copied().collect();
         for s in sessions {
             self.apply_size_policy(s);
         }
+    }
+
+    /// Overrides the size policy for `session`, or with `None` returns it to
+    /// the server default. Returns the old override. The override is saved
+    /// with the session.
+    pub fn set_session_size_policy(
+        &mut self,
+        session: SessionId,
+        policy: Option<SizePolicy>,
+    ) -> Result<Option<SizePolicy>, ModelError> {
+        let s = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(ModelError::NotFound(session.into()))?;
+        let old = std::mem::replace(&mut s.size_policy, policy);
+        self.apply_size_policy(session);
+        Ok(old)
+    }
+
+    /// The policy in force for `session`: its override, else the default.
+    pub fn size_policy_of(&self, session: SessionId) -> Result<SizePolicy, ModelError> {
+        Ok(self
+            .session_ref(session)?
+            .size_policy
+            .unwrap_or(self.size_policy))
     }
 
     /// Windows whose size changed since the last call, so the runtime can
@@ -938,15 +986,22 @@ impl<H> Model<H> {
             .collect()
     }
 
-    /// The size the policy picks for `session`'s windows, if any attached
-    /// client has reported one.
+    /// The size the session's policy picks for its windows. `None` when it
+    /// depends on clients and no attached client has reported a size.
     fn policy_size(&self, session: SessionId) -> Option<Size> {
-        match self.size_policy {
+        let sizes = || self.clients_of(session).filter_map(|c| c.size);
+        match self.size_policy_of(session).ok()? {
+            // Ties (as among clients restored with no activity) go to the
+            // most recently connected.
             SizePolicy::LatestActive => self
                 .clients_of(session)
                 .filter_map(|c| Some((c.last_active, c.size?)))
                 .max_by_key(|&(t, _)| t)
                 .map(|(_, size)| size),
+            SizePolicy::Smallest => {
+                sizes().reduce(|a, b| Size::new(a.cols.min(b.cols), a.rows.min(b.rows)))
+            }
+            SizePolicy::Fixed(size) => Some(size),
         }
     }
 

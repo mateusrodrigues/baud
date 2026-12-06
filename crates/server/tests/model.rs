@@ -3,7 +3,8 @@
 
 use baud_server::model::{
     BlockId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK, MIN_RATIO, Model,
-    ModelError, ObjectId, Orientation, Rect, ResolveError, Scope, Size, WindowId,
+    ModelError, ObjectId, Orientation, Rect, ResolveError, Scope, Size, SizeCause, SizePolicy,
+    WindowId,
 };
 
 fn label(s: &str) -> Option<Label> {
@@ -668,11 +669,26 @@ fn random_operations_keep_invariants() {
                     // A viewport report, sometimes below any layout's minimum.
                     if let Some(c) = rng.pick(&clients) {
                         let size = Size::new(1 + rng.below(200) as u16, 1 + rng.below(60) as u16);
-                        m.set_client_size(c, Some(size)).unwrap();
+                        let cause = rng.pick(&[SizeCause::User, SizeCause::Automatic]).unwrap();
+                        m.set_client_size(c, Some(size), cause).unwrap();
                     }
                 }
                 15 => {
-                    if let Some(c) = rng.pick(&clients) {
+                    if rng.below(4) == 0 {
+                        // Switch a session's policy, or return it to the default.
+                        if let Some(s) = rng.pick(&sessions) {
+                            let policy = [
+                                None,
+                                Some(SizePolicy::LatestActive),
+                                Some(SizePolicy::Smallest),
+                                Some(SizePolicy::Fixed(Size::new(
+                                    1 + rng.below(120) as u16,
+                                    1 + rng.below(40) as u16,
+                                ))),
+                            ][rng.below(4)];
+                            m.set_session_size_policy(s, policy).unwrap();
+                        }
+                    } else if let Some(c) = rng.pick(&clients) {
                         m.touch_client(c).unwrap();
                     }
                 }
@@ -726,7 +742,8 @@ fn latest_active_client_sets_the_size_of_every_window() {
     assert!(m.take_resized().is_empty());
 
     let big = Size::new(200, 50);
-    m.set_client_size(desk, Some(big)).unwrap();
+    m.set_client_size(desk, Some(big), SizeCause::Automatic)
+        .unwrap();
     assert_eq!(window_size(&m, n.window), big);
     assert_eq!(window_size(&m, w2), big);
     assert_eq!(window_size(&m, other.window), DEFAULT_WINDOW_SIZE);
@@ -739,23 +756,35 @@ fn latest_active_client_sets_the_size_of_every_window() {
     // A phone attaches: it is now the latest active client.
     let phone = m.connect_client(None);
     let small = Size::new(40, 20);
-    m.set_client_size(phone, Some(small)).unwrap();
+    m.set_client_size(phone, Some(small), SizeCause::Automatic)
+        .unwrap();
     m.attach(phone, n.session).unwrap();
     assert_eq!(window_size(&m, n.window), small);
     // New windows take the session's size.
     let w3 = m.create_window(n.session, None).unwrap().window;
     assert_eq!(window_size(&m, w3), small);
 
-    // Typing on the desktop takes the size back; a size report alone doesn't.
+    // Typing on the desktop takes the size back; an automatic size report
+    // from the phone (say, rotation) doesn't.
     m.touch_client(desk).unwrap();
     assert_eq!(window_size(&m, w3), big);
-    m.set_client_size(phone, Some(Size::new(41, 20))).unwrap();
+    m.set_client_size(phone, Some(Size::new(41, 20)), SizeCause::Automatic)
+        .unwrap();
+    assert_eq!(window_size(&m, w3), big);
+    // Resizing the phone's window by hand does.
+    m.set_client_size(phone, Some(Size::new(42, 20)), SizeCause::User)
+        .unwrap();
+    assert_eq!(window_size(&m, w3), Size::new(42, 20));
+    m.set_client_size(phone, Some(Size::new(41, 20)), SizeCause::Automatic)
+        .unwrap();
+    m.touch_client(desk).unwrap();
     assert_eq!(window_size(&m, w3), big);
 
     // A client that withdraws its size, or leaves, hands it on.
-    m.set_client_size(desk, None).unwrap();
+    m.set_client_size(desk, None, SizeCause::Automatic).unwrap();
     assert_eq!(window_size(&m, n.window), Size::new(41, 20));
-    m.set_client_size(desk, Some(big)).unwrap();
+    m.set_client_size(desk, Some(big), SizeCause::Automatic)
+        .unwrap();
     m.touch_client(desk).unwrap();
     m.detach(desk).unwrap();
     assert_eq!(window_size(&m, n.window), Size::new(41, 20));
@@ -835,7 +864,8 @@ fn move_block_into_a_full_block_changes_nothing() {
     let n = m.create_session(None);
     let c = m.connect_client(None);
     m.attach(c, n.session).unwrap();
-    m.set_client_size(c, Some(Size::new(4, 1))).unwrap();
+    m.set_client_size(c, Some(Size::new(4, 1)), SizeCause::Automatic)
+        .unwrap();
     let b = m.split(n.block, Direction::Right, None).unwrap();
     let other = m.create_window(n.session, None).unwrap();
     let before = serde_json::to_value(&m).unwrap();
@@ -861,7 +891,8 @@ fn a_window_smaller_than_its_layout_keeps_its_ratios() {
     let n = m.create_session(None);
     let c = m.connect_client(None);
     m.attach(c, n.session).unwrap();
-    m.set_client_size(c, Some(Size::new(80, 24))).unwrap();
+    m.set_client_size(c, Some(Size::new(80, 24)), SizeCause::Automatic)
+        .unwrap();
     let b = m.split(n.block, Direction::Right, None).unwrap();
     m.split(b, Direction::Right, None).unwrap();
     m.split(n.block, Direction::Down, None).unwrap();
@@ -869,7 +900,8 @@ fn a_window_smaller_than_its_layout_keeps_its_ratios() {
     let layout = m.window(n.window).unwrap().layout().clone();
     let cells = m.window(n.window).unwrap().cells();
 
-    m.set_client_size(c, Some(Size::new(3, 1))).unwrap();
+    m.set_client_size(c, Some(Size::new(3, 1)), SizeCause::Automatic)
+        .unwrap();
     let w = m.window(n.window).unwrap();
     assert_eq!(w.size(), Size::new(3, 1));
     assert_eq!(w.effective_size(), Size::new(6, 2));
@@ -878,12 +910,14 @@ fn a_window_smaller_than_its_layout_keeps_its_ratios() {
         assert!(r.cols >= MIN_BLOCK.cols && r.rows >= MIN_BLOCK.rows);
     }
     // Growing back restores the layout as it was.
-    m.set_client_size(c, Some(Size::new(80, 24))).unwrap();
+    m.set_client_size(c, Some(Size::new(80, 24)), SizeCause::Automatic)
+        .unwrap();
     assert_eq!(m.window(n.window).unwrap().cells(), cells);
 
     // Dragging while small is clamped to what fits at the small size: the
     // right side needs 4 of the 6 columns.
-    m.set_client_size(c, Some(Size::new(3, 1))).unwrap();
+    m.set_client_size(c, Some(Size::new(3, 1)), SizeCause::Automatic)
+        .unwrap();
     let r = m.set_divider(n.block, Direction::Right, 0.9).unwrap();
     assert!((r - 2.0 / 6.0).abs() < 1e-12, "{r}");
     ok(&m);
@@ -895,7 +929,8 @@ fn sizes_serialize_and_old_snapshots_get_the_default() {
     let n = m.create_session(None);
     let c = m.connect_client(None);
     m.attach(c, n.session).unwrap();
-    m.set_client_size(c, Some(Size::new(120, 40))).unwrap();
+    m.set_client_size(c, Some(Size::new(120, 40)), SizeCause::Automatic)
+        .unwrap();
     let json = serde_json::to_value(&m).unwrap();
     let w = &json["windows"][&n.window.to_string()];
     assert_eq!(w["size"], serde_json::json!({"cols": 120, "rows": 40}));
@@ -935,7 +970,8 @@ fn focus_moves_follow_the_cells_not_the_ratios() {
     m.set_divider(c, Direction::Down, 0.2).unwrap();
     let client = m.connect_client(None);
     m.attach(client, n.session).unwrap();
-    m.set_client_size(client, Some(Size::new(4, 2))).unwrap();
+    m.set_client_size(client, Some(Size::new(4, 2)), SizeCause::Automatic)
+        .unwrap();
 
     let w = m.window(n.window).unwrap();
     for (_, r) in w.cells() {
@@ -953,4 +989,99 @@ fn focus_moves_follow_the_cells_not_the_ratios() {
     assert_eq!(m.focus_direction(n.window, Direction::Right), Ok(Some(d)));
     assert_eq!(m.focus_direction(n.window, Direction::Up), Ok(Some(c)));
     assert_eq!(m.focus_direction(n.window, Direction::Right), Ok(None));
+}
+
+#[test]
+fn smallest_and_fixed_policies_and_session_overrides() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let other = m.create_session(None);
+    let (desk, phone, watcher) = (
+        m.connect_client(None),
+        m.connect_client(None),
+        m.connect_client(None),
+    );
+    for c in [desk, phone] {
+        m.attach(c, n.session).unwrap();
+    }
+    m.attach(watcher, other.session).unwrap();
+    m.set_client_size(desk, Some(Size::new(200, 30)), SizeCause::Automatic)
+        .unwrap();
+    m.set_client_size(phone, Some(Size::new(40, 50)), SizeCause::Automatic)
+        .unwrap();
+    m.set_client_size(watcher, Some(Size::new(100, 30)), SizeCause::Automatic)
+        .unwrap();
+    m.touch_client(desk).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(200, 30));
+    assert_eq!(m.size_policy_of(n.session), Ok(SizePolicy::LatestActive));
+
+    // Smallest takes each dimension's minimum, whoever is active.
+    assert_eq!(
+        m.set_session_size_policy(n.session, Some(SizePolicy::Smallest)),
+        Ok(None)
+    );
+    assert_eq!(window_size(&m, n.window), Size::new(40, 30));
+    m.touch_client(desk).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(40, 30));
+    m.detach(phone).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(200, 30));
+    m.attach(phone, n.session).unwrap();
+
+    // The other session keeps the server default.
+    assert_eq!(window_size(&m, other.window), Size::new(100, 30));
+
+    // A fixed size holds whatever clients do.
+    let fixed = Size::new(120, 40);
+    m.set_session_size_policy(n.session, Some(SizePolicy::Fixed(fixed)))
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), fixed);
+    m.set_client_size(desk, Some(Size::new(10, 10)), SizeCause::User)
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), fixed);
+
+    // Back to the default: latest active again.
+    assert_eq!(
+        m.set_session_size_policy(n.session, None),
+        Ok(Some(SizePolicy::Fixed(fixed)))
+    );
+    assert_eq!(window_size(&m, n.window), Size::new(10, 10));
+
+    // A fixed server default applies to new sessions from the start and to
+    // sessions without an override, not to those with one.
+    m.set_session_size_policy(other.session, Some(SizePolicy::LatestActive))
+        .unwrap();
+    m.set_default_size_policy(SizePolicy::Fixed(fixed));
+    assert_eq!(window_size(&m, n.window), fixed);
+    assert_eq!(window_size(&m, other.window), Size::new(100, 30));
+    let third = m.create_session(None);
+    assert_eq!(window_size(&m, third.window), fixed);
+    assert!(!m.take_resized().contains(&third.window));
+    ok(&m);
+}
+
+#[test]
+fn session_size_policy_overrides_are_saved() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let plain = m.create_session(None);
+    let fixed = SizePolicy::Fixed(Size::new(120, 40));
+    m.set_session_size_policy(n.session, Some(fixed)).unwrap();
+    let json = serde_json::to_value(&m).unwrap();
+    assert_eq!(
+        json["sessions"][&n.session.to_string()]["size_policy"],
+        serde_json::json!({"fixed": {"cols": 120, "rows": 40}})
+    );
+    // No override, no field: older snapshots load unchanged.
+    assert!(
+        json["sessions"][&plain.session.to_string()]
+            .get("size_policy")
+            .is_none()
+    );
+    let back: Model = serde_json::from_value(json).unwrap();
+    assert_eq!(back.session(n.session).unwrap().size_policy(), Some(fixed));
+    assert_eq!(back.session(plain.session).unwrap().size_policy(), None);
+    assert_eq!(
+        serde_json::to_value(SizePolicy::Smallest).unwrap(),
+        serde_json::json!("smallest")
+    );
 }

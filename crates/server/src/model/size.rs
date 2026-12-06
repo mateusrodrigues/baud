@@ -53,12 +53,39 @@ pub const DIVIDER_CELLS: u16 = 0;
 pub const DEFAULT_WINDOW_SIZE: Size = Size::new(80, 24);
 
 /// Which attached client's viewport sets the size of a session's windows.
+///
+/// The server has a default ([`Model::set_default_size_policy`]) and each
+/// session may override it ([`Model::set_session_size_policy`]).
+///
+/// [`Model::set_default_size_policy`]: super::Model::set_default_size_policy
+/// [`Model::set_session_size_policy`]: super::Model::set_session_size_policy
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SizePolicy {
-    /// The client that attached, typed or otherwise acted most recently sets
-    /// the size; the others letterbox. The plan's default.
+    /// The client that acted most recently (attached, sent input, or was
+    /// resized by its user) sets the size; the others letterbox. The default.
     #[default]
     LatestActive,
+    /// The smallest viewport in each dimension across attached clients, so
+    /// every client shows the whole window. A small client shrinks it for
+    /// everyone.
+    Smallest,
+    /// Always this size, whoever is attached: stable for scripts, CI and
+    /// recordings. Every client letterboxes or scales.
+    Fixed(Size),
+}
+
+/// Why a client's viewport changed, which decides whether the report counts
+/// as activity under [`SizePolicy::LatestActive`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeCause {
+    /// The user resized the client, as by dragging a desktop window. Counts
+    /// as activity, so this client takes over the size.
+    User,
+    /// Anything else: rotation, an on-screen keyboard, a window getting focus
+    /// or layout changes in the client. Recorded, but not activity, so it
+    /// doesn't take the size from the client being typed on.
+    Automatic,
 }
