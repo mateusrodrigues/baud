@@ -41,10 +41,13 @@ Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
 Push relay and distro packaging live in separate repos.
 
 - `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
-  panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread) and the
-  object model (`model`). Feature `ghostty` switches it to libghostty-vt.
+  panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
+  object model (`model`) and the event bus (`events`). Feature `ghostty`
+  switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
-- `crates/proto` (`baud-proto`): wire protocol types.
+- `crates/proto` (`baud-proto`): wire protocol types. So far the control
+  plane: the JSON-RPC envelope, error codes, methods, versions and the JSON
+  Schemas generated from them (spec in `spec/protocol.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
@@ -58,7 +61,7 @@ Push relay and distro packaging live in separate repos.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-`client-core`, `proto`, `auth`, `ffi` and `cli` are still stubs.
+`client-core`, `auth`, `ffi` and `cli` are still stubs.
 
 Outside the crates:
 
@@ -66,6 +69,9 @@ Outside the crates:
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
 - `packaging/`: build recipes only.
+- `spikes/`: throwaway prototypes that answer a question with tests, each its
+  own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
+  QUIC and WebSocket). See each one's README.
 
 ## Commands
 
