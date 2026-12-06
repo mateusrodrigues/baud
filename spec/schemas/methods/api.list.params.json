@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NoParams",
+  "description": "Params for a method that takes none. Sent as `{}` or left out.",
+  "type": "object",
+  "additionalProperties": false
+}

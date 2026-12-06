@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Request",
+  "description": "A call that expects a response with the same `id`.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/Id"
+    },
+    "jsonrpc": {
+      "$ref": "#/$defs/JsonRpcVersion"
+    },
+    "method": {
+      "type": "string"
+    },
+    "params": {
+      "description": "Method parameters. Baud's methods take an object (named parameters).",
+      "type": [
+        "object",
+        "array"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "jsonrpc",
+    "id",
+    "method"
+  ],
+  "$defs": {
+    "Id": {
+      "description": "A request id: a string or an integer.\n\nJSON-RPC also allows fractional numbers but discourages them; Baud\nrejects them, and rejects `null` in a request (a request with a null id is\nnot a request).",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "JsonRpcVersion": {
+      "description": "JSON-RPC protocol version; always \"2.0\".",
+      "const": "2.0"
+    }
+  }
+}
