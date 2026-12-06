@@ -248,3 +248,113 @@ impl Transport {
         }
     }
 }
+
+// ------------------------------------------------- controlled transport
+
+/// A loopback UDP relay between a QUIC client and server. While held, it
+/// forwards the client's Initial and 0-RTT packets but queues any datagram
+/// that carries a Handshake or 1-RTT packet. The server therefore can't
+/// complete the handshake (it never sees the client's Finished) until
+/// `release()`. That makes "the server inspects early data during the
+/// handshake" deterministic instead of a scheduling race.
+pub struct Gate {
+    pub addr: std::net::SocketAddr,
+    hold: tokio::sync::watch::Sender<bool>,
+}
+
+impl Gate {
+    pub async fn new(server: std::net::SocketAddr) -> Self {
+        use tokio::net::UdpSocket;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(server).await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let (hold, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut client = None;
+            let mut queue: Vec<Vec<u8>> = vec![];
+            let (mut up, mut down) = (vec![0u8; 65536], vec![0u8; 65536]);
+            loop {
+                tokio::select! {
+                    r = front.recv_from(&mut up) => {
+                        let Ok((n, src)) = r else { return };
+                        client = Some(src);
+                        let dgram = &up[..n];
+                        if *rx.borrow() && carries_handshake_or_1rtt(dgram) {
+                            queue.push(dgram.to_vec());
+                        } else {
+                            let _ = back.send(dgram).await;
+                        }
+                    }
+                    r = back.recv(&mut down) => {
+                        let Ok(n) = r else { return };
+                        if let Some(c) = client {
+                            let _ = front.send_to(&down[..n], c).await;
+                        }
+                    }
+                    r = rx.changed() => {
+                        if r.is_err() { return }
+                        if !*rx.borrow() {
+                            for d in queue.drain(..) {
+                                let _ = back.send(&d).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { addr, hold }
+    }
+
+    /// Start queueing the client's Handshake and 1-RTT packets.
+    pub fn hold(&self) {
+        self.hold.send_replace(true);
+    }
+
+    /// Forward the queued packets and stop queueing.
+    pub fn release(&self) {
+        self.hold.send_replace(false);
+    }
+}
+
+/// QUIC variable-length integer: (value, bytes used).
+fn varint(b: &[u8]) -> Option<(usize, usize)> {
+    let first = *b.first()?;
+    let len = 1usize << (first >> 6);
+    let mut v = u64::from(first & 0x3f);
+    for &x in b.get(1..len)? {
+        v = (v << 8) | u64::from(x);
+    }
+    Some((v as usize, len))
+}
+
+/// Whether a (possibly coalesced) QUIC v1 datagram contains a Handshake or
+/// 1-RTT (short header) packet. Unparseable input counts as "yes", so the
+/// gate errs on holding.
+fn carries_handshake_or_1rtt(mut d: &[u8]) -> bool {
+    while let Some(&b0) = d.first() {
+        if b0 & 0x80 == 0 {
+            return true; // short header
+        }
+        let ty = (b0 >> 4) & 0x03;
+        if ty == 2 {
+            return true; // Handshake
+        }
+        let parse = || -> Option<usize> {
+            let mut i = 5; // first byte + version
+            i += 1 + usize::from(*d.get(i)?); // DCID
+            i += 1 + usize::from(*d.get(i)?); // SCID
+            if ty == 0 {
+                let (tok, n) = varint(d.get(i..)?)?; // Initial token
+                i += n + tok;
+            }
+            let (len, n) = varint(d.get(i..)?)?;
+            Some(i + n + len)
+        };
+        match parse() {
+            Some(end) if end <= d.len() => d = &d[end..],
+            _ => return true,
+        }
+    }
+    false
+}

@@ -21,6 +21,9 @@ struct Seen {
     peer_spki_early: Option<Vec<u8>>,
     /// Whether that SPKI is in the pin store right now.
     still_pinned: bool,
+    /// Whether the handshake had finished when the server handled the
+    /// request (read it and decided). False means it acted mid-handshake.
+    established_when_handled: bool,
 }
 
 /// Accept connections forever, accepting 0-RTT, and report the first uni
@@ -39,7 +42,7 @@ fn spawn_server(
                 let r = async {
                     let connecting = incoming.accept().map_err(|e| e.to_string())?;
                     // Server side: always Ok; lets streams opened in 0-RTT through.
-                    let (conn, _) = connecting
+                    let (conn, mut established) = connecting
                         .into_0rtt()
                         .map_err(|_| "into_0rtt failed".to_string())?;
                     let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
@@ -51,6 +54,8 @@ fn spawn_server(
                     let still_pinned = peer_spki_early
                         .as_deref()
                         .is_some_and(|k| pins.is_pinned(k));
+                    let established_when_handled =
+                        futures_util::FutureExt::now_or_never(&mut established).is_some();
                     if still_pinned {
                         send.write_all(b"ok").await.map_err(|e| e.to_string())?;
                         send.finish().map_err(|e| e.to_string())?;
@@ -64,6 +69,7 @@ fn spawn_server(
                             is_0rtt,
                             peer_spki_early,
                             still_pinned,
+                            established_when_handled,
                         },
                     ))
                 }
@@ -115,7 +121,8 @@ async fn zero_rtt_with_raw_public_keys() {
             let pair = Pair::new(alg, alg);
             let side = Side::new(provider, Mode::RawPublicKey);
             let server = quic::server_endpoint(pair.server_config(&side), true).unwrap();
-            let addr = server.local_addr().unwrap();
+            let gate = Gate::new(server.local_addr().unwrap()).await;
+            let addr = gate.addr;
             let mut seen =
                 spawn_server(server.clone(), pair.server_pins.clone(), Mode::RawPublicKey);
             let client = quic::client_endpoint(pair.client_config(&side)).unwrap();
@@ -131,14 +138,23 @@ async fn zero_rtt_with_raw_public_keys() {
             let first = seen.recv().await.unwrap().unwrap();
             assert!(!first.is_0rtt, "{what}");
 
-            // Second connection: resync request in 0-RTT.
+            // Second connection: resync request in 0-RTT. The gate holds the
+            // client's Finished, so the server handles the request while the
+            // handshake is still in progress.
+            gate.hold();
             let (conn, accepted) = quic::connect(&client, addr)
                 .unwrap()
                 .into_0rtt()
                 .unwrap_or_else(|_| panic!("{what}: no 0-RTT after a ticket"));
             let reply = request(&conn, b"resync 42").await;
-            assert!(accepted.await, "{what}: server refused 0-RTT");
             assert_eq!(reply.as_deref(), Ok(&b"ok"[..]), "{what}");
+            let early = seen.recv().await.unwrap().unwrap();
+            assert!(
+                !early.established_when_handled,
+                "{what}: server's handshake finished while the gate held the client's Finished"
+            );
+            gate.release();
+            assert!(accepted.await, "{what}: server refused 0-RTT");
             let alpn = conn
                 .handshake_data()
                 .unwrap()
@@ -153,7 +169,6 @@ async fn zero_rtt_with_raw_public_keys() {
                 "{what}"
             );
 
-            let early = seen.recv().await.unwrap().unwrap();
             assert_eq!(early.data, b"resync 42", "{what}");
             assert!(early.is_0rtt, "{what}: stream not flagged as 0-RTT");
             assert_eq!(
@@ -195,7 +210,8 @@ async fn revoked_device_resumes_unless_server_rechecks() {
         let pair = Pair::new(KeyAlg::Ed25519, KeyAlg::Ed25519);
         let side = Side::new(provider, Mode::RawPublicKey);
         let server = quic::server_endpoint(pair.server_config(&side), true).unwrap();
-        let addr = server.local_addr().unwrap();
+        let gate = Gate::new(server.local_addr().unwrap()).await;
+        let addr = gate.addr;
         let mut seen = spawn_server(server.clone(), pair.server_pins.clone(), Mode::RawPublicKey);
         let client = quic::client_endpoint(pair.client_config(&side)).unwrap();
 
@@ -203,6 +219,10 @@ async fn revoked_device_resumes_unless_server_rechecks() {
         seen.recv().await.unwrap().unwrap();
 
         pair.server_pins.unpin(pair.client_key.spki());
+
+        // Hold the client's Finished: the server sees the 0-RTT request and
+        // closes while the handshake is still in progress.
+        gate.hold();
 
         // Resumed + 0-RTT: the TLS layer lets it through, and the early data
         // reaches the application before anyone has looked at the pin store.
@@ -212,7 +232,7 @@ async fn revoked_device_resumes_unless_server_rechecks() {
             .unwrap_or_else(|_| panic!("no 0-RTT"));
         let reply = request(&conn, b"resync 7").await;
         let early = seen.recv().await.unwrap().unwrap();
-        assert!(early.is_0rtt);
+        assert!(early.is_0rtt && !early.established_when_handled);
         assert_eq!(early.data, b"resync 7");
         assert_eq!(
             early.peer_spki_early.as_deref(),
@@ -230,6 +250,7 @@ async fn revoked_device_resumes_unless_server_rechecks() {
         assert!(reply.is_err(), "{reply:?}");
         let closed = timeout(LIMIT, conn.closed()).await.unwrap().to_string();
         assert!(closed.contains("during the handshake"), "{closed}");
+        gate.release();
 
         // A fresh client config (no ticket) is refused by the verifier.
         let fresh = quic::client_endpoint(pair.client_config(&side)).unwrap();
@@ -311,10 +332,11 @@ async fn tcp_resumption_skips_verifier_too() {
 /// not whether its data arrived in 0-RTT packets. A stream the client sent
 /// as 0-RTT, accepted after the handshake completes, reports `false`.
 ///
-/// That is safe (a replayed 0-RTT flight can never complete the handshake,
-/// so anything read after completion is from a live, authenticated client),
-/// but it means the #61 rule has to be "act only on resync before the
-/// handshake completes", keyed on handshake state, not on the stream flag.
+/// That is safe once the handshake has *succeeded* (a replayed 0-RTT flight
+/// can never complete it), but the #61 rule has to be keyed on successful
+/// establishment, not on the stream flag: act only on resync before it, and
+/// after awaiting `ZeroRttAccepted` check `close_reason()`, since on the
+/// server that future also resolves when the handshake fails.
 #[tokio::test]
 async fn is_0rtt_reflects_accept_time() {
     let pair = Pair::new(KeyAlg::Ed25519, KeyAlg::Ed25519);
@@ -328,7 +350,10 @@ async fn is_0rtt_reflects_accept_time() {
             let incoming = ep.accept().await.unwrap();
             let (conn, established) = incoming.accept().unwrap().into_0rtt().unwrap();
             // Wait for the handshake before accepting the stream.
+            // On the server this future also resolves if the handshake
+            // fails (its bool is meaningless), so check the connection.
             established.await;
+            assert!(conn.close_reason().is_none(), "handshake failed");
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             flags.push(recv.is_0rtt());
             recv.read_to_end(64).await.unwrap();
@@ -370,7 +395,8 @@ async fn client_resumes_to_unpinned_server_unless_config_rebuilt() {
         let pair = Pair::new(KeyAlg::Ed25519, KeyAlg::P256);
         let side = Side::new(provider, Mode::RawPublicKey);
         let server = quic::server_endpoint(pair.server_config(&side), true).unwrap();
-        let addr = server.local_addr().unwrap();
+        let gate = Gate::new(server.local_addr().unwrap()).await;
+        let addr = gate.addr;
         let mut seen = spawn_server(server.clone(), pair.server_pins.clone(), Mode::RawPublicKey);
         let client = quic::client_endpoint(pair.client_config(&side)).unwrap();
 
@@ -378,6 +404,7 @@ async fn client_resumes_to_unpinned_server_unless_config_rebuilt() {
         seen.recv().await.unwrap().unwrap();
 
         pair.client_pins.unpin(pair.server_key.spki());
+        gate.hold();
 
         // Same config: resumes, and the 0-RTT request reaches the server.
         let (conn, accepted) = quic::connect(&client, addr)
@@ -385,12 +412,16 @@ async fn client_resumes_to_unpinned_server_unless_config_rebuilt() {
             .into_0rtt()
             .unwrap_or_else(|_| panic!("{provider:?}: no 0-RTT"));
         assert_eq!(request(&conn, b"resync 9").await.unwrap(), b"ok");
+        let early = seen.recv().await.unwrap().unwrap();
+        assert!(
+            early.is_0rtt && !early.established_when_handled && early.data == b"resync 9",
+            "{provider:?}"
+        );
+        gate.release();
         assert!(
             accepted.await,
             "{provider:?}: resumed to an unpinned server"
         );
-        let early = seen.recv().await.unwrap().unwrap();
-        assert!(early.is_0rtt && early.data == b"resync 9", "{provider:?}");
         conn.close(0u32.into(), b"");
 
         // Rebuilt config (fresh session cache): the verifier runs and refuses.

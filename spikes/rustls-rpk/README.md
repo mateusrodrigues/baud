@@ -38,7 +38,7 @@ authentication.
 |---|---|
 | `src/lib.rs` | Device keys, `PinStore`, the two pinning verifiers, the client and server configs, and QUIC/WebSocket helpers |
 | `tests/handshake.rs` | Positive matrix and the negative cases (questions 1, 3, 4) |
-| `tests/resumption.rs` | 0-RTT, ALPN on resumption, revocation against session tickets (question 2) |
+| `tests/resumption.rs` | 0-RTT, ALPN on resumption, revocation against session tickets on both sides (question 2). The 0-RTT tests run through `Gate` (`tests/common/mod.rs`), a loopback UDP relay that holds the client's Handshake and 1-RTT packets, so the server always inspects early data mid-handshake |
 | `tests/external_signer.rs` | A P-256 key that only exposes "sign this", as Secure Enclave and StrongBox do |
 | `examples/rpk_demo.rs` | Bytes and CPU: RPK compared with the self-signed certificate fallback |
 
@@ -127,11 +127,15 @@ rustls configs.
     after the handshake completes reports `false`
     (`is_0rtt_reflects_accept_time`). That case is safe: a replayed 0-RTT
     flight can never complete the handshake, so anything handled after
-    completion comes from a live, authenticated client. So the rule for #61
-    is: before the handshake completes (the server's `ZeroRttAccepted` from
-    `into_0rtt()` resolves on completion), act only on a resync request.
-    Defer everything else until completion. `is_0rtt() == true` is a correct
-    "accepted early" signal, but `false` doesn't mean "not early data".
+    completion comes from a live, authenticated client. But "completion" has
+    to mean *success*: on the server, the `ZeroRttAccepted` future from
+    `into_0rtt()` also resolves when the handshake fails (its bool is
+    meaningless there), and buffered streams can still be accepted from a
+    closed connection. So the rule for #61 is: before successful
+    establishment, act only on a resync request; await `ZeroRttAccepted`,
+    then require `close_reason().is_none()` before handling anything else.
+    `is_0rtt() == true` is a correct "accepted early" signal, but `false`
+    doesn't mean "not early data".
 - **Gotcha 1:** quinn's `QuicServerConfig::try_from(rustls::ServerConfig)`
   keeps `max_early_data_size` as given, which is 0 by default. Only quinn's own
   `with_single_cert` helpers set `u32::MAX`. So with a custom rustls config,
@@ -262,8 +266,9 @@ is about the same in both modes.
 - Re-check the pin store on every connection, resumed or not, before handling
   any request, and log the SPKI fingerprint of every failure.
 - Turn on 0-RTT (`max_early_data_size = u32::MAX`) only together with #61.
-  Before the handshake completes, the server acts only on a resync request,
-  after the pin re-check. Everything else waits for completion. Don't rely
+  Before the handshake has completed successfully, the server acts only on a
+  resync request, after the pin re-check. Everything else waits until
+  `ZeroRttAccepted` has resolved and `close_reason()` is `None`. Don't rely
   on `RecvStream::is_0rtt()` for this (see question 2).
 - On the client, rebuild the `ClientConfig` (fresh session cache) whenever
   the pins for a server change, so a cached ticket can't resume to an
