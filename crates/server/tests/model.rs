@@ -2,8 +2,8 @@
 //! operation sequence that checks the invariants after every step.
 
 use baud_server::model::{
-    BlockId, Direction, Label, LayoutError, MIN_RATIO, Model, ModelError, ObjectId, ResolveError,
-    Scope,
+    BlockId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK, MIN_RATIO, Model,
+    ModelError, ObjectId, Orientation, Rect, ResolveError, Scope, Size, WindowId,
 };
 
 fn label(s: &str) -> Option<Label> {
@@ -435,6 +435,87 @@ fn check_tiling(m: &Model) {
     }
 }
 
+/// Every window's cells tile its effective size with no block under the
+/// minimum, and all of a session's windows share one size.
+fn check_cells(m: &Model) {
+    for s in m.sessions() {
+        let size = m.window(s.windows()[0]).unwrap().size();
+        for &w in s.windows() {
+            let win = m.window(w).unwrap();
+            assert_eq!(win.size(), size);
+            let eff = win.effective_size();
+            assert!(eff.cols >= size.cols && eff.rows >= size.rows);
+            let cells = win.cells();
+            let area: u32 = cells
+                .iter()
+                .map(|(_, r)| u32::from(r.cols) * u32::from(r.rows))
+                .sum();
+            assert_eq!(area, u32::from(eff.cols) * u32::from(eff.rows));
+            for (i, (_, a)) in cells.iter().enumerate() {
+                assert!(
+                    a.cols >= MIN_BLOCK.cols && a.rows >= MIN_BLOCK.rows,
+                    "{a:?}"
+                );
+                assert!(a.col + a.cols <= eff.cols && a.row + a.rows <= eff.rows);
+                for (_, b) in &cells[i + 1..] {
+                    let ox = (a.col + a.cols).min(b.col + b.cols) as i32 - a.col.max(b.col) as i32;
+                    let oy = (a.row + a.rows).min(b.row + b.rows) as i32 - a.row.max(b.row) as i32;
+                    assert!(ox <= 0 || oy <= 0, "overlap {a:?} {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The tree-based neighbor lookup agrees with a brute-force search over the
+/// layout's rectangles: the block across the edge sharing the longest
+/// stretch of it, ties to the first in reading order.
+fn check_neighbors(m: &Model) {
+    const EPS: f64 = 1e-9;
+    for w in m.windows_in(Scope::Server) {
+        let layout = m.window(w).unwrap().layout();
+        let rects = layout.rects();
+        for &(b, r) in &rects {
+            for dir in [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ] {
+                // (edge position, span start, span end) of a rect's side.
+                let side = |r: &Rect, d: Direction| match d {
+                    Direction::Left => (r.x, r.y, r.y + r.height),
+                    Direction::Right => (r.x + r.width, r.y, r.y + r.height),
+                    Direction::Up => (r.y, r.x, r.x + r.width),
+                    Direction::Down => (r.y + r.height, r.x, r.x + r.width),
+                };
+                let opposite = match dir {
+                    Direction::Left => Direction::Right,
+                    Direction::Right => Direction::Left,
+                    Direction::Up => Direction::Down,
+                    Direction::Down => Direction::Up,
+                };
+                let (edge, start, end) = side(&r, dir);
+                let overlaps: Vec<(BlockId, f64)> = rects
+                    .iter()
+                    .filter(|&&(c, _)| c != b)
+                    .filter_map(|(c, cr)| {
+                        let (e, s, t) = side(cr, opposite);
+                        let o = end.min(t) - start.max(s);
+                        ((e - edge).abs() < EPS && o > EPS).then_some((*c, o))
+                    })
+                    .collect();
+                let longest = overlaps.iter().map(|&(_, o)| o).fold(0.0, f64::max);
+                let expected = overlaps
+                    .iter()
+                    .find(|&&(_, o)| o >= longest * (1.0 - 1e-9))
+                    .map(|&(c, _)| c);
+                assert_eq!(layout.neighbor(b, dir), Ok(expected), "{b} {dir:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn random_operations_keep_invariants() {
     for seed in 1..=64u64 {
@@ -446,7 +527,7 @@ fn random_operations_keep_invariants() {
             let windows = m.windows_in(Scope::Server);
             let sessions: Vec<_> = m.sessions().map(|s| s.id()).collect();
             let dir = rng.direction();
-            match rng.below(14) {
+            match rng.below(16) {
                 0 => {
                     m.create_session(None);
                 }
@@ -457,7 +538,10 @@ fn random_operations_keep_invariants() {
                 }
                 2..=4 => {
                     if let Some(b) = rng.pick(&blocks) {
-                        m.split(b, dir, None).unwrap();
+                        match m.split(b, dir, None) {
+                            Ok(_) | Err(ModelError::Layout(LayoutError::NoSpace { .. })) => {}
+                            Err(e) => panic!("{e}"),
+                        }
                     }
                 }
                 5 | 6 => {
@@ -491,7 +575,9 @@ fn random_operations_keep_invariants() {
                 10 => {
                     if let (Some(a), Some(b)) = (rng.pick(&blocks), rng.pick(&blocks)) {
                         let r = m.move_block(a, b, dir);
-                        assert!(r.is_ok() || a == b);
+                        let no_space =
+                            matches!(r, Err(ModelError::Layout(LayoutError::NoSpace { .. })));
+                        assert!(r.is_ok() || a == b || no_space);
                         if r.is_ok() {
                             assert_eq!(m.block(a).unwrap().window(), m.block(b).unwrap().window());
                         }
@@ -524,6 +610,18 @@ fn random_operations_keep_invariants() {
                         }
                     }
                 }
+                14 => {
+                    // A viewport report, sometimes below any layout's minimum.
+                    if let Some(c) = rng.pick(&clients) {
+                        let size = Size::new(1 + rng.below(200) as u16, 1 + rng.below(60) as u16);
+                        m.set_client_size(c, Some(size)).unwrap();
+                    }
+                }
+                15 => {
+                    if let Some(c) = rng.pick(&clients) {
+                        m.touch_client(c).unwrap();
+                    }
+                }
                 12 => {
                     let c = m.connect_client(None);
                     clients.push(c);
@@ -544,10 +642,226 @@ fn random_operations_keep_invariants() {
                 panic!("seed {seed}: {e}");
             }
             check_tiling(&m);
+            check_cells(&m);
+            check_neighbors(&m);
         }
         // The state survives a serde round trip unchanged.
         let json = serde_json::to_value(&m).unwrap();
         let back: Model = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), json);
     }
+}
+
+fn window_size(m: &Model, w: WindowId) -> Size {
+    m.window(w).unwrap().size()
+}
+
+#[test]
+fn latest_active_client_sets_the_size_of_every_window() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let w2 = m.create_window(n.session, None).unwrap().window;
+    let other = m.create_session(None);
+    assert_eq!(window_size(&m, n.window), DEFAULT_WINDOW_SIZE);
+
+    // Attaching without a size changes nothing.
+    let desk = m.connect_client(None);
+    m.attach(desk, n.session).unwrap();
+    assert_eq!(window_size(&m, n.window), DEFAULT_WINDOW_SIZE);
+    assert!(m.take_resized().is_empty());
+
+    let big = Size::new(200, 50);
+    m.set_client_size(desk, Some(big)).unwrap();
+    assert_eq!(window_size(&m, n.window), big);
+    assert_eq!(window_size(&m, w2), big);
+    assert_eq!(window_size(&m, other.window), DEFAULT_WINDOW_SIZE);
+    let mut resized = m.take_resized();
+    resized.sort();
+    let mut want = vec![n.window, w2];
+    want.sort();
+    assert_eq!(resized, want);
+
+    // A phone attaches: it is now the latest active client.
+    let phone = m.connect_client(None);
+    let small = Size::new(40, 20);
+    m.set_client_size(phone, Some(small)).unwrap();
+    m.attach(phone, n.session).unwrap();
+    assert_eq!(window_size(&m, n.window), small);
+    // New windows take the session's size.
+    let w3 = m.create_window(n.session, None).unwrap().window;
+    assert_eq!(window_size(&m, w3), small);
+
+    // Typing on the desktop takes the size back; a size report alone doesn't.
+    m.touch_client(desk).unwrap();
+    assert_eq!(window_size(&m, w3), big);
+    m.set_client_size(phone, Some(Size::new(41, 20))).unwrap();
+    assert_eq!(window_size(&m, w3), big);
+
+    // A client that withdraws its size, or leaves, hands it on.
+    m.set_client_size(desk, None).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(41, 20));
+    m.set_client_size(desk, Some(big)).unwrap();
+    m.touch_client(desk).unwrap();
+    m.detach(desk).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(41, 20));
+    m.attach(desk, n.session).unwrap();
+    m.disconnect_client(desk).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(41, 20));
+
+    // With nobody attached, windows keep their last size.
+    m.disconnect_client(phone).unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(41, 20));
+    ok(&m);
+}
+
+#[test]
+fn split_fails_rather_than_go_under_the_minimum() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    // Nest towards the left edge as tightly as dividers allow.
+    let first = n.block;
+    let mut count = 1;
+    let err = loop {
+        match m.split(first, Direction::Right, None) {
+            Ok(_) => count += 1,
+            Err(e) => break e,
+        }
+        m.set_divider(first, Direction::Right, 0.0).unwrap();
+    };
+    let w = m.window(n.window).unwrap();
+    let have = w
+        .cells()
+        .into_iter()
+        .find(|&(b, _)| b == first)
+        .unwrap()
+        .1
+        .cols;
+    assert_eq!(
+        err,
+        ModelError::Layout(LayoutError::NoSpace {
+            block: first,
+            orientation: Orientation::Horizontal,
+            have,
+            need: 2 * MIN_BLOCK.cols,
+        })
+    );
+    assert!(count >= 3, "{count}");
+    assert_eq!(w.effective_size(), w.size());
+    for (_, r) in w.cells() {
+        assert!(r.cols >= MIN_BLOCK.cols, "{r:?}");
+    }
+    // No block is a vanishing share of the window any more.
+    for (_, r) in w.layout().rects() {
+        assert!(r.width * 80.0 >= 1.5, "{r:?}");
+    }
+
+    // The same downwards, where the window has 24 rows.
+    let mut count = 1;
+    let below = m.create_window(n.session, None).unwrap().block;
+    while m.split(below, Direction::Down, None).is_ok() {
+        count += 1;
+        m.set_divider(below, Direction::Down, 0.0).unwrap();
+    }
+    let w = m.window(m.block(below).unwrap().window()).unwrap();
+    // 24 rows: halves of 12, then 0.05 of 24 rounds to one row.
+    assert_eq!(count, 2);
+    for (_, r) in w.cells() {
+        assert!(r.rows >= MIN_BLOCK.rows, "{r:?}");
+    }
+    for (_, r) in w.layout().rects() {
+        assert!(r.height * 24.0 >= 0.75, "{r:?}");
+    }
+    ok(&m);
+}
+
+#[test]
+fn move_block_into_a_full_block_changes_nothing() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let c = m.connect_client(None);
+    m.attach(c, n.session).unwrap();
+    m.set_client_size(c, Some(Size::new(4, 1))).unwrap();
+    let b = m.split(n.block, Direction::Right, None).unwrap();
+    let other = m.create_window(n.session, None).unwrap();
+    let before = serde_json::to_value(&m).unwrap();
+    // n.block has two columns: no room for another block beside it.
+    assert!(matches!(
+        m.move_block(other.block, n.block, Direction::Right),
+        Err(ModelError::Layout(LayoutError::NoSpace { have: 2, .. }))
+    ));
+    // Nor below it, in one row.
+    assert!(matches!(
+        m.move_block(other.block, n.block, Direction::Down),
+        Err(ModelError::Layout(LayoutError::NoSpace { have: 1, .. }))
+    ));
+    assert_eq!(serde_json::to_value(&m).unwrap(), before);
+    // Within a window, the space the moved block leaves counts.
+    m.move_block(b, n.block, Direction::Left).unwrap();
+    ok(&m);
+}
+
+#[test]
+fn a_window_smaller_than_its_layout_keeps_its_ratios() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let c = m.connect_client(None);
+    m.attach(c, n.session).unwrap();
+    m.set_client_size(c, Some(Size::new(80, 24))).unwrap();
+    let b = m.split(n.block, Direction::Right, None).unwrap();
+    m.split(b, Direction::Right, None).unwrap();
+    m.split(n.block, Direction::Down, None).unwrap();
+    m.set_divider(n.block, Direction::Right, 0.3).unwrap();
+    let layout = m.window(n.window).unwrap().layout().clone();
+    let cells = m.window(n.window).unwrap().cells();
+
+    m.set_client_size(c, Some(Size::new(3, 1))).unwrap();
+    let w = m.window(n.window).unwrap();
+    assert_eq!(w.size(), Size::new(3, 1));
+    assert_eq!(w.effective_size(), Size::new(6, 2));
+    assert_eq!(w.layout(), &layout);
+    for (_, r) in w.cells() {
+        assert!(r.cols >= MIN_BLOCK.cols && r.rows >= MIN_BLOCK.rows);
+    }
+    // Growing back restores the layout as it was.
+    m.set_client_size(c, Some(Size::new(80, 24))).unwrap();
+    assert_eq!(m.window(n.window).unwrap().cells(), cells);
+
+    // Dragging while small is clamped to what fits at the small size: the
+    // right side needs 4 of the 6 columns.
+    m.set_client_size(c, Some(Size::new(3, 1))).unwrap();
+    let r = m.set_divider(n.block, Direction::Right, 0.9).unwrap();
+    assert!((r - 2.0 / 6.0).abs() < 1e-12, "{r}");
+    ok(&m);
+}
+
+#[test]
+fn sizes_serialize_and_old_snapshots_get_the_default() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let c = m.connect_client(None);
+    m.attach(c, n.session).unwrap();
+    m.set_client_size(c, Some(Size::new(120, 40))).unwrap();
+    let json = serde_json::to_value(&m).unwrap();
+    let w = &json["windows"][&n.window.to_string()];
+    assert_eq!(w["size"], serde_json::json!({"cols": 120, "rows": 40}));
+    assert_eq!(
+        json["clients"][&c.to_string()]["size"],
+        serde_json::json!({"cols": 120, "rows": 40})
+    );
+    let back: Model = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(window_size(&back, n.window), Size::new(120, 40));
+
+    // A snapshot from before sizes were tracked.
+    let mut old = json;
+    old["windows"][&n.window.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("size");
+    old["clients"][&c.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("size");
+    let back: Model = serde_json::from_value(old).unwrap();
+    assert_eq!(window_size(&back, n.window), DEFAULT_WINDOW_SIZE);
+    assert_eq!(back.client(c).unwrap().size(), None);
 }

@@ -37,10 +37,20 @@
 //! Closing the last block of a window closes the window, and closing the last
 //! window of a session closes the session. Closing operations return the
 //! removed objects in [`Removed`], so the caller can stop their terminals.
+//!
+//! Sizes: every window has a size in cells ([`Window::size`]), shared by all
+//! its blocks' terminals through [`Layout::cells`]. Clients report their
+//! viewport with [`Model::set_client_size`], and the [`SizePolicy`] picks
+//! which attached client's viewport sets the size of all of a session's
+//! windows (by default the latest active one; see [`Model::touch_client`]).
+//! Windows whose size changed are collected for [`Model::take_resized`].
+//! Splits and moves fail with [`LayoutError::NoSpace`] rather than make a
+//! block smaller than [`MIN_BLOCK`], and dividers stop before that.
 
 mod id;
 mod label;
 mod layout;
+mod size;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -49,7 +59,10 @@ use serde::{Deserialize, Serialize};
 
 pub use id::{BlockId, ClientId, ObjectId, ObjectKind, ParseIdError, SessionId, WindowId};
 pub use label::{Label, LabelError};
-pub use layout::{Direction, Layout, LayoutError, MIN_RATIO, Node, Orientation, Rect, Split};
+pub use layout::{
+    CellRect, Direction, Layout, LayoutError, MIN_RATIO, Node, Orientation, Rect, Split,
+};
+pub use size::{DEFAULT_WINDOW_SIZE, DIVIDER_CELLS, MIN_BLOCK, Size, SizePolicy};
 
 /// A group of related work, holding one or more windows (tabs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +100,13 @@ pub struct Window {
     session: SessionId,
     layout: Layout,
     focused: BlockId,
+    /// Missing in snapshots from before sizes were tracked.
+    #[serde(default = "default_window_size")]
+    size: Size,
+}
+
+fn default_window_size() -> Size {
+    DEFAULT_WINDOW_SIZE
 }
 
 impl Window {
@@ -109,6 +129,24 @@ impl Window {
     /// The block with input focus in this window.
     pub fn focused(&self) -> BlockId {
         self.focused
+    }
+
+    /// The window's size in cells, as the size policy last set it.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The size the layout is laid out at: [`size`](Self::size), grown where
+    /// it is smaller than the layout's minimum (see
+    /// [`Layout::effective_size`]).
+    pub fn effective_size(&self) -> Size {
+        self.layout.effective_size(self.size)
+    }
+
+    /// Every block with its area in cells, in reading order. These are the
+    /// sizes to give the blocks' terminals.
+    pub fn cells(&self) -> Vec<(BlockId, CellRect)> {
+        self.layout.cells(self.size)
     }
 }
 
@@ -157,6 +195,12 @@ pub struct Client {
     id: ClientId,
     label: Option<Label>,
     attached: Option<SessionId>,
+    /// The client's viewport in cells, once it has reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<Size>,
+    /// When the client last acted, on the model's own activity clock.
+    #[serde(skip)]
+    last_active: u64,
 }
 
 impl Client {
@@ -171,6 +215,11 @@ impl Client {
     /// The session this client is attached to, if any.
     pub fn attached(&self) -> Option<SessionId> {
         self.attached
+    }
+
+    /// The client's viewport in cells, if it has reported one.
+    pub fn size(&self) -> Option<Size> {
+        self.size
     }
 }
 
@@ -307,6 +356,15 @@ pub struct Model<H = ()> {
     windows: BTreeMap<WindowId, Window>,
     blocks: BTreeMap<BlockId, Block<H>>,
     clients: BTreeMap<ClientId, Client>,
+    /// Server configuration, not state: not serialized.
+    #[serde(skip)]
+    size_policy: SizePolicy,
+    /// Ticks once per client action, for [`SizePolicy::LatestActive`].
+    #[serde(skip)]
+    clock: u64,
+    /// Windows whose size changed since the last [`Model::take_resized`].
+    #[serde(skip)]
+    resized: BTreeSet<WindowId>,
 }
 
 #[derive(Deserialize)]
@@ -327,6 +385,9 @@ impl<H> TryFrom<ModelData<H>> for Model<H> {
             windows: d.windows,
             blocks: d.blocks,
             clients: d.clients,
+            size_policy: SizePolicy::default(),
+            clock: 0,
+            resized: BTreeSet::new(),
         };
         model.check_invariants()?;
         Ok(model)
@@ -346,6 +407,9 @@ impl<H> Model<H> {
             windows: BTreeMap::new(),
             blocks: BTreeMap::new(),
             clients: BTreeMap::new(),
+            size_policy: SizePolicy::default(),
+            clock: 0,
+            resized: BTreeSet::new(),
         }
     }
 
@@ -424,7 +488,7 @@ impl<H> Model<H> {
     /// Creates a session with one window holding one block.
     pub fn create_session(&mut self, label: Option<Label>) -> NewSession {
         let session = SessionId::new();
-        let (window, block) = self.insert_window(session, None);
+        let (window, block) = self.insert_window(session, None, DEFAULT_WINDOW_SIZE);
         self.sessions.insert(
             session,
             Session {
@@ -451,7 +515,9 @@ impl<H> Model<H> {
         if !self.sessions.contains_key(&session) {
             return Err(ModelError::NotFound(session.into()));
         }
-        let (window, block) = self.insert_window(session, label);
+        // Every window of a session has the same size.
+        let size = self.windows[&self.sessions[&session].active_window].size;
+        let (window, block) = self.insert_window(session, label, size);
         let s = self.sessions.get_mut(&session).expect("checked above");
         s.windows.push(window);
         s.active_window = window;
@@ -460,7 +526,8 @@ impl<H> Model<H> {
 
     /// Splits `target` and puts a new block on the `direction` side. The new
     /// block becomes its window's focused block; the session's active window
-    /// doesn't change.
+    /// doesn't change. Fails with [`LayoutError::NoSpace`] if either half
+    /// would be smaller than [`MIN_BLOCK`] at the window's size.
     pub fn split(
         &mut self,
         target: BlockId,
@@ -473,13 +540,18 @@ impl<H> Model<H> {
             .windows
             .get_mut(&window)
             .expect("block's window exists");
-        w.layout.split(target, direction, block)?;
+        w.layout.split(target, direction, block, Some(w.size))?;
         w.focused = block;
         self.blocks.insert(block, new_block(block, label, window));
         Ok(block)
     }
 
-    fn insert_window(&mut self, session: SessionId, label: Option<Label>) -> (WindowId, BlockId) {
+    fn insert_window(
+        &mut self,
+        session: SessionId,
+        label: Option<Label>,
+        size: Size,
+    ) -> (WindowId, BlockId) {
         let window = WindowId::new();
         let block = BlockId::new();
         self.blocks.insert(block, new_block(block, None, window));
@@ -491,6 +563,7 @@ impl<H> Model<H> {
                 session,
                 layout: Layout::new(block),
                 focused: block,
+                size,
             },
         );
         (window, block)
@@ -594,27 +667,30 @@ impl<H> Model<H> {
 
     // ---- Layout ----
 
-    /// Grows `block` towards `direction` by `delta` (see [`Layout::resize`]).
+    /// Grows `block` towards `direction` by `delta` (see [`Layout::resize`]),
+    /// keeping every block at least [`MIN_BLOCK`] at the window's size.
     pub fn resize(
         &mut self,
         block: BlockId,
         direction: Direction,
         delta: f64,
     ) -> Result<f64, ModelError> {
-        Ok(self.layout_of(block)?.resize(block, direction, delta)?)
+        let w = self.window_of(block)?;
+        Ok(w.layout.resize(block, direction, delta, Some(w.size))?)
     }
 
     /// Sets the divider on `block`'s `direction` side (see
-    /// [`Layout::set_divider`]).
+    /// [`Layout::set_divider`]), keeping every block at least [`MIN_BLOCK`]
+    /// at the window's size.
     pub fn set_divider(
         &mut self,
         block: BlockId,
         direction: Direction,
         ratio: f64,
     ) -> Result<f64, ModelError> {
-        Ok(self
-            .layout_of(block)?
-            .set_divider(block, direction, ratio)?)
+        let w = self.window_of(block)?;
+        Ok(w.layout
+            .set_divider(block, direction, ratio, Some(w.size))?)
     }
 
     /// Swaps two blocks' places, within a window or across windows. Focus
@@ -624,7 +700,7 @@ impl<H> Model<H> {
         let wa = self.block_ref(a)?.window;
         let wb = self.block_ref(b)?.window;
         if wa == wb {
-            return Ok(self.layout_of(a)?.swap(a, b)?);
+            return Ok(self.window_of(a)?.layout.swap(a, b)?);
         }
         for (w, from, to) in [(wa, a, b), (wb, b, a)] {
             let w = self.windows.get_mut(&w).expect("exists");
@@ -646,6 +722,10 @@ impl<H> Model<H> {
     /// The active window doesn't change, except that if the closed window was
     /// active and `target`'s window is in the same session, `target`'s window
     /// becomes active, rather than whichever tab took the closed one's place.
+    ///
+    /// Fails with [`LayoutError::NoSpace`], changing nothing, if `target`
+    /// (after `block` leaves, when they share a window) has no room for
+    /// `block` beside it.
     pub fn move_block(
         &mut self,
         block: BlockId,
@@ -656,6 +736,14 @@ impl<H> Model<H> {
         let dest = self.block_ref(target)?.window;
         if block == target {
             return Err(LayoutError::SameBlock(block).into());
+        }
+        let d = &self.windows[&dest];
+        if source == dest {
+            let mut after = d.layout.clone();
+            after.remove(block)?;
+            after.check_split(target, direction, Some(d.size))?;
+        } else {
+            d.layout.check_split(target, direction, Some(d.size))?;
         }
         let session = self.windows[&dest].session;
         let follow = self.windows[&source].session == session
@@ -671,9 +759,10 @@ impl<H> Model<H> {
             .windows
             .get_mut(&dest)
             .expect("target's window survives");
+        let size = w.size;
         w.layout
-            .split(target, direction, block)
-            .expect("block was unlinked and target is present");
+            .split(target, direction, block, Some(size))
+            .expect("checked above");
         w.focused = block;
         self.blocks.get_mut(&block).expect("exists").window = dest;
         Ok(removed)
@@ -754,27 +843,128 @@ impl<H> Model<H> {
                 id,
                 label,
                 attached: None,
+                size: None,
+                last_active: 0,
             },
         );
         id
     }
 
+    /// Removes `client`. Its session's windows may resize to another client.
     pub fn disconnect_client(&mut self, client: ClientId) -> Result<Client, ModelError> {
-        self.clients
+        let c = self
+            .clients
             .remove(&client)
-            .ok_or(ModelError::NotFound(client.into()))
+            .ok_or(ModelError::NotFound(client.into()))?;
+        if let Some(s) = c.attached {
+            self.apply_size_policy(s);
+        }
+        Ok(c)
     }
 
     /// Attaches `client` to `session`, replacing any earlier attachment.
+    /// Attaching counts as activity (see [`touch_client`](Self::touch_client)).
     pub fn attach(&mut self, client: ClientId, session: SessionId) -> Result<(), ModelError> {
         self.session_ref(session)?;
-        self.client_mut(client)?.attached = Some(session);
+        let old = self.client_mut(client)?.attached.replace(session);
+        if let Some(old) = old.filter(|&old| old != session) {
+            self.apply_size_policy(old);
+        }
+        self.touch_client(client)
+    }
+
+    /// Detaches `client`, returning the session it was attached to. That
+    /// session's windows may resize to another client.
+    pub fn detach(&mut self, client: ClientId) -> Result<Option<SessionId>, ModelError> {
+        let old = self.client_mut(client)?.attached.take();
+        if let Some(s) = old {
+            self.apply_size_policy(s);
+        }
+        Ok(old)
+    }
+
+    /// Records `client`'s viewport in cells (`None` if it has none, say while
+    /// minimized) and resizes its session's windows if the policy says so.
+    /// Reporting a size is not activity by itself.
+    pub fn set_client_size(
+        &mut self,
+        client: ClientId,
+        size: Option<Size>,
+    ) -> Result<(), ModelError> {
+        let c = self.client_mut(client)?;
+        c.size = size;
+        if let Some(s) = c.attached {
+            self.apply_size_policy(s);
+        }
         Ok(())
     }
 
-    /// Detaches `client`, returning the session it was attached to.
-    pub fn detach(&mut self, client: ClientId) -> Result<Option<SessionId>, ModelError> {
-        Ok(self.client_mut(client)?.attached.take())
+    /// Marks `client` as the most recently active one, as when it sends
+    /// input. Under [`SizePolicy::LatestActive`] its viewport then sets its
+    /// session's size.
+    pub fn touch_client(&mut self, client: ClientId) -> Result<(), ModelError> {
+        self.clock += 1;
+        let clock = self.clock;
+        let c = self.client_mut(client)?;
+        c.last_active = clock;
+        if let Some(s) = c.attached {
+            self.apply_size_policy(s);
+        }
+        Ok(())
+    }
+
+    pub fn size_policy(&self) -> SizePolicy {
+        self.size_policy
+    }
+
+    /// Sets the server's size policy and applies it to every session.
+    pub fn set_size_policy(&mut self, policy: SizePolicy) {
+        self.size_policy = policy;
+        let sessions: Vec<_> = self.sessions.keys().copied().collect();
+        for s in sessions {
+            self.apply_size_policy(s);
+        }
+    }
+
+    /// Windows whose size changed since the last call, so the runtime can
+    /// resize their blocks' terminals (to [`Window::cells`]). Layout
+    /// operations change block sizes without changing the window's; the
+    /// runtime handles those where it calls them.
+    pub fn take_resized(&mut self) -> Vec<WindowId> {
+        std::mem::take(&mut self.resized)
+            .into_iter()
+            .filter(|w| self.windows.contains_key(w))
+            .collect()
+    }
+
+    /// The size the policy picks for `session`'s windows, if any attached
+    /// client has reported one.
+    fn policy_size(&self, session: SessionId) -> Option<Size> {
+        match self.size_policy {
+            SizePolicy::LatestActive => self
+                .clients_of(session)
+                .filter_map(|c| Some((c.last_active, c.size?)))
+                .max_by_key(|&(t, _)| t)
+                .map(|(_, size)| size),
+        }
+    }
+
+    /// Resizes `session`'s windows to the policy's pick. With no client to
+    /// pick from, windows keep their size.
+    fn apply_size_policy(&mut self, session: SessionId) {
+        let Some(size) = self.policy_size(session) else {
+            return;
+        };
+        let Some(s) = self.sessions.get(&session) else {
+            return;
+        };
+        for w in &s.windows {
+            let win = self.windows.get_mut(w).expect("listed windows exist");
+            if win.size != size {
+                win.size = size;
+                self.resized.insert(*w);
+            }
+        }
     }
 
     /// Clients attached to `session`.
@@ -930,9 +1120,9 @@ impl<H> Model<H> {
             .ok_or(ModelError::NotFound(id.into()))
     }
 
-    fn layout_of(&mut self, block: BlockId) -> Result<&mut Layout, ModelError> {
+    fn window_of(&mut self, block: BlockId) -> Result<&mut Window, ModelError> {
         let window = self.block_ref(block)?.window;
-        Ok(&mut self.windows.get_mut(&window).expect("exists").layout)
+        Ok(self.windows.get_mut(&window).expect("exists"))
     }
 }
 

@@ -7,12 +7,20 @@
 //!
 //! Each split stores one ratio, the share of its area given to the first
 //! child (left or top). Ratios stay within [`MIN_RATIO`, `1 - MIN_RATIO`].
+//!
+//! Given the window's size in cells, [`Layout::cells`] turns the ratios into
+//! whole cells. Operations that take that size keep every block at least
+//! [`MIN_BLOCK`]: splits fail when a half would be smaller, and dividers stop
+//! before any block in the subtrees they move gets smaller. Ratios are never
+//! rewritten when the window shrinks; the cell projection absorbs it instead,
+//! so the proportions come back when the window grows again.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use super::id::BlockId;
+use super::size::{DIVIDER_CELLS, MIN_BLOCK, Size};
 
 /// The smallest share of a split either side can have.
 pub const MIN_RATIO: f64 = 0.05;
@@ -106,7 +114,7 @@ impl Split {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub(crate) enum Side {
     First,
     Second,
 }
@@ -167,6 +175,18 @@ impl Node {
         })
     }
 
+    /// The fewest cells along `axis` this subtree needs so that every block
+    /// in it gets at least [`MIN_BLOCK`].
+    fn min_extent(&self, axis: Orientation) -> u32 {
+        match self {
+            Self::Block(_) => MIN_BLOCK.along(axis).into(),
+            Self::Split(s) if s.orientation == axis => {
+                s.first.min_extent(axis) + u32::from(DIVIDER_CELLS) + s.second.min_extent(axis)
+            }
+            Self::Split(s) => s.first.min_extent(axis).max(s.second.min_extent(axis)),
+        }
+    }
+
     fn at(&self, path: &[Side]) -> &Node {
         path.iter().fold(self, |node, &side| match node {
             Node::Split(s) => s.child(side),
@@ -221,6 +241,61 @@ impl Rect {
     }
 }
 
+/// A block's area in whole cells, with the origin at the window's top left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CellRect {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl CellRect {
+    fn extent(self, orientation: Orientation) -> u16 {
+        Size::new(self.cols, self.rows).along(orientation)
+    }
+
+    /// Divides this area for `split`: the first child gets the ratio's share
+    /// of the cells left after the divider, rounded, then moved as little as
+    /// needed for both subtrees to get their minimum.
+    fn divide(self, split: &Split) -> (CellRect, CellRect) {
+        let o = split.orientation;
+        let avail = u32::from(self.extent(o).saturating_sub(DIVIDER_CELLS));
+        let lo = split.first.min_extent(o);
+        let hi = avail.saturating_sub(split.second.min_extent(o));
+        let wanted = (f64::from(avail) * split.ratio).round() as u32;
+        // `max` last: if the area is too small for both (only when called
+        // below the layout's minimum), the first child keeps its minimum.
+        let first = wanted.min(hi).max(lo).min(avail) as u16;
+        let second = (avail as u16) - first;
+        let skip = first + DIVIDER_CELLS;
+        match o {
+            Orientation::Horizontal => (
+                CellRect {
+                    cols: first,
+                    ..self
+                },
+                CellRect {
+                    col: self.col + skip,
+                    cols: second,
+                    ..self
+                },
+            ),
+            Orientation::Vertical => (
+                CellRect {
+                    rows: first,
+                    ..self
+                },
+                CellRect {
+                    row: self.row + skip,
+                    rows: second,
+                    ..self
+                },
+            ),
+        }
+    }
+}
+
 /// Why a layout operation failed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutError {
@@ -236,6 +311,14 @@ pub enum LayoutError {
     NoDivider(BlockId, Direction),
     /// A ratio is not a finite number in [`MIN_RATIO`, `1 - MIN_RATIO`].
     BadRatio(f64),
+    /// Splitting `block` along `orientation` would leave a block smaller than
+    /// [`MIN_BLOCK`]: it has `have` cells that way and needs `need`.
+    NoSpace {
+        block: BlockId,
+        orientation: Orientation,
+        have: u16,
+        need: u16,
+    },
 }
 
 impl fmt::Display for LayoutError {
@@ -251,6 +334,23 @@ impl fmt::Display for LayoutError {
                 "split ratio {r} is outside [{MIN_RATIO}, {}]",
                 1.0 - MIN_RATIO
             ),
+            Self::NoSpace {
+                block,
+                orientation,
+                have,
+                need,
+            } => {
+                let unit = match orientation {
+                    Orientation::Horizontal => "column",
+                    Orientation::Vertical => "row",
+                };
+                let plural = if *have == 1 { "" } else { "s" };
+                write!(
+                    f,
+                    "no space to split {block}: it has {have} {unit}{plural} \
+                     and needs at least {need}"
+                )
+            }
         }
     }
 }
@@ -317,19 +417,21 @@ impl Layout {
     }
 
     /// Splits `target`'s area in half and puts `new` on the `direction` side.
+    ///
+    /// With the window's `size` in cells, fails with
+    /// [`LayoutError::NoSpace`] if either half would be smaller than
+    /// [`MIN_BLOCK`]. Without it, only ratios are checked.
     pub fn split(
         &mut self,
         target: BlockId,
         direction: Direction,
         new: BlockId,
+        size: Option<Size>,
     ) -> Result<(), LayoutError> {
         if self.contains(new) {
             return Err(LayoutError::Duplicate(new));
         }
-        let path = self
-            .root
-            .path_to(target)
-            .ok_or(LayoutError::NotFound(target))?;
+        let path = self.check_split(target, direction, size)?;
         let leaf = self.root.at_mut(&path);
         let (first, second) = if direction.is_forward() {
             (target, new)
@@ -343,6 +445,34 @@ impl Layout {
             second: Box::new(Node::Block(second)),
         });
         Ok(())
+    }
+
+    /// Checks that `target` can be split towards `direction` in a window of
+    /// `size`, returning the path to it.
+    pub(crate) fn check_split(
+        &self,
+        target: BlockId,
+        direction: Direction,
+        size: Option<Size>,
+    ) -> Result<Vec<Side>, LayoutError> {
+        let path = self
+            .root
+            .path_to(target)
+            .ok_or(LayoutError::NotFound(target))?;
+        if let Some(size) = size {
+            let orientation = direction.orientation();
+            let have = self.cell_path(&path, size)[path.len()].extent(orientation);
+            let need = 2 * MIN_BLOCK.along(orientation) + DIVIDER_CELLS;
+            if have < need {
+                return Err(LayoutError::NoSpace {
+                    block: target,
+                    orientation,
+                    have,
+                    need,
+                });
+            }
+        }
+        Ok(path)
     }
 
     /// Removes `block`; its sibling takes the whole area of their split.
@@ -404,56 +534,78 @@ impl Layout {
     /// Grows `block` towards `direction` by `delta`, a fraction of the
     /// enclosing split's extent (negative shrinks it). Moves the nearest
     /// divider on that side of the block. Returns the split's new ratio,
-    /// clamped to the allowed range.
+    /// clamped as [`set_divider`](Self::set_divider) clamps it.
     pub fn resize(
         &mut self,
         block: BlockId,
         direction: Direction,
         delta: f64,
+        size: Option<Size>,
     ) -> Result<f64, LayoutError> {
         if !delta.is_finite() {
             return Err(LayoutError::BadRatio(delta));
         }
-        let split = self.divider_mut(block, direction)?;
         let delta = if direction.is_forward() {
             delta
         } else {
             -delta
         };
-        split.ratio = clamp_ratio(split.ratio + delta);
-        Ok(split.ratio)
+        self.move_divider(block, direction, size, |ratio| ratio + delta)
     }
 
     /// Sets the ratio of the split whose divider is on `block`'s `direction`
     /// side, as a client does when the user drags that divider. The ratio is
     /// the first child's share and is clamped to the allowed range.
+    ///
+    /// With the window's `size` in cells, the ratio is also clamped so that
+    /// each side of the split keeps enough cells for every block in it to get
+    /// [`MIN_BLOCK`], however deeply that side is split.
     pub fn set_divider(
         &mut self,
         block: BlockId,
         direction: Direction,
         ratio: f64,
+        size: Option<Size>,
     ) -> Result<f64, LayoutError> {
         if !ratio.is_finite() {
             return Err(LayoutError::BadRatio(ratio));
         }
-        let split = self.divider_mut(block, direction)?;
-        split.ratio = clamp_ratio(ratio);
-        Ok(split.ratio)
+        self.move_divider(block, direction, size, |_| ratio)
     }
 
-    /// The deepest split that has `block` on one side and its divider on the
-    /// `direction` side of `block`.
-    fn divider_mut(
+    /// Sets the ratio of the split whose divider is on `block`'s `direction`
+    /// side to `new(old ratio)`, clamped.
+    fn move_divider(
         &mut self,
         block: BlockId,
         direction: Direction,
-    ) -> Result<&mut Split, LayoutError> {
+        size: Option<Size>,
+        new: impl FnOnce(f64) -> f64,
+    ) -> Result<f64, LayoutError> {
         let (path, depth) = self.divider_path(block, direction)?;
         let depth = depth.ok_or(LayoutError::NoDivider(block, direction))?;
-        match self.root.at_mut(&path[..depth]) {
-            Node::Split(s) => Ok(s),
-            Node::Block(_) => unreachable!("found a split at this depth"),
+        let path = &path[..depth];
+        let (mut lo, mut hi) = (MIN_RATIO, 1.0 - MIN_RATIO);
+        if let Some(size) = size {
+            let area = self.cell_path(path, size)[depth];
+            let Node::Split(s) = self.root.at(path) else {
+                unreachable!("found a split at this depth");
+            };
+            let avail = f64::from(area.extent(s.orientation).saturating_sub(DIVIDER_CELLS));
+            let o = s.orientation;
+            let cell_lo = f64::from(s.first.min_extent(o)) / avail;
+            let cell_hi = 1.0 - f64::from(s.second.min_extent(o)) / avail;
+            // Disjoint only if a side needs more than 95% of the split; then
+            // the ratio stays in range and the cell projection makes room.
+            if cell_lo.max(lo) <= cell_hi.min(hi) {
+                (lo, hi) = (cell_lo.max(lo), cell_hi.min(hi));
+            }
         }
+        let Node::Split(split) = self.root.at_mut(path) else {
+            unreachable!("found a split at this depth");
+        };
+        split.ratio = new(split.ratio).clamp(lo, hi);
+        Ok(split.ratio)
     }
 
     /// The path to `block`, and the depth of the deepest split on it that
@@ -496,6 +648,68 @@ impl Layout {
         }
         let mut out = Vec::new();
         walk(&self.root, Rect::UNIT, &mut out);
+        out
+    }
+
+    /// The smallest window, in cells, in which every block gets at least
+    /// [`MIN_BLOCK`].
+    pub fn min_size(&self) -> Size {
+        let cap = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
+        Size::new(
+            cap(self.root.min_extent(Orientation::Horizontal)),
+            cap(self.root.min_extent(Orientation::Vertical)),
+        )
+    }
+
+    /// The size the layout is laid out at in a window of `size`: `size`
+    /// grown to [`min_size`](Self::min_size) where it falls short. Blocks are
+    /// never made smaller than [`MIN_BLOCK`]; a client whose viewport is
+    /// smaller than this letterboxes (crops or scales) like any client that
+    /// is smaller than the window.
+    pub fn effective_size(&self, size: Size) -> Size {
+        size.max(self.min_size())
+    }
+
+    /// Every block with its area in cells, in reading order, laid out at
+    /// [`effective_size(size)`](Self::effective_size).
+    pub fn cells(&self, size: Size) -> Vec<(BlockId, CellRect)> {
+        fn walk(node: &Node, rect: CellRect, out: &mut Vec<(BlockId, CellRect)>) {
+            match node {
+                Node::Block(id) => out.push((*id, rect)),
+                Node::Split(s) => {
+                    let (a, b) = rect.divide(s);
+                    walk(&s.first, a, out);
+                    walk(&s.second, b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, self.window_cells(size), &mut out);
+        out
+    }
+
+    fn window_cells(&self, size: Size) -> CellRect {
+        let size = self.effective_size(size);
+        CellRect {
+            col: 0,
+            row: 0,
+            cols: size.cols,
+            rows: size.rows,
+        }
+    }
+
+    /// The cell area of each node along `path`, root first.
+    fn cell_path(&self, path: &[Side], size: Size) -> Vec<CellRect> {
+        let mut rect = self.window_cells(size);
+        let mut out = vec![rect];
+        for (i, &side) in path.iter().enumerate() {
+            let Node::Split(s) = self.root.at(&path[..i]) else {
+                unreachable!("path runs past a leaf");
+            };
+            let (a, b) = rect.divide(s);
+            rect = if side == Side::First { a } else { b };
+            out.push(rect);
+        }
         out
     }
 
@@ -592,10 +806,6 @@ impl Layout {
             None => Ok(()),
         }
     }
-}
-
-fn clamp_ratio(r: f64) -> f64 {
-    r.clamp(MIN_RATIO, 1.0 - MIN_RATIO)
 }
 
 /// Overlaps within this share of the longest one count as equal.
@@ -695,8 +905,8 @@ mod tests {
     fn three() -> (Layout, [BlockId; 3]) {
         let [a, b, c] = ids();
         let mut l = Layout::new(a);
-        l.split(a, Direction::Right, b).unwrap();
-        l.split(b, Direction::Down, c).unwrap();
+        l.split(a, Direction::Right, b, None).unwrap();
+        l.split(b, Direction::Down, c, None).unwrap();
         (l, [a, b, c])
     }
 
@@ -704,9 +914,9 @@ mod tests {
     fn split_places_new_block_on_the_given_side() {
         let [a, b, c] = ids();
         let mut l = Layout::new(a);
-        l.split(a, Direction::Left, b).unwrap();
+        l.split(a, Direction::Left, b, None).unwrap();
         assert_eq!(l.blocks(), vec![b, a]);
-        l.split(a, Direction::Up, c).unwrap();
+        l.split(a, Direction::Up, c, None).unwrap();
         assert_eq!(l.blocks(), vec![b, c, a]);
         let ra = rect_of(&l, a);
         assert_eq!((ra.x, ra.y, ra.width, ra.height), (0.5, 0.5, 0.5, 0.5));
@@ -717,11 +927,11 @@ mod tests {
         let (mut l, [a, b, _]) = three();
         let x = BlockId::new();
         assert_eq!(
-            l.split(x, Direction::Right, BlockId::new()),
+            l.split(x, Direction::Right, BlockId::new(), None),
             Err(LayoutError::NotFound(x))
         );
         assert_eq!(
-            l.split(a, Direction::Right, b),
+            l.split(a, Direction::Right, b, None),
             Err(LayoutError::Duplicate(b))
         );
     }
@@ -761,27 +971,33 @@ mod tests {
     fn resize_moves_the_nearest_matching_divider() {
         let (mut l, [a, b, c]) = three();
         // a has a divider on its right (the root split).
-        assert_eq!(l.resize(a, Direction::Right, 0.1), Ok(0.6));
+        assert_eq!(l.resize(a, Direction::Right, 0.1, None), Ok(0.6));
         assert_eq!(rect_of(&l, a).width, 0.6);
         // c grows left by moving the same divider.
-        let r = l.resize(c, Direction::Left, 0.2).unwrap();
+        let r = l.resize(c, Direction::Left, 0.2, None).unwrap();
         assert!((r - 0.4).abs() < 1e-12);
         // b grows down via the inner split.
-        assert_eq!(l.resize(b, Direction::Down, 0.25), Ok(0.75));
+        assert_eq!(l.resize(b, Direction::Down, 0.25, None), Ok(0.75));
         // a has no divider on its left, c none below.
         assert_eq!(
-            l.resize(a, Direction::Left, 0.1),
+            l.resize(a, Direction::Left, 0.1, None),
             Err(LayoutError::NoDivider(a, Direction::Left))
         );
         assert_eq!(
-            l.resize(c, Direction::Down, 0.1),
+            l.resize(c, Direction::Down, 0.1, None),
             Err(LayoutError::NoDivider(c, Direction::Down))
         );
         // Clamped.
-        assert_eq!(l.resize(a, Direction::Right, 5.0), Ok(1.0 - MIN_RATIO));
-        assert_eq!(l.set_divider(a, Direction::Right, -1.0), Ok(MIN_RATIO));
+        assert_eq!(
+            l.resize(a, Direction::Right, 5.0, None),
+            Ok(1.0 - MIN_RATIO)
+        );
+        assert_eq!(
+            l.set_divider(a, Direction::Right, -1.0, None),
+            Ok(MIN_RATIO)
+        );
         assert!(matches!(
-            l.resize(a, Direction::Right, f64::NAN),
+            l.resize(a, Direction::Right, f64::NAN, None),
             Err(LayoutError::BadRatio(_))
         ));
         l.validate().unwrap();
@@ -804,10 +1020,10 @@ mod tests {
     fn neighbor_prefers_longest_shared_edge() {
         let (mut l, [a, b, c]) = three();
         // Make c the taller of the two on the right.
-        l.set_divider(b, Direction::Down, 0.3).unwrap();
+        l.set_divider(b, Direction::Down, 0.3, None).unwrap();
         assert_eq!(l.neighbor(a, Direction::Right), Ok(Some(c)));
         // Equal overlap picks the top one.
-        l.set_divider(b, Direction::Down, 0.5).unwrap();
+        l.set_divider(b, Direction::Down, 0.5, None).unwrap();
         assert_eq!(l.neighbor(a, Direction::Right), Ok(Some(b)));
     }
 
@@ -817,10 +1033,10 @@ mod tests {
         // their overlaps with `a` round differently.
         let [top, a, b, c] = ids();
         let mut l = Layout::new(top);
-        l.split(top, Direction::Down, a).unwrap();
-        l.set_divider(top, Direction::Down, 0.3).unwrap();
-        l.split(a, Direction::Right, b).unwrap();
-        l.split(b, Direction::Down, c).unwrap();
+        l.split(top, Direction::Down, a, None).unwrap();
+        l.set_divider(top, Direction::Down, 0.3, None).unwrap();
+        l.split(a, Direction::Right, b, None).unwrap();
+        l.split(b, Direction::Down, c, None).unwrap();
         assert_eq!(l.neighbor(a, Direction::Right), Ok(Some(b)));
         assert_eq!(l.neighbor(b, Direction::Left), Ok(Some(a)));
         assert_eq!(l.neighbor(c, Direction::Left), Ok(Some(a)));
@@ -833,8 +1049,8 @@ mod tests {
         let [first, rest @ ..] = ids::<9>();
         let mut l = Layout::new(first);
         for &b in &rest {
-            l.split(first, Direction::Right, b).unwrap();
-            l.set_divider(first, Direction::Right, 0.0).unwrap();
+            l.split(first, Direction::Right, b, None).unwrap();
+            l.set_divider(first, Direction::Right, 0.0, None).unwrap();
         }
         let width = l.rects()[0].1.width;
         assert!(width < 1e-9, "{width}");
@@ -847,10 +1063,10 @@ mod tests {
         // `side`. It is still a neighbor.
         let [side, top, rest @ ..] = ids::<9>();
         let mut l = Layout::new(side);
-        l.split(side, Direction::Right, top).unwrap();
+        l.split(side, Direction::Right, top, None).unwrap();
         for &b in &rest[..7] {
-            l.split(top, Direction::Down, b).unwrap();
-            l.set_divider(top, Direction::Down, 0.0).unwrap();
+            l.split(top, Direction::Down, b, None).unwrap();
+            l.set_divider(top, Direction::Down, 0.0, None).unwrap();
         }
         let height = l.rects()[1].1.height;
         assert!(height < 1e-9, "{height}");
@@ -865,11 +1081,11 @@ mod tests {
         // short that its two ends round to the same number.
         let [side, top, tiny, rest @ ..] = ids::<16>();
         let mut l = Layout::new(side);
-        l.split(side, Direction::Right, top).unwrap();
-        l.split(top, Direction::Down, tiny).unwrap();
+        l.split(side, Direction::Right, top, None).unwrap();
+        l.split(top, Direction::Down, tiny, None).unwrap();
         for &b in &rest {
-            l.split(tiny, Direction::Down, b).unwrap();
-            l.set_divider(tiny, Direction::Down, 0.0).unwrap();
+            l.split(tiny, Direction::Down, b, None).unwrap();
+            l.set_divider(tiny, Direction::Down, 0.0, None).unwrap();
         }
         let r = l.rects()[2].1;
         assert!(r.height > 0.0 && r.y + r.height == r.y, "{r:?}");
@@ -894,5 +1110,111 @@ mod tests {
         let mut dup = json;
         dup["split"]["first"]["block"] = dup["split"]["second"]["split"]["first"]["block"].clone();
         assert!(serde_json::from_value::<Layout>(dup).is_err());
+    }
+
+    fn cell_of(layout: &Layout, size: Size, b: BlockId) -> CellRect {
+        layout
+            .cells(size)
+            .into_iter()
+            .find(|(id, _)| *id == b)
+            .unwrap()
+            .1
+    }
+
+    const SIZE: Size = Size::new(80, 24);
+
+    #[test]
+    fn cells_round_ratios_and_tile_the_window() {
+        let (mut l, [a, b, c]) = three();
+        let cell = |l: &Layout, b| {
+            let r = cell_of(l, SIZE, b);
+            (r.col, r.row, r.cols, r.rows)
+        };
+        assert_eq!(cell(&l, a), (0, 0, 40, 24));
+        assert_eq!(cell(&l, b), (40, 0, 40, 12));
+        assert_eq!(cell(&l, c), (40, 12, 40, 12));
+        l.set_divider(a, Direction::Right, 0.33, Some(SIZE))
+            .unwrap();
+        // 80 * 0.33 = 26.4 rounds to 26.
+        assert_eq!(cell(&l, a), (0, 0, 26, 24));
+        assert_eq!(cell(&l, b), (26, 0, 54, 12));
+        assert_eq!(l.min_size(), Size::new(4, 2));
+    }
+
+    #[test]
+    fn split_needs_room_for_two_minimum_blocks() {
+        let [a, b, c, d] = ids();
+        let mut l = Layout::new(a);
+        let tiny = Size::new(5, 1);
+        l.split(a, Direction::Right, b, Some(tiny)).unwrap();
+        // a has 2 or 3 columns; neither fits two blocks of two.
+        let have = cell_of(&l, tiny, a).cols;
+        assert_eq!(
+            l.split(a, Direction::Right, c, Some(tiny)),
+            Err(LayoutError::NoSpace {
+                block: a,
+                orientation: Orientation::Horizontal,
+                have,
+                need: 2 * MIN_BLOCK.cols + DIVIDER_CELLS,
+            })
+        );
+        // One row can't be stacked.
+        let e = l.split(a, Direction::Down, d, Some(tiny)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("no space to split {a}: it has 1 row and needs at least 2")
+        );
+        // A failed split changes nothing.
+        assert_eq!(l.blocks(), vec![a, b]);
+    }
+
+    #[test]
+    fn dividers_keep_the_whole_far_subtree_at_its_minimum() {
+        // a | (b | (c | d)): the right side needs 3 * 2 = 6 of 80 columns.
+        let [a, b, c, d] = ids();
+        let mut l = Layout::new(a);
+        l.split(a, Direction::Right, b, Some(SIZE)).unwrap();
+        l.split(b, Direction::Right, c, Some(SIZE)).unwrap();
+        l.split(c, Direction::Right, d, Some(SIZE)).unwrap();
+        let r = l
+            .set_divider(a, Direction::Right, 0.95, Some(SIZE))
+            .unwrap();
+        assert!((r - 74.0 / 80.0).abs() < 1e-12, "{r}");
+        for (_, r) in l.cells(SIZE) {
+            assert!(r.cols >= MIN_BLOCK.cols, "{r:?}");
+        }
+        assert_eq!(cell_of(&l, SIZE, d).cols, 2);
+        // Without a size only the ratio range applies.
+        assert_eq!(l.set_divider(a, Direction::Right, 0.95, None), Ok(0.95));
+        // Moving the left edge of the deepest pair clamps against b's side.
+        assert_eq!(
+            l.resize(c, Direction::Left, 1.0, Some(SIZE)),
+            l.set_divider(b, Direction::Right, 0.0, Some(SIZE))
+        );
+    }
+
+    #[test]
+    fn shrinking_keeps_ratios_and_lays_out_at_the_minimum() {
+        let (mut l, [a, ..]) = three();
+        l.set_divider(a, Direction::Right, 0.25, Some(SIZE))
+            .unwrap();
+        let before = l.clone();
+        // Smaller than the layout's minimum of 4x2.
+        let small = Size::new(3, 1);
+        assert_eq!(l.effective_size(small), Size::new(4, 2));
+        let cells = l.cells(small);
+        assert_eq!(
+            cells
+                .iter()
+                .map(|(_, r)| (r.cols, r.rows))
+                .collect::<Vec<_>>(),
+            vec![(2, 2), (2, 1), (2, 1)]
+        );
+        // Just above it, rounding gives a 1 column; the clamp gives it 2.
+        let r = cell_of(&l, Size::new(5, 2), a);
+        assert_eq!(r.cols, 2);
+        // Nothing was rewritten, so the proportions return at full size.
+        assert_eq!(l, before);
+        assert_eq!(cell_of(&l, SIZE, a).cols, 20);
     }
 }
