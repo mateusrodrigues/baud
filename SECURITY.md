@@ -22,7 +22,14 @@ Baud has not had an independent security review yet.
 **Don't open a public issue, pull request or discussion for a
 vulnerability.**
 
-Report it privately through GitHub's private vulnerability reporting:
+> **While the repository is private:** GitHub offers private vulnerability
+> reporting only on public repositories, so the steps below don't work yet.
+> They will once the repository is public. Until then, report a
+> vulnerability to the maintainer (@mateusrodrigues) directly, through a
+> private channel you already share with them, rather than in an issue,
+> pull request or discussion.
+
+Once the repository is public, report it privately through GitHub's private vulnerability reporting:
 
 1. Go to this repository's **Security** tab.
 2. Choose **Report a vulnerability**
