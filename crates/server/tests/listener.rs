@@ -23,6 +23,18 @@ use baud_server::listener::{
     AcceptError, BindError, Connection, Listener, ListenerConfig, Rejection, connect,
 };
 
+/// Spawning a child briefly gives it a reference to every open file in
+/// this process, close-on-exec ones included, until its exec completes. A
+/// listener dropped in that window keeps its lock held for a moment longer,
+/// so a test that drops and rebinds at once could see `AlreadyRunning` (seen
+/// on macOS, where spawning is slower). Tests that spawn children, and tests
+/// that drop and rebind, take this lock.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Kills a helper process if the test fails before it is reaped.
 struct KillOnDrop(Child);
 
@@ -293,6 +305,7 @@ fn refuses_a_symlink_at_the_socket_path() {
 fn drop_removes_the_socket_and_frees_the_name() {
     let rt = RuntimeDir::new();
     let path = rt.config().socket_path();
+    let _spawning = spawn_lock();
     drop(Listener::bind(&rt.config()).unwrap());
     assert!(!path.exists());
     Listener::bind(&rt.config()).unwrap();
@@ -384,6 +397,7 @@ fn peer_with_another_uid_is_refused() {
     // link (same inode) so the connection reaches accept.
     std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o666)).unwrap();
 
+    let spawning = spawn_lock();
     let mut child = KillOnDrop(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "peer_helper", "--test-threads=1"])
@@ -394,6 +408,7 @@ fn peer_with_another_uid_is_refused() {
             .spawn()
             .unwrap(),
     );
+    drop(spawning);
 
     match listener.accept() {
         Err(AcceptError::Rejected(Rejection::WrongUid { peer, expected })) => {
@@ -418,6 +433,7 @@ fn client_refuses_a_server_run_by_another_uid() {
     let public = RuntimeDir::new();
     std::fs::set_permissions(&public.0, std::fs::Permissions::from_mode(0o777)).unwrap();
     let path = public.0.join("squat.sock");
+    let spawning = spawn_lock();
     let mut squatter = KillOnDrop(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "squat_helper", "--nocapture", "--test-threads=1"])
@@ -428,6 +444,7 @@ fn client_refuses_a_server_run_by_another_uid() {
             .spawn()
             .unwrap(),
     );
+    drop(spawning);
     // Wait for the helper to say it is listening (the test harness prints
     // its own lines first).
     let stdout = BufReader::new(squatter.0.stdout.take().unwrap());
@@ -493,7 +510,9 @@ fn owner_masking_umask_still_binds_twice() {
             std::os::unix::fs::chown(&rt.0, Some(OTHER_UID), Some(OTHER_UID)).unwrap();
             cmd.uid(OTHER_UID).gid(OTHER_UID);
         }
+        let spawning = spawn_lock();
         let status = cmd.status().unwrap();
+        drop(spawning);
         assert!(status.success(), "umask {mask}: bind failed");
         assert_eq!(mode(&rt.baud()), 0o700, "umask {mask}");
         assert_eq!(mode(&rt.baud().join("default.lock")), 0o600, "umask {mask}");
@@ -508,13 +527,10 @@ fn refuses_a_fifo_at_the_lock_path_without_hanging() {
         .create(rt.baud())
         .unwrap();
     let lock = rt.baud().join("default.lock");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&lock)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let spawning = spawn_lock();
+    let made = Command::new("mkfifo").arg(&lock).status().unwrap();
+    drop(spawning);
+    assert!(made.success());
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (tx, rx) = mpsc::channel();
     let config = rt.config();
