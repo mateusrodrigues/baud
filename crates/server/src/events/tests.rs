@@ -124,6 +124,37 @@ fn filters_by_object() {
 }
 
 #[test]
+fn a_move_between_sessions_reaches_both_sessions() {
+    let bus = EventBus::new();
+    let mut model = Model::<()>::new();
+    let src = model.create_session(None);
+    let dst = model.create_session(None);
+    // The source window keeps a block, so the move closes nothing there.
+    let moving = model.split(src.block, Direction::Right, None).unwrap();
+
+    let source = bus.subscribe(Filter::all().object(src.session));
+    let dest = bus.subscribe(Filter::all().object(dst.session));
+    let other = bus.subscribe(Filter::all().object(SessionId::new()));
+
+    let removed = model
+        .move_block(moving, dst.block, Direction::Down)
+        .unwrap();
+    assert!(removed.is_empty());
+    let moved = Event::BlockMoved {
+        block: moving,
+        from_session: src.session,
+        from_window: src.window,
+        session: dst.session,
+        window: dst.window,
+    };
+    bus.publish(moved.clone());
+
+    assert_eq!(event(source.try_recv().unwrap()).event, moved);
+    assert_eq!(event(dest.try_recv().unwrap()).event, moved);
+    assert_eq!(other.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
 fn filters_by_kind_and_object_together() {
     let bus = EventBus::new();
     let block = BlockId::new();
@@ -262,6 +293,20 @@ fn recv_timeout_times_out() {
     );
     bus.publish(title(BlockId::new(), 0));
     assert!(sub.recv_timeout(Duration::from_millis(10)).is_ok());
+}
+
+#[test]
+fn recv_timeout_accepts_any_duration() {
+    let bus = EventBus::new();
+    let sub = bus.subscribe(Filter::all());
+    bus.publish(title(BlockId::new(), 0));
+    // Too long to add to an Instant: must not panic.
+    assert_eq!(event(sub.recv_timeout(Duration::MAX).unwrap()).seq, 1);
+
+    let reader = thread::spawn(move || sub.recv_timeout(Duration::MAX));
+    thread::sleep(Duration::from_millis(20));
+    drop(bus);
+    assert_eq!(reader.join().unwrap(), Err(TryRecvError::Closed));
 }
 
 #[test]

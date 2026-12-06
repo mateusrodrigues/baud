@@ -88,11 +88,12 @@ pub enum Event {
         window: WindowId,
         block: BlockId,
     },
-    /// A block moved from window `from` to `window` in `session` (which may
-    /// differ from `from`'s session).
+    /// A block moved from `from_window` in `from_session` to `window` in
+    /// `session`. The sessions differ when it moved between sessions.
     BlockMoved {
         block: BlockId,
-        from: WindowId,
+        from_session: SessionId,
+        from_window: WindowId,
         session: SessionId,
         window: WindowId,
     },
@@ -216,51 +217,47 @@ impl Event {
     /// The objects this event names, which [`Filter::object`] matches
     /// against. Pane events name only their block.
     pub fn objects(&self) -> impl Iterator<Item = ObjectId> {
-        let ids: [Option<ObjectId>; 4] = match *self {
-            Self::SessionCreated { session } | Self::SessionClosed { session } => {
-                [Some(session.into()), None, None, None]
-            }
-            Self::WindowCreated { session, window } | Self::WindowClosed { session, window } => {
-                [Some(session.into()), Some(window.into()), None, None]
-            }
-            Self::BlockCreated {
-                session,
-                window,
-                block,
-            }
-            | Self::BlockClosed {
-                session,
-                window,
-                block,
-            } => [
-                Some(session.into()),
-                Some(window.into()),
-                Some(block.into()),
-                None,
-            ],
-            Self::BlockMoved {
-                block,
-                from,
-                session,
-                window,
-            } => [
-                Some(block.into()),
-                Some(from.into()),
-                Some(session.into()),
-                Some(window.into()),
-            ],
-            Self::LabelChanged { object, .. } => [Some(object), None, None, None],
-            Self::TitleChanged { block, .. }
-            | Self::StatusChanged { block, .. }
-            | Self::CwdChanged { block, .. }
-            | Self::ProcessExited { block, .. } => [Some(block.into()), None, None, None],
-            Self::ClientConnected { client } | Self::ClientDisconnected { client } => {
-                [Some(client.into()), None, None, None]
-            }
-            Self::ClientAttached { client, session } | Self::ClientDetached { client, session } => {
-                [Some(client.into()), Some(session.into()), None, None]
-            }
-        };
+        let ids =
+            match *self {
+                Self::SessionCreated { session } | Self::SessionClosed { session } => {
+                    pad([session.into()])
+                }
+                Self::WindowCreated { session, window }
+                | Self::WindowClosed { session, window } => pad([session.into(), window.into()]),
+                Self::BlockCreated {
+                    session,
+                    window,
+                    block,
+                }
+                | Self::BlockClosed {
+                    session,
+                    window,
+                    block,
+                } => pad([session.into(), window.into(), block.into()]),
+                Self::BlockMoved {
+                    block,
+                    from_session,
+                    from_window,
+                    session,
+                    window,
+                } => pad([
+                    block.into(),
+                    from_session.into(),
+                    from_window.into(),
+                    session.into(),
+                    window.into(),
+                ]),
+                Self::LabelChanged { object, .. } => pad([object]),
+                Self::TitleChanged { block, .. }
+                | Self::StatusChanged { block, .. }
+                | Self::CwdChanged { block, .. }
+                | Self::ProcessExited { block, .. } => pad([block.into()]),
+                Self::ClientConnected { client } | Self::ClientDisconnected { client } => {
+                    pad([client.into()])
+                }
+                Self::ClientAttached { client, session }
+                | Self::ClientDetached { client, session } => pad([client.into(), session.into()]),
+            };
         ids.into_iter().flatten()
     }
 
@@ -605,9 +602,14 @@ impl Subscription {
         }
     }
 
-    /// Waits up to `timeout` for the next delivery.
+    /// Waits up to `timeout` for the next delivery. A timeout too long to
+    /// represent as a deadline waits like [`recv`](Self::recv).
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Delivery, TryRecvError> {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return self
+                .recv()
+                .map_err(|RecvError::Closed| TryRecvError::Closed);
+        };
         let mut q = lock(&self.shared.queue);
         loop {
             if let Some(d) = take(&mut q) {
@@ -655,6 +657,19 @@ impl fmt::Debug for Subscription {
             .field("len", &self.len())
             .finish()
     }
+}
+
+/// Most objects an event names ([`Event::BlockMoved`]).
+const MAX_OBJECTS: usize = 5;
+
+/// Pads `ids` to a fixed array, so [`Event::objects`] doesn't allocate.
+fn pad<const N: usize>(ids: [ObjectId; N]) -> [Option<ObjectId>; MAX_OBJECTS] {
+    const { assert!(N <= MAX_OBJECTS) };
+    let mut out = [None; MAX_OBJECTS];
+    for (slot, id) in out.iter_mut().zip(ids) {
+        *slot = Some(id);
+    }
+    out
 }
 
 fn take(q: &mut Queue) -> Option<Delivery> {
