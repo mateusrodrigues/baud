@@ -25,7 +25,12 @@ pub(super) struct Shared {
     /// Signalled when the receiver drains the buffer, drops, or the `Pty`
     /// shuts the reader down.
     writable: Condvar,
+    /// Called (outside `state`'s lock) whenever bytes arrive or EOF is
+    /// reached; see [`PtyOutput::set_notify`].
+    notify: Mutex<Option<Notify>>,
 }
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -45,6 +50,7 @@ impl Shared {
             state: Mutex::new(State::default()),
             readable: Condvar::new(),
             writable: Condvar::new(),
+            notify: Mutex::new(None),
         })
     }
 
@@ -52,6 +58,18 @@ impl Shared {
         // A panic while holding this lock leaves the state consistent (every
         // update is a single assignment or append), so poisoning is ignored.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs the notify callback, if one is set.
+    fn notify(&self) {
+        let notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notify) = notify {
+            notify();
+        }
     }
 
     /// Tells the reader thread to stop, waking it if it is waiting for room.
@@ -111,11 +129,13 @@ pub(super) fn reader_loop(mut master: File, wake: PipeReader, shared: Arc<Shared
             state.buf.extend_from_slice(&chunk[..n]);
             drop(state);
             shared.readable.notify_all();
+            shared.notify();
         }
     }
 
     shared.lock().eof = true;
     shared.readable.notify_all();
+    shared.notify();
     // `master` and `wake` close here, after which only the `Pty`'s own fds
     // keep the master open.
 }
@@ -196,6 +216,28 @@ impl PtyOutput {
             Some(bytes) => Ok(bytes),
             None if state.eof => Err(TryRecvError::Disconnected),
             None => Err(TryRecvError::Empty),
+        }
+    }
+
+    /// Sets a callback that runs whenever new output is buffered or EOF is
+    /// reached, so a consumer that also waits on other things (a pane thread
+    /// waiting for requests, say) can learn there is output to take with
+    /// [`try_recv`](Self::try_recv) instead of polling. It runs on the reader
+    /// thread, so it must be quick and must not block; sending on a channel
+    /// is the intended use. Calls may be spurious (nothing left to take by
+    /// the time the consumer looks), and several arrivals may share one
+    /// call.
+    ///
+    /// If output is already buffered, or EOF already reached, it also runs
+    /// once right away, on the calling thread. Replaces any earlier callback.
+    pub fn set_notify(&self, notify: impl Fn() + Send + Sync + 'static) {
+        *self.shared.notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(notify));
+        let pending = {
+            let state = self.shared.lock();
+            state.eof || !state.buf.is_empty()
+        };
+        if pending {
+            self.shared.notify();
         }
     }
 

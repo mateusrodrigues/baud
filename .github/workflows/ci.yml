@@ -45,19 +45,19 @@ jobs:
         # <target>` covers), the workspace crates they depend on, and the
         # files every build shares.
         #
-        # Dependency edges come from the crates' manifests. Today no
-        # workspace crate depends on another, so each target lists only its
-        # own crates. When a crate gains a path dependency on another
-        # workspace crate, add that crate's directory to the dependent
-        # target's pattern (e.g. if baud-server depends on baud-vt, add `vt`
-        # to `server`).
+        # Dependency edges come from the crates' manifests: baud-server
+        # depends on baud-vt, so `server` matches crates/vt/ too, and
+        # `vt-ghostty` (which also builds baud-server's ghostty feature)
+        # matches crates/server/. When a crate gains a path dependency on
+        # another workspace crate, add that crate's directory to the
+        # dependent target's pattern.
         run: |
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
-            [server]="crates/(server|proto|auth|cli)/"
+            [server]="crates/(server|proto|auth|cli|vt)/"
             [core]="crates/(client-core|ffi|vt|proto)/"
             [netsim]="crates/netsim/"
-            [vt]="crates/vt/"
+            [vt]="crates/(vt|server)/"
             [xtask]="crates/xtask/"
           )
           if [ "$EVENT" = pull_request ]; then
@@ -119,8 +119,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask ci netsim
 
-  # The `core` job checks baud-vt with its default (alacritty) backend; this
-  # one builds the libghostty-vt backend, which needs Zig.
+  # The `core` and `server` jobs check baud-vt and baud-server with the
+  # default (alacritty) backend; this one builds both on the libghostty-vt
+  # backend, which needs Zig.
   vt-ghostty:
     needs: changes
     if: needs.changes.outputs.vt == 'true'
@@ -147,6 +148,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
       - run: cargo test -p baud-vt --features ghostty
+      - run: cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
+      - run: cargo test -p baud-server --features ghostty
 
   # No `cargo xtask ci` target lints or tests xtask itself (only `ci all`
   # does), so check it here when it changes.

@@ -3,9 +3,15 @@
 //! This crate will hold the PTY layer, the session, window and block model,
 //! per-pane terminal state, persistence, the OSC 7501 and OSC 7577 handling
 //! (including program resume), the event bus and the local and network
-//! listeners. So far the PTY layer ([`pty`], Unix only) and the object model
-//! ([`model`]) exist.
+//! listeners. So far the PTY layer ([`pty`]), panes ([`pane`]: a PTY plus
+//! its terminal on a pane thread) and the object model ([`model`]) exist.
+//! The PTY layer and panes are Unix only for now.
+//!
+//! The terminal backend is `alacritty_terminal` by default; the `ghostty`
+//! feature switches to libghostty-vt (needs Zig, see `crates/vt`).
 
 pub mod model;
+#[cfg(unix)]
+pub mod pane;
 #[cfg(unix)]
 pub mod pty;

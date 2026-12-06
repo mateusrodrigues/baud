@@ -209,6 +209,11 @@ impl PtyCommand {
         self
     }
 
+    /// The initial window size set with [`size`](Self::size).
+    pub fn initial_size(&self) -> PtySize {
+        self.size
+    }
+
     fn to_builder(&self) -> CommandBuilder {
         let mut builder = match &self.program {
             None => CommandBuilder::new_default_prog(),
@@ -366,6 +371,16 @@ impl Pty {
         (&self.input).write_all(bytes)
     }
 
+    /// A second handle for writing input, which can move to another thread
+    /// (for example one that does nothing but write, so a blocked write never
+    /// stalls whoever reads the output). It writes through its own dup of the
+    /// master fd, so it keeps the PTY open until it is dropped as well.
+    pub fn input(&self) -> io::Result<PtyInput> {
+        Ok(PtyInput {
+            file: self.input.try_clone()?,
+        })
+    }
+
     /// Sets the window size; the kernel sends the program SIGWINCH.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
         self.master_lock()
@@ -417,6 +432,20 @@ impl Pty {
 
     fn master_lock(&self) -> std::sync::MutexGuard<'_, Box<dyn MasterPty + Send>> {
         self.master.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Writes input to a PTY's program from any thread; see [`Pty::input`].
+#[derive(Debug)]
+pub struct PtyInput {
+    file: File,
+}
+
+impl PtyInput {
+    /// Same as [`Pty::write_all`]. Fails (usually with EIO) once nothing
+    /// holds the terminal's other side open.
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        (&self.file).write_all(bytes)
     }
 }
 

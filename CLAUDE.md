@@ -38,7 +38,9 @@ first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
 Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
 Push relay and distro packaging live in separate repos.
 
-- `crates/server` (`baud-server`): server daemon, including the PTY layer.
+- `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
+  panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread) and the
+  object model (`model`). Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
 - `crates/proto` (`baud-proto`): wire protocol types.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
@@ -48,11 +50,13 @@ Push relay and distro packaging live in separate repos.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed) plus the
   `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+- `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
+  libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
+  fallback (default). See its README.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-All crates but `netsim` are stubs so far. `crates/xtask` (`cargo xtask`) and
-`crates/vt` (libghostty-vt) are coming from sibling PRs.
+`client-core`, `proto`, `auth`, `ffi` and `cli` are still stubs.
 
 Outside the crates:
 
@@ -84,13 +88,15 @@ cargo xtask ci netsim
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
+cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
+cargo test -p baud-server --features ghostty
 ```
 
 CI is one workflow, `.github/workflows/ci.yml`, on Linux, for every PR and
 every push to `main`. A `changes` job diffs the PR against its base and runs
 only the jobs whose paths changed: `server`, `core` and `netsim` (each runs
-`cargo xtask ci <target>`), `vt-ghostty` (the two commands above, on
-`crates/vt/**`) and `xtask` (clippy and tests for xtask itself). A target's
+`cargo xtask ci <target>`), `vt-ghostty` (the four commands above, on
+`crates/vt/**` and `crates/server/**`) and `xtask` (clippy and tests for xtask itself). A target's
 paths are its crates, the workspace crates they depend on, and the shared
 files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
 `crates/xtask/`, the workflow). When a crate gains a path dependency on

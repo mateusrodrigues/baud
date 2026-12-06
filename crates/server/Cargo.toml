@@ -7,7 +7,14 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Use the libghostty-vt terminal backend instead of the alacritty_terminal
+# fallback. Needs Zig 0.17.x on PATH; see crates/vt/README.md.
+ghostty = ["baud-vt/ghostty"]
+
 [dependencies]
+# Default features: the alacritty_terminal backend, which builds without Zig.
+baud-vt = { path = "../vt" }
 serde = { version = "1.0.229", features = ["derive"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 

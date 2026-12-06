@@ -311,3 +311,47 @@ fn login_shell_rejects_arguments() {
     let err = Pty::spawn(PtyCommand::login_shell().arg("-c")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn notify_runs_when_output_arrives_and_at_eof() {
+    let (mut pty, output) = Pty::spawn(&sh("read _; printf done")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    output.set_notify(move || {
+        let _ = tx.send(());
+    });
+    // Nothing buffered yet, so no call until the program prints.
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    // Input through a second handle, from another thread.
+    let input = pty.input().unwrap();
+    thread::spawn(move || input.write_all(b"\n").unwrap())
+        .join()
+        .unwrap();
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while !output.is_eof() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(left).expect("no notify");
+        while let Ok(bytes) = output.try_recv() {
+            seen.extend_from_slice(&bytes);
+        }
+    }
+    assert!(
+        contains(&seen, b"done"),
+        "{:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(pty.wait().unwrap().success());
+}
+
+#[test]
+fn notify_set_after_eof_runs_at_once() {
+    let (mut pty, output) = Pty::spawn(PtyCommand::new("echo").arg("hi")).unwrap();
+    read_to_eof(&output);
+    let (tx, rx) = mpsc::channel();
+    output.set_notify(move || {
+        let _ = tx.send(());
+    });
+    // On the calling thread, before `set_notify` returns.
+    assert!(rx.try_recv().is_ok());
+    assert!(pty.wait().unwrap().success());
+}

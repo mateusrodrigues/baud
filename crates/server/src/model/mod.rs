@@ -5,7 +5,9 @@
 //! - A [`Window`] is a tab within a session. It holds a [`Layout`] of blocks.
 //! - A [`Block`] is one pane in a window. Today a block is always a terminal;
 //!   its process is reached through a handle of type `H` that the runtime sets
-//!   with [`Model::set_terminal`].
+//!   with [`Model::set_terminal`]. The server's handle is a
+//!   [`Pane`](crate::pane::Pane) (PTY plus terminal on a pane thread), so it
+//!   runs a `Model<Pane>`; tests use simpler handles.
 //! - A [`Client`] is a program connected to the server. It may be attached to
 //!   one session.
 //!
@@ -115,7 +117,7 @@ impl Window {
 /// One pane in a window.
 ///
 /// `H` is the runtime's handle to the block's terminal (its PTY and VT state
-/// on a pane thread). The model never looks inside it. It is `None` until the
+/// on a pane thread: [`Pane`](crate::pane::Pane) in the server). The model never looks inside it. It is `None` until the
 /// runtime sets it, and it is not serialized: a restored block has no process
 /// until the runtime starts one.
 #[derive(Debug, Serialize, Deserialize)]
