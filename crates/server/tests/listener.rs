@@ -458,3 +458,42 @@ fn squat_helper() {
     let _ = listener.accept();
     thread::sleep(std::time::Duration::from_secs(30));
 }
+
+/// Run as a child by `owner_masking_umask_still_binds_twice`, because the
+/// umask is per process: binds twice under the umask named in the
+/// environment.
+#[test]
+fn umask_helper() {
+    let (Some(dir), Some(mask)) = (
+        std::env::var_os("BAUD_TEST_UMASK_DIR"),
+        std::env::var("BAUD_TEST_UMASK").ok(),
+    ) else {
+        return;
+    };
+    let mask = u32::from_str_radix(&mask, 8).unwrap();
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask as _));
+    let config = ListenerConfig::new(PathBuf::from(dir));
+    drop(Listener::bind(&config).expect("first bind"));
+    drop(Listener::bind(&config).expect("second bind"));
+}
+
+#[test]
+fn owner_masking_umask_still_binds_twice() {
+    for mask in ["0200", "0400", "0600", "0700"] {
+        let rt = RuntimeDir::new();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "umask_helper", "--test-threads=1"])
+            .env("BAUD_TEST_UMASK_DIR", &rt.0)
+            .env("BAUD_TEST_UMASK", mask)
+            .stdout(Stdio::null());
+        if is_root() {
+            // Root ignores file modes; run as someone they apply to.
+            std::os::unix::fs::chown(&rt.0, Some(OTHER_UID), Some(OTHER_UID)).unwrap();
+            cmd.uid(OTHER_UID).gid(OTHER_UID);
+        }
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "umask {mask}: bind failed");
+        assert_eq!(mode(&rt.baud()), 0o700, "umask {mask}");
+        assert_eq!(mode(&rt.baud().join("default.lock")), 0o600, "umask {mask}");
+    }
+}

@@ -117,7 +117,21 @@ fn open_or_create(base_fd: &OwnedFd, path: &Path) -> Result<(OwnedFd, bool), Bin
         match fs::openat(base_fd, DIR_NAME, flags, Mode::empty()) {
             Ok(fd) => return Ok((fd, created)),
             Err(Errno::NOENT) => match fs::mkdirat(base_fd, DIR_NAME, Mode::from_raw_mode(0o700)) {
-                Ok(()) => created = true,
+                Ok(()) => {
+                    // A umask that masks owner bits (0400, say) would leave
+                    // the new directory unreadable to the open below, so
+                    // set its mode by name first. Only our uid can write to
+                    // the runtime directory, so nobody can swap the name
+                    // between the mkdirat and this call.
+                    fs::chmodat(
+                        base_fd,
+                        DIR_NAME,
+                        Mode::from_raw_mode(0o700),
+                        AtFlags::empty(),
+                    )
+                    .map_err(|e| BindError::io("cannot set mode on", path, e.into()))?;
+                    created = true;
+                }
                 Err(Errno::EXIST) => {}
                 Err(e) => return Err(BindError::io("cannot create", path, e.into())),
             },

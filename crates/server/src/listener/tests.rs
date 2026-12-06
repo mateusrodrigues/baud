@@ -102,6 +102,8 @@ fn peer_with_another_uid_is_disconnected() {
         Err(AcceptError::Rejected(Rejection::WrongUid { peer, expected })) => {
             assert_eq!(peer.uid, our_uid);
             assert_eq!(expected, other_uid);
+            // Only Linux and Android report the peer's pid.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             assert_eq!(peer.pid, Some(std::process::id() as i32));
         }
         other => panic!("expected a rejection, got {other:?}"),

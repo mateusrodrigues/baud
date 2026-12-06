@@ -321,7 +321,9 @@ fn take_lock(
     let lock = rfs::openat(
         &dir.fd,
         lock_name,
-        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        // Read-only is enough for flock, and still opens a file that a
+        // umask masking owner bits created as 0400.
+        OFlags::CREATE | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
     .map_err(|e| match e {
@@ -337,6 +339,15 @@ fn take_lock(
             owner: st.st_uid,
             expected: uid,
         });
+    }
+    if file_type(&st) == FileType::RegularFile
+        && mode_bits(&st) & 0o077 == 0
+        && mode_bits(&st) != 0o600
+    {
+        // Created under a umask that masked owner bits; restore 0600 so
+        // the next server can open it.
+        rfs::fchmod(&lock, Mode::from_raw_mode(0o600))
+            .map_err(|e| BindError::io("cannot set mode on", &lock_path, e.into()))?;
     }
     if file_type(&st) != FileType::RegularFile || mode_bits(&st) & 0o077 != 0 {
         // The directory is ours and 0700, so this is our own mess; still,
