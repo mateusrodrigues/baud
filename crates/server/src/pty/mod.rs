@@ -1,9 +1,9 @@
 //! The PTY layer: runs a program in a new pseudo-terminal and moves bytes in
 //! and out of it.
 //!
-//! [`Pty::spawn`] opens a PTY with [`portable_pty`] (`openpty` plus a
-//! `setsid`/`TIOCSCTTY` child on Unix), starts a [`PtyCommand`] in it, and
-//! returns two halves:
+//! [`Pty::spawn`] opens a PTY (`posix_openpt`; the child opens the slave
+//! itself after `setsid` and makes it its controlling terminal), starts a
+//! [`PtyCommand`] in it, and returns two halves:
 //!
 //! - [`Pty`], the control handle: write input, resize, wait for or poll the
 //!   exit status, kill. Dropping it kills the child (if still running) and
@@ -30,16 +30,17 @@
 //! ```
 
 mod output;
+mod spawn;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, native_pty_system};
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use output::PtyOutput;
@@ -81,28 +82,6 @@ impl Default for PtySize {
     /// 80 columns by 24 rows.
     fn default() -> Self {
         Self::new(80, 24)
-    }
-}
-
-impl From<PtySize> for portable_pty::PtySize {
-    fn from(s: PtySize) -> Self {
-        Self {
-            cols: s.cols,
-            rows: s.rows,
-            pixel_width: s.pixel_width,
-            pixel_height: s.pixel_height,
-        }
-    }
-}
-
-impl From<portable_pty::PtySize> for PtySize {
-    fn from(s: portable_pty::PtySize) -> Self {
-        Self {
-            cols: s.cols,
-            rows: s.rows,
-            pixel_width: s.pixel_width,
-            pixel_height: s.pixel_height,
-        }
     }
 }
 
@@ -214,28 +193,6 @@ impl PtyCommand {
     pub fn initial_size(&self) -> PtySize {
         self.size
     }
-
-    fn to_builder(&self) -> CommandBuilder {
-        let mut builder = match &self.program {
-            None => CommandBuilder::new_default_prog(),
-            Some(program) => {
-                let mut builder = CommandBuilder::new(program);
-                builder.args(&self.args);
-                builder
-            }
-        };
-        for op in &self.env {
-            match op {
-                EnvOp::Set(key, value) => builder.env(key, value),
-                EnvOp::Remove(key) => builder.env_remove(key),
-                EnvOp::Clear => builder.env_clear(),
-            }
-        }
-        if let Some(cwd) = &self.cwd {
-            builder.cwd(cwd);
-        }
-        builder
-    }
 }
 
 /// A program running in a PTY: the control half of what [`Pty::spawn`]
@@ -249,11 +206,9 @@ impl PtyCommand {
 /// every fd it opened. The output receiver then reports EOF. Processes that
 /// left the child's session or ignore SIGHUP may outlive it.
 pub struct Pty {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    /// A dup of the master fd used for input. Writing through our own fd
-    /// (rather than `MasterPty::take_writer`) avoids that writer's
-    /// send-EOF-on-drop, which can block in `drop` if the child stops
-    /// reading.
+    master: OwnedFd,
+    /// A dup of the master fd used for input (and shared with every
+    /// [`PtyInput`]), non-blocking so writes can wait in `poll`.
     input: File,
     child: std::process::Child,
     /// Set once the child is reaped; after that its pid must not be
@@ -283,8 +238,8 @@ impl Pty {
                 "a login shell takes no arguments",
             ));
         }
-        // portable-pty quietly falls back to $HOME for a missing directory;
-        // a pane should fail loudly instead.
+        // A missing directory fails here rather than falling back to $HOME:
+        // a pane should fail loudly.
         if let Some(cwd) = &cmd.cwd
             && !cwd.is_dir()
         {
@@ -294,22 +249,15 @@ impl Pty {
             ));
         }
 
-        let pair = native_pty_system()
-            .openpty(cmd.size.into())
-            .map_err(io::Error::other)?;
+        let (master, slave) = spawn::open_master(cmd.size)?;
+        let mut command = spawn::command(cmd, slave)?;
 
         // Everything that can fail is set up before the child exists, so a
         // failure here leaves nothing to clean up. These fds are
         // close-on-exec, so neither this child nor a concurrent spawn
         // inherits them.
-        let raw = pair
-            .master
-            .as_raw_fd()
-            .ok_or_else(|| io::Error::other("PTY master has no file descriptor"))?;
-        // SAFETY: `raw` is owned by `pair.master`, which outlives this borrow.
-        let master_fd = unsafe { BorrowedFd::borrow_raw(raw) };
-        let input = File::from(master_fd.try_clone_to_owned()?);
-        let reader_fd = File::from(master_fd.try_clone_to_owned()?);
+        let input = File::from(master.try_clone()?);
+        let reader_fd = File::from(master.try_clone()?);
         // Non-blocking for every user of the master (the flag belongs to the
         // open file, shared by these dups): the reader already waits in
         // `poll`, and writers wait in `poll` too, so a write stuck on a
@@ -318,25 +266,10 @@ impl Pty {
         let (wake_rx, wake_tx) = io::pipe()?;
         let shared = output::Shared::new();
 
-        let child = pair
-            .slave
-            .spawn_command(cmd.to_builder())
-            .map_err(io::Error::other)?;
-        // Close our copy of the slave so the reader sees EOF once the child
-        // side is gone.
-        drop(pair.slave);
-
-        let child: Box<dyn portable_pty::Child> = child;
-        let mut child = match child.downcast::<std::process::Child>() {
-            Ok(child) => *child,
-            Err(mut other) => {
-                let _ = other.kill();
-                let _ = other.wait();
-                return Err(io::Error::other(
-                    "portable-pty returned an unknown child type",
-                ));
-            }
-        };
+        // Returns once the program has been exec'd. The slave is open only
+        // in the child (see `spawn`), so the reader sees EOF once the child
+        // and whatever it started have closed it.
+        let mut child = command.spawn()?;
 
         let reader = {
             let shared = Arc::clone(&shared);
@@ -347,14 +280,14 @@ impl Pty {
         let reader = match reader {
             Ok(reader) => reader,
             Err(e) => {
-                let _ = ChildKiller::kill(&mut child);
+                let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
             }
         };
 
         let pty = Pty {
-            master: Mutex::new(pair.master),
+            master,
             input,
             child,
             status: None,
@@ -394,17 +327,12 @@ impl Pty {
 
     /// Sets the window size; the kernel sends the program SIGWINCH.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
-        self.master_lock()
-            .resize(size.into())
-            .map_err(io::Error::other)
+        spawn::set_size(&self.master, size)
     }
 
     /// The window size as the kernel has it.
     pub fn size(&self) -> io::Result<PtySize> {
-        self.master_lock()
-            .get_size()
-            .map(Into::into)
-            .map_err(io::Error::other)
+        spawn::get_size(&self.master)
     }
 
     /// Returns the exit status if the child has exited, without blocking.
@@ -437,12 +365,21 @@ impl Pty {
         }
         // Only this handle reaps the child, so until `wait` succeeds its pid
         // can't be reused and signalling it is safe.
-        ChildKiller::kill(&mut self.child)?;
+        let pid = i32::try_from(self.child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| io::Error::other("child pid out of range"))?;
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP)?;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+        }
+        self.child.kill()?;
         self.wait()
-    }
-
-    fn master_lock(&self) -> std::sync::MutexGuard<'_, Box<dyn MasterPty + Send>> {
-        self.master.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
