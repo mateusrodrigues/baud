@@ -173,6 +173,7 @@ name = "baud-server"
 version = "0.1.0"
 dependencies = [
  "baud-vt",
+ "libc",
  "portable-pty",
  "rustix",
  "serde",
