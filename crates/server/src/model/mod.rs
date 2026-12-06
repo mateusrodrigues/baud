@@ -163,8 +163,10 @@ impl Window {
 ///
 /// `H` is the runtime's handle to the block's terminal (its PTY and VT state
 /// on a pane thread). The model never looks inside it. It is `None` until the
-/// runtime sets it, and it is not serialized: a restored block has no process
-/// until the runtime starts one.
+/// runtime sets it, and it is not serialized. A block with no terminal is not
+/// running: blocks restored after a server restart ([`Model::from_parts`],
+/// [`crate::persist`]) start that way, and stay so until the runtime starts a
+/// process for them.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Block<H> {
@@ -195,6 +197,11 @@ impl<H> Block<H> {
     /// Takes the terminal handle out, for example to shut it down.
     pub fn into_terminal(self) -> Option<H> {
         self.terminal
+    }
+
+    /// A copy of this block's persistent fields, with no terminal handle.
+    pub fn without_terminal(&self) -> Block<()> {
+        new_block(self.id, self.label.clone(), self.window)
     }
 }
 
@@ -420,6 +427,39 @@ impl<H> Model<H> {
             clock: 0,
             resized: BTreeSet::new(),
         }
+    }
+
+    /// Builds a model from saved sessions, windows and blocks, with no clients
+    /// and no terminal handles: every block is not running until the runtime
+    /// sets its terminal. Fails if two objects share an ID or an invariant
+    /// doesn't hold.
+    pub fn from_parts(
+        sessions: impl IntoIterator<Item = Session>,
+        windows: impl IntoIterator<Item = Window>,
+        blocks: impl IntoIterator<Item = Block<()>>,
+    ) -> Result<Self, InvariantError> {
+        let mut model = Self::new();
+        let dup = |id: ObjectId| Err(InvariantError(format!("{id} appears more than once")));
+        for s in sessions {
+            if let Some(s) = model.sessions.insert(s.id, s) {
+                return dup(s.id.into());
+            }
+        }
+        for w in windows {
+            if let Some(w) = model.windows.insert(w.id, w) {
+                return dup(w.id.into());
+            }
+        }
+        for b in blocks {
+            if model.blocks.contains_key(&b.id) {
+                return dup(b.id.into());
+            }
+            model
+                .blocks
+                .insert(b.id, new_block(b.id, b.label, b.window));
+        }
+        model.check_invariants()?;
+        Ok(model)
     }
 
     // ---- Lookup ----
