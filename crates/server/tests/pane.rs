@@ -240,7 +240,10 @@ fn dropping_a_pane_kills_its_program() {
 fn input_queue_is_bounded_and_never_blocks() {
     // `sleep` never reads, so input backs up: first in the PTY, then in the
     // pane's queue, which refuses more past its limit instead of growing.
-    let (pane, _events) = spawn(PtyCommand::new("sleep").arg("100"));
+    // Raw mode: in canonical mode the kernel discards input past a full line
+    // instead of pushing back, so the PTY would absorb any amount.
+    let (pane, _events) = spawn(&sh("stty raw -echo; echo ready; exec sleep 100"));
+    wait_screen(&pane, "ready", |s| lines(s)[0] == "ready");
     let chunk = 64 * 1024;
     let mut accepted = 0;
     let err = within_timeout(move || {
