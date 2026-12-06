@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::error::ErrorCode;
 use crate::methods::Method;
+use crate::strict;
 
 /// The `"jsonrpc": "2.0"` member every message carries. Any other value is
 /// rejected when parsing.
@@ -108,7 +109,7 @@ fn structured_params<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D
 
 /// A call that expects a response with the same `id`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 #[schemars(title = "Request")]
 pub struct Request {
     pub jsonrpc: V2,
@@ -144,7 +145,7 @@ impl Request {
 
 /// A one-way message: no `id`, no response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 #[schemars(title = "Notification")]
 pub struct Notification {
     pub jsonrpc: V2,
@@ -192,7 +193,7 @@ fn params_value<P: Serialize>(params: &P) -> Option<Value> {
 
 fn parse_params<M: Method>(params: &Option<Value>) -> Result<M::Params, ErrorObject> {
     let v = params.clone().unwrap_or_else(|| Value::Object(Map::new()));
-    serde_json::from_value(v).map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))
+    strict::from_value(v).map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))
 }
 
 /// The answer to a [`Request`]: exactly one of `result` or `error`.
@@ -240,7 +241,7 @@ impl Response {
     /// that doesn't fit `M::Result` becomes an `internal_error` on this side.
     pub fn into_result<M: Method>(self) -> Result<M::Result, ErrorObject> {
         match self.outcome {
-            Outcome::Result(v) => serde_json::from_value(v).map_err(|e| {
+            Outcome::Result(v) => strict::from_value(v).map_err(|e| {
                 ErrorObject::new(
                     ErrorCode::InternalError,
                     format!("bad result for {}: {e}", M::NAME),
@@ -271,19 +272,33 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
+/// A response's `id`: the member is required, its value may be `null`.
+/// (`Option` fields are otherwise optional in serde, but not with
+/// `deserialize_with` and no `default`.)
+fn nullable_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Id>, D::Error> {
+    Option::<Id>::deserialize(d)
+}
+
+fn present_error<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ErrorObject>, D::Error> {
+    ErrorObject::deserialize(d).map(Some)
+}
+
 impl<'de> Deserialize<'de> for Response {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Raw {
             jsonrpc: V2,
+            // Required, but may be null.
+            #[serde(deserialize_with = "nullable_id")]
             id: Option<Id>,
             #[serde(default, deserialize_with = "present")]
             result: Option<Value>,
-            #[serde(default)]
+            // `"error": null` is an error, not a missing member.
+            #[serde(default, deserialize_with = "present_error")]
             error: Option<ErrorObject>,
         }
-        let raw = Raw::deserialize(d)?;
+        let raw: Raw = strict::from_value(Value::deserialize(d)?).map_err(de::Error::custom)?;
         let outcome = match (raw.result, raw.error) {
             (Some(r), None) => Outcome::Result(r),
             (None, Some(e)) => Outcome::Error(e),
@@ -346,15 +361,20 @@ impl JsonSchema for Response {
 
 /// The `error` member of a failed response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 #[schemars(title = "Error")]
 pub struct ErrorObject {
     pub code: ErrorCode,
     /// A short, human-readable description. Clients match on `code`, never on
     /// this text.
     pub message: String,
-    /// Extra detail, shaped per error code.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Extra detail, shaped per error code. An explicit `null` is kept
+    /// apart from a missing member.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub data: Option<Value>,
 }
 
@@ -456,7 +476,7 @@ fn classify(map: &Map<String, Value>) -> Kind {
 }
 
 fn from_value<T: DeserializeOwned>(v: Value) -> Result<T, serde_json::Error> {
-    serde_json::from_value(v)
+    strict::from_value(v)
 }
 
 impl<'de> Deserialize<'de> for Message {
@@ -465,3 +485,27 @@ impl<'de> Deserialize<'de> for Message {
         Message::from_value(v).map_err(|(_, e)| de::Error::custom(e.message))
     }
 }
+
+/// `Request`, `Notification` and `ErrorObject` derive their serde code with
+/// `#[serde(remote = "Self")]`, which makes it inherent functions instead of
+/// trait impls. These impls wrap them: serializing is unchanged, and
+/// deserializing goes through [`strict`] so that an array is never accepted
+/// where the schema wants an object.
+macro_rules! strict_serde {
+    ($($t:ident),*) => {$(
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                $t::serialize(self, s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let v = Value::deserialize(d)?;
+                $t::deserialize(strict::ObjectOnly(v)).map_err(de::Error::custom)
+            }
+        }
+    )*};
+}
+
+strict_serde!(Request, Notification, ErrorObject);

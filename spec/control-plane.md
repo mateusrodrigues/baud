@@ -32,6 +32,10 @@ Baud's rules on top of JSON-RPC 2.0:
 - `params`, when present, is an object or an array. Baud's methods take an
   object (named params); a method with no params accepts `{}` or no `params`
   member.
+- Wherever a schema says object, only an object is accepted: params, results
+  and error members given as positional arrays are invalid.
+- `"error": null` and a missing `id` don't make a valid response: an error
+  response has an `error` object and an `id` member, which may be `null`.
 - Unknown members in the envelope are an invalid request. Inside `params`,
   unknown fields are rejected as invalid params unless a method's schema says
   otherwise.

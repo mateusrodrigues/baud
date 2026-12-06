@@ -8,7 +8,7 @@
       "$ref": "#/$defs/ErrorCode"
     },
     "data": {
-      "description": "Extra detail, shaped per error code."
+      "description": "Extra detail, shaped per error code. An explicit `null` is kept\napart from a missing member."
     },
     "message": {
       "description": "A short, human-readable description. Clients match on `code`, never on\nthis text.",

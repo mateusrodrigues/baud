@@ -11,6 +11,7 @@ pub mod error;
 pub mod jsonrpc;
 pub mod methods;
 pub mod schema;
+mod strict;
 pub mod version;
 
 pub use error::ErrorCode;

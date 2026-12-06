@@ -306,3 +306,82 @@ fn outcome_is_exposed() {
     let r = Response::ok(1.into(), json!(1));
     assert!(matches!(r.outcome, Outcome::Result(_)));
 }
+
+/// Structs decode only from objects, as the schemas say, never from serde's
+/// positional arrays, at any depth and on every decode path.
+#[test]
+fn positional_arrays_are_rejected() {
+    let call = |params: Value| -> Request {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "x", "params": params
+        }))
+        .unwrap()
+    };
+
+    let err = call(json!(["server.hello"]))
+        .params::<ApiDescribe>()
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+
+    let nested = json!({"protocol": [0, 0], "client": {"name": "a", "version": "b"}});
+    let err = call(nested).params::<Hello>().unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+
+    // The object forms still work.
+    assert!(
+        call(serde_json::to_value(hello_params()).unwrap())
+            .params::<Hello>()
+            .is_ok()
+    );
+
+    // Results: `[[]]` is not an ApiListResult, nor `{"methods": [["a","b"]]}`.
+    for bad in [json!([[]]), json!({"methods": [["a", "b"]]})] {
+        let e = Response::ok(1.into(), bad)
+            .into_result::<ApiList>()
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::InternalError);
+    }
+
+    // Envelopes, read directly or through Message.
+    let positional_error = r#"{"jsonrpc":"2.0","id":1,"error":[-32600,"x"]}"#;
+    assert!(serde_json::from_str::<Response>(positional_error).is_err());
+    assert!(Message::parse(positional_error).is_err());
+    assert!(serde_json::from_str::<Request>(r#"["2.0",1,"api.list"]"#).is_err());
+    assert!(serde_json::from_str::<Notification>(r#"["2.0","api.list"]"#).is_err());
+    assert!(serde_json::from_str::<ErrorObject>(r#"[-32600,"x"]"#).is_err());
+}
+
+#[test]
+fn response_id_is_required_even_for_errors() {
+    let text = r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"x"}}"#;
+    assert!(serde_json::from_str::<Response>(text).is_err());
+    assert!(Message::parse(text).is_err());
+    // An explicit null is fine for an error.
+    let text = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"x"}}"#;
+    assert!(serde_json::from_str::<Response>(text).is_ok());
+}
+
+#[test]
+fn null_error_is_not_a_missing_error() {
+    for text in [
+        r#"{"jsonrpc":"2.0","id":1,"result":1,"error":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Response>(text).is_err(),
+            "accepted {text}"
+        );
+    }
+}
+
+#[test]
+fn null_error_data_survives_a_round_trip() {
+    let e = ErrorObject::from_code(ErrorCode::InternalError).with_data(Value::Null);
+    let v = roundtrip(&e);
+    assert_eq!(v["data"], Value::Null);
+    assert!(v.as_object().unwrap().contains_key("data"));
+
+    let missing: ErrorObject = serde_json::from_str(r#"{"code":1,"message":"x"}"#).unwrap();
+    assert_eq!(missing.data, None);
+    roundtrip(&Response::error(Some(1.into()), e));
+}
