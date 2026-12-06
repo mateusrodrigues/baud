@@ -231,13 +231,7 @@ fn dropping_a_pane_kills_its_program() {
     let (pane, _events) = spawn(PtyCommand::new("sleep").arg("100"));
     let pid = pane.pid();
     within_timeout(move || drop(pane));
-    let exists = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    assert!(!exists, "pid {pid} still exists");
+    assert!(!process_exists(pid), "pid {pid} still exists");
 }
 
 #[test]
@@ -284,11 +278,18 @@ fn exit_is_reported_as_soon_as_output_ends() {
 #[test]
 fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     // No EOF (the background `sleep` holds the PTY), so the exit is reported
-    // once output goes quiet; everything the shell printed comes first.
-    let (pane, events) = spawn(&sh(concat!(
-        "sleep 100 & seq 1 20000; ",
-        r"printf '\033]7501;state=done\007'",
-    )));
+    // once output goes quiet; everything the shell printed comes first. A
+    // short scrollback keeps debug builds of the engine fast.
+    let config = PaneConfig {
+        scrollback_lines: 100,
+    };
+    let (pane, events) = spawn_with(
+        &sh(concat!(
+            "sleep 100 & seq 1 20000; ",
+            r"printf '\033]7501;state=done\007'",
+        )),
+        config,
+    );
     let mut oscs = 0;
     let status = loop {
         match next_event(&events) {
@@ -392,4 +393,75 @@ fn panes_can_move_between_threads() {
     .join()
     .unwrap();
     assert_eq!(text, "moved");
+}
+
+#[test]
+fn a_panic_on_the_pane_thread_stops_the_pane() {
+    let (pane, _events) = spawn(PtyCommand::new("sleep").arg("100"));
+    let pid = pane.pid();
+    let err = pane
+        .inspect(|_| -> () { panic!("deliberate panic in an inspect closure") })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    // The input queue was closed while the thread unwound, and the program
+    // was killed with the PTY.
+    let err = pane.write("x").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    // The program is killed (and reaped) as the `Pty` drops during the
+    // unwind, which can finish just after the error above.
+    let deadline = Instant::now() + TIMEOUT;
+    while process_exists(pid) {
+        assert!(Instant::now() < deadline, "pid {pid} still exists");
+        thread::sleep(Duration::from_millis(5));
+    }
+    within_timeout(move || drop(pane));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn dropping_a_pane_cancels_a_blocked_input_write() {
+    // A background process that ignores SIGHUP keeps the PTY open and never
+    // reads (raw mode, so the kernel pushes back instead of discarding), so
+    // the input thread's write blocks. Dropping the pane cancels
+    // it. (Linux would also end the write once the program is killed, since
+    // the session leader's death hangs up the terminal; the cancel doesn't
+    // rely on that. `pty.rs` tests the cancel on its own.)
+    let (pane, events) = spawn(&sh(
+        "trap '' HUP; stty raw -echo; sleep 30 & echo $!; exec sleep 30",
+    ));
+    let bg = wait_screen(&pane, "the background pid", |s| !lines(s)[0].is_empty());
+    let bg = lines(&bg)[0].clone();
+    let input_thread = format!("pane-in-{}", pane.pid());
+    while pane.write(vec![b'x'; 64 * 1024]).is_ok() {}
+    assert!(thread_exists(&input_thread));
+
+    within_timeout(move || drop(pane));
+    let deadline = Instant::now() + TIMEOUT;
+    while thread_exists(&input_thread) {
+        assert!(Instant::now() < deadline, "{input_thread} is still running");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(events);
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &bg])
+        .status();
+}
+
+/// True if a process with this pid exists (including as a zombie).
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// True if this process has a thread with this name.
+#[cfg(target_os = "linux")]
+fn thread_exists(name: &str) -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .any(|comm| comm.trim_end() == name)
 }

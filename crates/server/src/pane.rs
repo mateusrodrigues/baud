@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use baud_vt::{DefaultTerminal, OscTerminator, Size, Snapshot, Terminal};
 
-use crate::pty::{ExitStatus, Pty, PtyCommand, PtyInput, PtyOutput, PtySize};
+use crate::pty::{ExitStatus, Pty, PtyCommand, PtyInput, PtyInputCanceller, PtyOutput, PtySize};
 
 /// How often a pane checks whether its program exited while the PTY is
 /// still open. Programs usually close the PTY as they exit, which is noticed
@@ -193,9 +193,9 @@ impl Pane {
         let (pty, output) = Pty::spawn(cmd)?;
         let pid = pty.pid();
 
-        let input = Arc::new(InputQueue::default());
-        let input_guard = CloseOnDrop(&input);
         let pty_input = pty.input()?;
+        let input = Arc::new(InputQueue::new(pty_input.canceller()));
+        let input_guard = CloseOnDrop(&input);
         {
             let input = Arc::clone(&input);
             thread::Builder::new()
@@ -294,7 +294,7 @@ impl Pane {
     /// the status if it has already exited. The exit is reported to the
     /// event sink as usual.
     pub fn kill(&self) -> io::Result<ExitStatus> {
-        self.call(|s| s.kill())?
+        self.call(|s| s.kill_program())?
     }
 
     fn call<R: Send + 'static>(
@@ -340,9 +340,8 @@ impl Drop for Pane {
             && thread.thread().id() != thread::current().id()
         {
             // The pane thread drops the `Pty`, which kills the program and
-            // stops the PTY reader. The input thread isn't joined: it stops
-            // at once if idle, or when its current write fails because the
-            // PTY was hung up.
+            // stops the PTY reader. Closing the input queue (above) stopped
+            // the input thread, cancelling any write it was waiting on.
             let _ = thread.join();
         }
     }
@@ -371,10 +370,11 @@ fn input_loop(pty: PtyInput, queue: &InputQueue) {
 
 /// Input waiting for the input thread, bounded in bytes. Pushing never
 /// blocks; popping blocks until there is input or the queue is closed.
-#[derive(Default)]
+/// Closing it also cancels the input thread's current write.
 struct InputQueue {
     state: Mutex<InputState>,
     ready: Condvar,
+    cancel: PtyInputCanceller,
 }
 
 #[derive(Default)]
@@ -386,6 +386,14 @@ struct InputState {
 }
 
 impl InputQueue {
+    fn new(cancel: PtyInputCanceller) -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            cancel,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, InputState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -431,7 +439,8 @@ impl InputQueue {
         }
     }
 
-    /// Discards queued input and refuses more.
+    /// Discards queued input, refuses more, and cancels the write in
+    /// progress, if any.
     fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
@@ -439,6 +448,7 @@ impl InputQueue {
         state.bytes = 0;
         drop(state);
         self.ready.notify_all();
+        self.cancel.cancel();
     }
 }
 
@@ -458,6 +468,9 @@ struct PaneState {
     output: PtyOutput,
     terminal: DefaultTerminal,
     events: Rc<RefCell<EventSink>>,
+    /// Closed when the pane thread ends, however it ends (a panic in a job
+    /// or the event sink included), so the input thread stops with it.
+    input: Arc<InputQueue>,
     /// Set by the PTY reader when it queues a [`Msg::Output`].
     pending: Arc<AtomicBool>,
     /// The PTY reached EOF and everything before it was fed.
@@ -496,6 +509,7 @@ impl PaneState {
                 });
             }));
         }
+        let input = Arc::clone(&replies);
         terminal.set_pty_writer(Box::new(move |bytes| {
             // Dropped if the queue is that full; see REPLY_ALLOWANCE.
             let _ = replies.push(bytes.to_vec(), INPUT_QUEUE_LIMIT + REPLY_ALLOWANCE);
@@ -505,6 +519,7 @@ impl PaneState {
             output,
             terminal,
             events,
+            input,
             pending,
             eof: false,
             eof_poll: EOF_POLL_START,
@@ -611,11 +626,19 @@ impl PaneState {
         Ok(())
     }
 
-    fn kill(&mut self) -> io::Result<ExitStatus> {
+    fn kill_program(&mut self) -> io::Result<ExitStatus> {
         let status = self.pty.kill()?;
         if self.exit.is_none() {
             self.exit = Some((status, Instant::now()));
         }
         Ok(status)
+    }
+}
+
+impl Drop for PaneState {
+    fn drop(&mut self) {
+        // Runs before the fields drop (and so before the `Pty` kills the
+        // program), on a normal stop and while unwinding from a panic alike.
+        self.input.close();
     }
 }

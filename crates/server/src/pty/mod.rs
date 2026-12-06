@@ -33,13 +33,14 @@ mod output;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, PipeWriter, Write};
+use std::io::{self, PipeReader, PipeWriter, Write};
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, native_pty_system};
+use rustix::event::{PollFd, PollFlags, poll};
 
 pub use output::PtyOutput;
 /// The exit status of a PTY's child. On Unix, see
@@ -309,6 +310,11 @@ impl Pty {
         let master_fd = unsafe { BorrowedFd::borrow_raw(raw) };
         let input = File::from(master_fd.try_clone_to_owned()?);
         let reader_fd = File::from(master_fd.try_clone_to_owned()?);
+        // Non-blocking for every user of the master (the flag belongs to the
+        // open file, shared by these dups): the reader already waits in
+        // `poll`, and writers wait in `poll` too, so a write stuck on a
+        // program that never reads input can be cancelled (see `PtyInput`).
+        rustix::io::ioctl_fionbio(&input, true)?;
         let (wake_rx, wake_tx) = io::pipe()?;
         let shared = output::Shared::new();
 
@@ -368,16 +374,21 @@ impl Pty {
     /// kernel takes all of it. Blocks if the program stops reading input and
     /// the PTY's input queue fills up.
     pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
-        (&self.input).write_all(bytes)
+        write_all_polled(&self.input, bytes, None)
     }
 
     /// A second handle for writing input, which can move to another thread
     /// (for example one that does nothing but write, so a blocked write never
     /// stalls whoever reads the output). It writes through its own dup of the
-    /// master fd, so it keeps the PTY open until it is dropped as well.
+    /// master fd, so it keeps the PTY open until it is dropped as well. Its
+    /// writes can be cancelled from another thread; see
+    /// [`PtyInput::canceller`].
     pub fn input(&self) -> io::Result<PtyInput> {
+        let (cancel_rx, cancel_tx) = io::pipe()?;
         Ok(PtyInput {
             file: self.input.try_clone()?,
+            cancel_rx,
+            cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
         })
     }
 
@@ -439,14 +450,77 @@ impl Pty {
 #[derive(Debug)]
 pub struct PtyInput {
     file: File,
+    /// Becomes readable (hung up) once the write end is dropped.
+    cancel_rx: PipeReader,
+    cancel_tx: Arc<Mutex<Option<PipeWriter>>>,
 }
 
 impl PtyInput {
     /// Same as [`Pty::write_all`]. Fails (usually with EIO) once nothing
-    /// holds the terminal's other side open.
+    /// holds the terminal's other side open, and with
+    /// [`io::ErrorKind::Interrupted`] once cancelled. Some of the bytes may
+    /// have been written when it fails.
     pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
-        (&self.file).write_all(bytes)
+        write_all_polled(&self.file, bytes, Some(&self.cancel_rx))
     }
+
+    /// A handle that cancels this input's writes from another thread: the
+    /// one waiting now, if any, and every later one that would have to wait.
+    /// A program that never reads its input (while something keeps the PTY
+    /// open) would otherwise block a writer forever.
+    pub fn canceller(&self) -> PtyInputCanceller {
+        PtyInputCanceller(Arc::clone(&self.cancel_tx))
+    }
+}
+
+/// Cancels a [`PtyInput`]'s writes; see [`PtyInput::canceller`].
+#[derive(Clone, Debug)]
+pub struct PtyInputCanceller(Arc<Mutex<Option<PipeWriter>>>);
+
+impl PtyInputCanceller {
+    /// Cancels for good. Idempotent.
+    pub fn cancel(&self) {
+        // Closing the pipe's write end wakes the writer's `poll`.
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
+/// `write_all` for the non-blocking master: waits in `poll` whenever the
+/// PTY's input queue is full, and gives up if `cancel` becomes readable.
+fn write_all_polled(file: &File, mut bytes: &[u8], cancel: Option<&PipeReader>) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match (&*file).write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_writable(file, cancel)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Waits until `file` may take more input (or has hung up, which the next
+/// write reports), or `cancel` is readable.
+fn wait_writable(file: &File, cancel: Option<&PipeReader>) -> io::Result<()> {
+    let mut fds = vec![PollFd::new(file, PollFlags::OUT)];
+    if let Some(cancel) = cancel {
+        fds.push(PollFd::new(cancel, PollFlags::IN));
+    }
+    loop {
+        match poll(&mut fds, None) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if fds.get(1).is_some_and(|c| !c.revents().is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "PTY write cancelled",
+        ));
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for Pty {
