@@ -1,0 +1,62 @@
+{
+  "format": "baud-snapshot",
+  "version": 1,
+  "generation": 7,
+  "sessions": [
+    {
+      "id": "session:01a248e0-c26f-774e-aa72-c0a7b6f11d54",
+      "label": "proj",
+      "windows": [
+        "window:01a248e0-c26f-774e-aa72-c0a84083b6a6",
+        "window:01a248e0-c26f-774e-aa72-c0aa814441e5"
+      ],
+      "active_window": "window:01a248e0-c26f-774e-aa72-c0aa814441e5"
+    }
+  ],
+  "windows": [
+    {
+      "id": "window:01a248e0-c26f-774e-aa72-c0a84083b6a6",
+      "label": null,
+      "session": "session:01a248e0-c26f-774e-aa72-c0a7b6f11d54",
+      "layout": {
+        "block": "block:01a248e0-c26f-774e-aa72-c0a95f21b05e"
+      },
+      "focused": "block:01a248e0-c26f-774e-aa72-c0a95f21b05e"
+    },
+    {
+      "id": "window:01a248e0-c26f-774e-aa72-c0aa814441e5",
+      "label": "edit",
+      "session": "session:01a248e0-c26f-774e-aa72-c0a7b6f11d54",
+      "layout": {
+        "split": {
+          "orientation": "horizontal",
+          "ratio": 0.625,
+          "first": {
+            "block": "block:01a248e0-c26f-774e-aa72-c0ab2705fc81"
+          },
+          "second": {
+            "block": "block:01a248e0-c26f-774e-aa72-c0ac3952a1c1"
+          }
+        }
+      },
+      "focused": "block:01a248e0-c26f-774e-aa72-c0ac3952a1c1"
+    }
+  ],
+  "blocks": [
+    {
+      "id": "block:01a248e0-c26f-774e-aa72-c0a95f21b05e",
+      "label": null,
+      "window": "window:01a248e0-c26f-774e-aa72-c0a84083b6a6"
+    },
+    {
+      "id": "block:01a248e0-c26f-774e-aa72-c0ab2705fc81",
+      "label": null,
+      "window": "window:01a248e0-c26f-774e-aa72-c0aa814441e5"
+    },
+    {
+      "id": "block:01a248e0-c26f-774e-aa72-c0ac3952a1c1",
+      "label": "tests",
+      "window": "window:01a248e0-c26f-774e-aa72-c0aa814441e5"
+    }
+  ]
+}

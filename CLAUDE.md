@@ -42,8 +42,9 @@ Push relay and distro packaging live in separate repos.
 
 - `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
   panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
-  local Unix socket listener (`listener`), the object model (`model`) and the
-  event bus (`events`). Feature `ghostty` switches it to libghostty-vt.
+  local Unix socket listener (`listener`), the object model (`model`), its
+  persistence across restarts (`persist`) and the event bus (`events`).
+  Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
 - `crates/proto` (`baud-proto`): wire protocol types. So far the control
   plane: the JSON-RPC envelope, error codes, methods, versions and the JSON

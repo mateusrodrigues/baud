@@ -15,7 +15,9 @@ ghostty = ["baud-vt/ghostty"]
 [dependencies]
 # Default features: the alacritty_terminal backend, which builds without Zig.
 baud-vt = { path = "../vt" }
+crc32fast = "1.5.6"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -26,5 +28,3 @@ rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
 [target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
 libc = "0.2.191"
 
-[dev-dependencies]
-serde_json = "1.0.154"
