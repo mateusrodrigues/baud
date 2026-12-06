@@ -7,11 +7,12 @@
 
 use std::os::unix::process::ExitStatusExt;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use baud_server::model::Model;
-use baud_server::pane::{Pane, PaneConfig, PaneEvent};
+use baud_server::pane::{INPUT_QUEUE_LIMIT, Pane, PaneConfig, PaneEvent};
 use baud_server::pty::{ExitStatus, PtyCommand, PtySize};
 use baud_vt::{OscTerminator, Size, Snapshot};
 
@@ -25,8 +26,12 @@ fn sh(script: &str) -> PtyCommand {
 
 /// Spawns `cmd` with its events going to the returned receiver.
 fn spawn(cmd: &PtyCommand) -> (Pane, Receiver<PaneEvent>) {
+    spawn_with(cmd, PaneConfig::default())
+}
+
+fn spawn_with(cmd: &PtyCommand, config: PaneConfig) -> (Pane, Receiver<PaneEvent>) {
     let (tx, rx) = mpsc::channel();
-    let pane = Pane::spawn(cmd, PaneConfig::default(), move |e| {
+    let pane = Pane::spawn(cmd, config, move |e| {
         let _ = tx.send(e);
     })
     .unwrap();
@@ -236,52 +241,119 @@ fn dropping_a_pane_kills_its_program() {
 }
 
 #[test]
-fn dropping_a_pane_with_input_queued_does_not_hang() {
-    // `sleep` never reads, so the input queue backs up behind the PTY's.
+fn input_queue_is_bounded_and_never_blocks() {
+    // `sleep` never reads, so input backs up: first in the PTY, then in the
+    // pane's queue, which refuses more past its limit instead of growing.
     let (pane, _events) = spawn(PtyCommand::new("sleep").arg("100"));
-    for _ in 0..64 {
-        pane.write(vec![b'x'; 64 * 1024]).unwrap();
+    let chunk = 64 * 1024;
+    let mut accepted = 0;
+    let err = within_timeout(move || {
+        loop {
+            match pane.write(vec![b'x'; chunk]) {
+                Ok(()) => accepted += chunk,
+                Err(e) => {
+                    // The PTY itself holds at most a few KiB.
+                    assert!(accepted <= INPUT_QUEUE_LIMIT + 256 * 1024, "{accepted}");
+                    // Dropping with input queued and a write blocked in the
+                    // input thread must not hang either.
+                    drop(pane);
+                    return e;
+                }
+            }
+        }
+    });
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn exit_is_reported_as_soon_as_output_ends() {
+    // EOF and the last output often arrive together; the exit must still be
+    // reported at EOF, not after the grace period for held-open PTYs.
+    for _ in 0..10 {
+        let start = Instant::now();
+        let (_pane, events) = spawn(PtyCommand::new("printf").arg("hi"));
+        wait_exit(&events);
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(300),
+            "exit reported after {took:?}"
+        );
     }
+}
+
+#[test]
+fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
+    // No EOF (the background `sleep` holds the PTY), so the exit is reported
+    // once output goes quiet; everything the shell printed comes first.
+    let (pane, events) = spawn(&sh(concat!(
+        "sleep 100 & seq 1 20000; ",
+        r"printf '\033]7501;state=done\007'",
+    )));
+    let mut oscs = 0;
+    let status = loop {
+        match next_event(&events) {
+            PaneEvent::Osc { .. } => oscs += 1,
+            PaneEvent::Exited(status) => break status,
+        }
+    };
+    assert!(status.success());
+    assert_eq!(oscs, 1);
+    let snapshot = pane.snapshot().unwrap();
+    assert_eq!(lines(&snapshot)[22], "20000");
     within_timeout(move || drop(pane));
 }
 
 #[test]
 fn large_input_and_output_do_not_deadlock() {
     // 512 KiB in through cat and back out: more than the PTY layer's 256 KiB
-    // output buffer plus the kernel's buffers, so writing input on the pane
-    // thread would deadlock here (cat blocks on output while the pane blocks
-    // on input). No echo, so cat's whole-line writes are all the output.
-    // Lines are numbered so a failure shows whether output was slow or stuck.
+    // output buffer plus the kernel's, so writing input on the pane thread
+    // would deadlock here (cat blocks on output while the pane blocks on
+    // input). No echo, so cat's whole-line writes are all the output. A
+    // short scrollback keeps debug builds of the engine fast.
+    //
+    // Lines are numbered, and the highest number on screen is sampled, so a
+    // failure shows whether output was slow or stuck.
     const LINES: usize = 512 * 1024 / 64;
-    let (pane, events) = spawn(&sh("stty -echo; echo ready; exec cat"));
+    let config = PaneConfig {
+        scrollback_lines: 100,
+    };
+    let (pane, events) = spawn_with(&sh("stty -echo; echo ready; exec cat"), config);
     wait_screen(&pane, "ready", |s| lines(s)[0] == "ready");
     let paste: String = (0..LINES).map(|n| format!("{n:>63}\n")).collect();
-    within_timeout(move || {
-        pane.write(paste).unwrap();
-        pane.write("END\n").unwrap();
-        // The highest line number on screen, sampled about every 100 ms.
-        let mut progress = Vec::new();
-        let deadline = Instant::now() + TIMEOUT - Duration::from_secs(1);
-        loop {
-            let snapshot = pane.snapshot().unwrap();
-            let lines = lines(&snapshot);
-            if lines.iter().any(|l| l == "END") {
-                break;
+
+    // (ms since the paste, highest line number on screen)
+    type Progress = Arc<Mutex<Vec<(u128, Option<usize>)>>>;
+    let progress: Progress = Arc::default();
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let progress = Arc::clone(&progress);
+        thread::spawn(move || {
+            let start = Instant::now();
+            pane.write(paste).unwrap();
+            pane.write("END\n").unwrap();
+            loop {
+                let lines = lines(&pane.snapshot().unwrap());
+                if lines.iter().any(|l| l == "END") {
+                    break;
+                }
+                let last = lines.iter().filter_map(|l| l.trim().parse().ok()).max();
+                progress
+                    .lock()
+                    .unwrap()
+                    .push((start.elapsed().as_millis(), last));
+                thread::sleep(Duration::from_millis(100));
             }
-            let last = lines
-                .iter()
-                .filter_map(|l| l.trim().parse::<usize>().ok())
-                .max();
-            progress.push(last);
-            assert!(
-                Instant::now() < deadline,
-                "END never showed; last line number every 100 ms (of {LINES}): {progress:?}"
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
-        pane.write([0x04]).unwrap();
-        assert!(wait_exit(&events).success());
-    });
+            pane.write([0x04]).unwrap();
+            let _ = done_tx.send(wait_exit(&events));
+        });
+    }
+    match done_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(status) => assert!(status.success()),
+        Err(_) => panic!(
+            "END never showed; (ms, highest line on screen) of {LINES}: {:?}",
+            progress.lock().unwrap()
+        ),
+    }
 }
 
 #[test]

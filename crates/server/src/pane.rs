@@ -23,9 +23,11 @@
 //!   the terminal, in order. Backpressure is the PTY layer's: if the pane
 //!   thread falls behind, the program blocks on output.
 //! - **Input**: [`Pane::write`] queues bytes for a separate input thread, as
-//!   do the engine's own replies to queries. Writes never block the pane
-//!   thread, so a program that stops reading input while it floods output
-//!   (or the reverse) can't deadlock the pane.
+//!   do the engine's own replies to queries. Queueing never blocks, so a
+//!   program that stops reading input while it floods output (or the
+//!   reverse) can't deadlock the pane. The queue is bounded
+//!   ([`INPUT_QUEUE_LIMIT`]): past it, `write` fails with
+//!   [`io::ErrorKind::WouldBlock`] and the caller decides what to drop.
 //! - **Resize**: [`Pane::resize`] resizes the PTY and the terminal in one
 //!   step on the pane thread, so the terminal never sees output produced for
 //!   a size it doesn't have yet.
@@ -44,12 +46,13 @@
 //! [`Pty::spawn`], it runs what it is given.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -63,11 +66,27 @@ use crate::pty::{ExitStatus, Pty, PtyCommand, PtyInput, PtyOutput, PtySize};
 /// process keeps the PTY open.
 const EXIT_POLL: Duration = Duration::from_millis(500);
 
-/// Once the program has been reaped, how long to wait for the rest of its
-/// output (PTY EOF) before reporting the exit anyway. Reporting at EOF keeps
-/// [`PaneEvent::Exited`] after the program's last output; the limit covers a
+/// Once the program has been reaped, how long output must stay quiet before
+/// the exit is reported without PTY EOF. Reporting at EOF keeps
+/// [`PaneEvent::Exited`] after the program's last output; this covers a
 /// background process holding the PTY open.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// The longest an exit report waits for EOF or quiet output, for a
+/// background process that holds the PTY open and keeps printing.
+const EXIT_GRACE_MAX: Duration = Duration::from_secs(5);
+
+/// How often to check for quiet output while an exit waits to be reported.
+const EXIT_GRACE_POLL: Duration = Duration::from_millis(50);
+
+/// How many bytes of input [`Pane::write`] queues before it refuses more.
+/// A write into an empty queue is always taken, whatever its size.
+pub const INPUT_QUEUE_LIMIT: usize = 1024 * 1024;
+
+/// Extra room the engine's own replies (to DSR, DA and similar queries) get
+/// past [`INPUT_QUEUE_LIMIT`]. Replies that don't fit are dropped: the
+/// program has stopped reading input, so it isn't reading them either.
+const REPLY_ALLOWANCE: usize = 64 * 1024;
 
 /// After EOF, how long to wait before the first check for the program's exit
 /// status; the wait doubles up to [`EXIT_POLL`]. The program normally exits
@@ -149,7 +168,7 @@ enum Msg {
 /// called from the pane's own event sink.
 pub struct Pane {
     requests: Sender<Msg>,
-    input: Sender<Vec<u8>>,
+    input: Arc<InputQueue>,
     thread: Option<JoinHandle<()>>,
     pid: u32,
 }
@@ -168,16 +187,21 @@ impl Pane {
     ) -> io::Result<Pane> {
         let size = cmd.initial_size();
         check_size(size)?;
-        // Any early return below drops `pty`, which kills the child, and the
-        // channel ends, which stops the input thread.
+        // Any early return below drops `pty`, which kills the child, and
+        // `input`, whose drop guard closes the queue and so stops the input
+        // thread.
         let (pty, output) = Pty::spawn(cmd)?;
         let pid = pty.pid();
 
-        let (input_tx, input_rx) = mpsc::channel();
+        let input = Arc::new(InputQueue::default());
+        let input_guard = CloseOnDrop(&input);
         let pty_input = pty.input()?;
-        thread::Builder::new()
-            .name(format!("pane-in-{pid}"))
-            .spawn(move || input_loop(pty_input, input_rx))?;
+        {
+            let input = Arc::clone(&input);
+            thread::Builder::new()
+                .name(format!("pane-in-{pid}"))
+                .spawn(move || input_loop(pty_input, &input))?;
+        }
 
         let (requests, rx) = mpsc::channel();
         let pending = Arc::new(AtomicBool::new(false));
@@ -193,7 +217,7 @@ impl Pane {
             });
         }
 
-        let replies = input_tx.clone();
+        let replies = Arc::clone(&input);
         let events: EventSink = Box::new(events);
         let thread = thread::Builder::new()
             .name(format!("pane-{pid}"))
@@ -201,9 +225,10 @@ impl Pane {
                 PaneState::new(pty, output, size, config, events, replies, pending).run(rx)
             })?;
 
+        std::mem::forget(input_guard);
         Ok(Pane {
             requests,
-            input: input_tx,
+            input,
             thread: Some(thread),
             pid,
         })
@@ -216,16 +241,15 @@ impl Pane {
 
     /// Queues input (keystrokes, a paste) for the program and returns
     /// without waiting for it to be written. Input is written in the order
-    /// it is queued. Fails once the PTY no longer accepts input (nothing
-    /// holds its other side open), after which later input is dropped.
+    /// it is queued. Never blocks.
+    ///
+    /// Fails with [`io::ErrorKind::WouldBlock`], queueing nothing, if
+    /// [`INPUT_QUEUE_LIMIT`] bytes are already waiting (the program isn't
+    /// reading its input); try again later or drop the input. Fails with
+    /// [`io::ErrorKind::BrokenPipe`] once the PTY no longer accepts input
+    /// (nothing holds its other side open).
     pub fn write(&self, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
-        let bytes = bytes.into();
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.input
-            .send(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the pane's input is closed"))
+        self.input.push(bytes.into(), INPUT_QUEUE_LIMIT)
     }
 
     /// Resizes the PTY (the program gets SIGWINCH) and the terminal together.
@@ -309,14 +333,16 @@ impl fmt::Debug for Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        // Queued input is discarded: the program is about to be killed.
+        self.input.close();
         let _ = self.requests.send(Msg::Shutdown);
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
             // The pane thread drops the `Pty`, which kills the program and
             // stops the PTY reader. The input thread isn't joined: it stops
-            // once its queue is empty and both senders are gone, or once a
-            // write fails because the PTY was hung up.
+            // at once if idle, or when its current write fails because the
+            // PTY was hung up.
             let _ = thread.join();
         }
     }
@@ -333,12 +359,95 @@ fn check_size(size: PtySize) -> io::Result<()> {
 }
 
 /// The input thread: writes queued input to the PTY until the queue closes
-/// or a write fails.
-fn input_loop(input: PtyInput, rx: Receiver<Vec<u8>>) {
-    for bytes in rx {
-        if input.write_all(&bytes).is_err() {
+/// or a write fails (which closes it).
+fn input_loop(pty: PtyInput, queue: &InputQueue) {
+    while let Some(bytes) = queue.pop() {
+        if pty.write_all(&bytes).is_err() {
             break;
         }
+    }
+    queue.close();
+}
+
+/// Input waiting for the input thread, bounded in bytes. Pushing never
+/// blocks; popping blocks until there is input or the queue is closed.
+#[derive(Default)]
+struct InputQueue {
+    state: Mutex<InputState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct InputState {
+    chunks: VecDeque<Vec<u8>>,
+    /// Bytes in `chunks`.
+    bytes: usize,
+    closed: bool,
+}
+
+impl InputQueue {
+    fn lock(&self) -> MutexGuard<'_, InputState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `bytes` unless that would take the queue past `limit` bytes.
+    /// A push into an empty queue always fits.
+    fn push(&self, bytes: Vec<u8>, limit: usize) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the pane's input is closed",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if state.bytes > 0 && state.bytes + bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the pane's input queue is full",
+            ));
+        }
+        state.bytes += bytes.len();
+        state.chunks.push_back(bytes);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    /// Takes the oldest chunk, waiting for one. `None` once closed.
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(bytes) = state.chunks.pop_front() {
+                state.bytes -= bytes.len();
+                return Some(bytes);
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Discards queued input and refuses more.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.chunks.clear();
+        state.bytes = 0;
+        drop(state);
+        self.ready.notify_all();
+    }
+}
+
+/// Closes an input queue when dropped, unless forgotten.
+struct CloseOnDrop<'a>(&'a InputQueue);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -358,6 +467,8 @@ struct PaneState {
     eof_poll: Duration,
     /// The program's exit status and when it was seen, once reaped.
     exit: Option<(ExitStatus, Instant)>,
+    /// When output last arrived.
+    last_output: Instant,
     exit_reported: bool,
 }
 
@@ -368,7 +479,7 @@ impl PaneState {
         size: PtySize,
         config: PaneConfig,
         events: EventSink,
-        replies: Sender<Vec<u8>>,
+        replies: Arc<InputQueue>,
         pending: Arc<AtomicBool>,
     ) -> Self {
         let mut terminal = DefaultTerminal::new(baud_vt::Config {
@@ -386,7 +497,8 @@ impl PaneState {
             }));
         }
         terminal.set_pty_writer(Box::new(move |bytes| {
-            let _ = replies.send(bytes.to_vec());
+            // Dropped if the queue is that full; see REPLY_ALLOWANCE.
+            let _ = replies.push(bytes.to_vec(), INPUT_QUEUE_LIMIT + REPLY_ALLOWANCE);
         }));
         Self {
             pty,
@@ -397,6 +509,7 @@ impl PaneState {
             eof: false,
             eof_poll: EOF_POLL_START,
             exit: None,
+            last_output: Instant::now(),
             exit_reported: false,
         }
     }
@@ -429,23 +542,38 @@ impl PaneState {
     fn wait_limit(&self) -> Option<Duration> {
         match (self.exit_reported, self.exit, self.eof) {
             (true, _, _) => None,
-            (false, Some((_, seen)), _) => Some(EXIT_GRACE.saturating_sub(seen.elapsed())),
+            (false, Some(_), _) => Some(EXIT_GRACE_POLL),
             (false, None, true) => Some(self.eof_poll),
             (false, None, false) => Some(EXIT_POLL),
         }
     }
 
-    /// Feeds whatever output is buffered to the terminal.
-    fn feed_available(&mut self) {
+    /// Feeds whatever output is buffered to the terminal. Returns whether
+    /// there was any.
+    fn feed_available(&mut self) -> bool {
         match self.output.try_recv() {
-            Ok(bytes) => self.terminal.feed(&bytes),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.eof = true,
+            Ok(bytes) => {
+                self.last_output = Instant::now();
+                self.terminal.feed(&bytes);
+                // EOF may have come with these bytes, its wakeup merged
+                // with theirs, so no later wakeup will report it.
+                if self.output.is_eof() {
+                    self.eof = true;
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.eof = true;
+                false
+            }
         }
     }
 
     /// Reaps the program if it exited, and reports the exit once its output
-    /// is all in (EOF) or the grace period is over.
+    /// is all in: at EOF, or (when something else holds the PTY open) once
+    /// output has been quiet for [`EXIT_GRACE`], or at most
+    /// [`EXIT_GRACE_MAX`] after the exit.
     fn check_exit(&mut self) {
         if self.exit_reported {
             return;
@@ -455,12 +583,24 @@ impl PaneState {
         {
             self.exit = Some((status, Instant::now()));
         }
-        if let Some((status, seen)) = self.exit
-            && (self.eof || seen.elapsed() >= EXIT_GRACE)
-        {
-            self.exit_reported = true;
-            (self.events.borrow_mut())(PaneEvent::Exited(status));
+        let Some((status, seen)) = self.exit else {
+            return;
+        };
+        if !self.eof {
+            if seen.elapsed() < EXIT_GRACE {
+                return;
+            }
+            // Output already read comes before the exit.
+            self.feed_available();
+            if !self.eof
+                && self.last_output.elapsed() < EXIT_GRACE
+                && seen.elapsed() < EXIT_GRACE_MAX
+            {
+                return;
+            }
         }
+        self.exit_reported = true;
+        (self.events.borrow_mut())(PaneEvent::Exited(status));
     }
 
     fn resize(&mut self, size: PtySize) -> io::Result<()> {
