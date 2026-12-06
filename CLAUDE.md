@@ -92,13 +92,21 @@ cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
 cargo test -p baud-server --features ghostty
 ```
 
-CI is one workflow, `.github/workflows/ci.yml`, on Linux, for every PR and
-every push to `main`. A `changes` job diffs the PR against its base and runs
-only the jobs whose paths changed: `server`, `core` and `netsim` (each runs
-`cargo xtask ci <target>`), `vt-ghostty` (the four commands above, on
-`crates/vt/**` and `crates/server/**`) and `xtask` (clippy and tests for xtask itself). A target's
-paths are its crates, the workspace crates they depend on, and the shared
-files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
+CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
+to `main`. A `changes` job diffs the PR against its base and runs only the
+jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
+`cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
+on `crates/vt/**` and `crates/server/**`) and `xtask` (clippy and tests for
+xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
+ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
+four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
+`cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
+server's paths. The libghostty-vt bindings can't build for FreeBSD yet, so
+the server must keep building with baud-vt's default (alacritty) backend
+there. netsim runs on Linux only.
+
+A target's paths are its crates, the workspace crates they depend on, and the
+shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
 `crates/xtask/`, the workflow). When a crate gains a path dependency on
 another workspace crate, update the patterns in the `changes` job. A push to
 `main` runs everything. Run the matching `cargo xtask ci <target>` before

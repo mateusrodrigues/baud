@@ -46,15 +46,19 @@ jobs:
         # files every build shares.
         #
         # Dependency edges come from the crates' manifests: baud-server
-        # depends on baud-vt, so `server` matches crates/vt/ too, and
-        # `vt-ghostty` (which also builds baud-server's ghostty feature)
-        # matches crates/server/. When a crate gains a path dependency on
+        # depends on baud-vt, so `server` matches crates/vt/ too, and the
+        # ghostty jobs (which also build baud-server's ghostty feature)
+        # match crates/server/. When a crate gains a path dependency on
         # another workspace crate, add that crate's directory to the
         # dependent target's pattern.
+        #
+        # baud-proto's tests read the checked-in schemas and error table in
+        # spec/, so a spec-only change runs `server` (which tests baud-proto;
+        # `core` would too, but once is enough).
         run: |
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
-            [server]="crates/(server|proto|auth|cli|vt)/"
+            [server]="crates/(server|proto|auth|cli|vt)/|spec/"
             [core]="crates/(client-core|ffi|vt|proto)/"
             [netsim]="crates/netsim/"
             [vt]="crates/(vt|server)/"
@@ -166,6 +170,100 @@ jobs:
       - run: cargo clippy -p xtask --all-targets -- -D warnings
       - run: cargo test -p xtask
 
+  # macOS is a server target (launchd agent) and a client target, so run
+  # the server and core targets there too, on the same path filters as the
+  # Linux jobs. One job for both saves a macOS runner (they're scarcer and
+  # slower to start than Linux ones); each step runs when its own paths
+  # changed, and the core step runs even if the server step failed.
+  # netsim stays Linux-only: it's a test tool, not something we ship, and
+  # its gate measures timing, which is noisier on shared macOS runners.
+  macos:
+    needs: changes
+    if: needs.changes.outputs.server == 'true' || needs.changes.outputs.core == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: server
+        if: needs.changes.outputs.server == 'true'
+        run: cargo xtask ci server
+      # Run after a failed server step too, but not after a failed setup.
+      - if: ${{ (success() || steps.server.outcome == 'failure') && needs.changes.outputs.core == 'true' }}
+        run: cargo xtask ci core
+
+  # The libghostty-vt backend on macOS, as vt-ghostty does on Linux. The
+  # macos job above only builds baud-vt's default (alacritty) backend, and
+  # the macOS clients will ship on libghostty-vt, which links a Zig-built
+  # static library against the macOS SDK: that can break on macOS alone.
+  # It runs only when crates/vt changes, so it's rare.
+  vt-ghostty-macos:
+    needs: changes
+    if: needs.changes.outputs.vt == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      # As in vt-ghostty: use Zig's default global cache, which the cache
+      # step below saves.
+      - run: echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: zig-0.17.1-${{ runner.os }}-${{ hashFiles('crates/vt/Cargo.toml') }}
+          restore-keys: zig-0.17.1-${{ runner.os }}-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
+      - run: cargo test -p baud-vt --features ghostty
+      - run: cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
+      - run: cargo test -p baud-server --features ghostty
+
+  # FreeBSD is a server target, and GitHub has no FreeBSD runners, so this
+  # boots a FreeBSD VM (QEMU) on a Linux runner and runs the server target
+  # inside it. The libghostty-vt bindings' build script doesn't map FreeBSD
+  # targets yet, so the server must build here with baud-vt's default
+  # (alacritty) backend: keep the ghostty feature off on this path.
+  #
+  # No cargo cache: the workspace is rsynced into the VM, so a cached
+  # target/ would have to cross it both ways, and the server crates build
+  # quickly. The action caches the VM image itself.
+  freebsd:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '15.1'
+          envs: CARGO_TERM_COLOR
+          # Nothing comes back from the VM; skip the copy.
+          copyback: false
+          # rustup's own installer, not the pkg rust: it honours
+          # rust-toolchain.toml and matches the stable the Linux jobs use.
+          # fetch(1) is in the base system, so no pkg install is needed.
+          prepare: |
+            fetch -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable --component clippy,rustfmt
+          run: |
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustc --version
+            cargo xtask ci server
+
   # ci-ok is the one check to mark as required in branch protection. It
   # always runs and reports, so it is never left "expected" on a PR whose
   # paths skip every other job. It fails if any job it needs failed or was
@@ -173,7 +271,7 @@ jobs:
   # its paths didn't change. When you add a job, add it to `needs`.
   ci-ok:
     if: always()
-    needs: [changes, server, core, netsim, vt-ghostty, xtask]
+    needs: [changes, server, core, netsim, vt-ghostty, xtask, macos, vt-ghostty-macos, freebsd]
     runs-on: ubuntu-latest
     steps:
       - env:

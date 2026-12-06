@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiListResult",
+  "type": "object",
+  "properties": {
+    "methods": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MethodSummary"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "methods"
+  ],
+  "$defs": {
+    "MethodSummary": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "summary"
+      ]
+    }
+  }
+}

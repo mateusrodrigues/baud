@@ -2,3 +2,15 @@
 
 The wire protocol specification, documentation for Baud's OSC 7501 and
 OSC 7577 support, and the test vectors that server and client both run against.
+
+- [protocol.md](protocol.md): overview, transports, connection lifecycle and
+  the version handshake. Start here.
+- [control-plane.md](control-plane.md): JSON-RPC 2.0 envelope, method naming,
+  methods and error codes.
+- [data-plane.md](data-plane.md): binary frames, acks, flow control, attach.
+- [schemas/](schemas/): JSON Schemas for the control plane, generated from
+  `crates/proto`. Don't edit by hand; regenerate with
+  `BAUD_UPDATE_SCHEMAS=1 cargo test -p baud-proto --test schemas`.
+
+The protocol is a skeleton: open questions are marked **TODO** with the issue
+that tracks them.

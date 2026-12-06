@@ -1,0 +1,8 @@
+# Code owners for Baud. GitHub requests a review from these owners on every
+# pull request that touches a matching path; the last matching line wins.
+#
+# The project has a single maintainer today, so one default owner covers the
+# whole tree. Add narrower entries (per crate or per `apps/<platform>/`
+# directory) when someone else takes ownership of that part.
+
+* @mateusrodrigues

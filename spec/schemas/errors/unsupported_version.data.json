@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UnsupportedVersionData",
+  "description": "The `data` of an `unsupported_version` error: what the server speaks.",
+  "type": "object",
+  "properties": {
+    "supported": {
+      "$ref": "#/$defs/VersionRange"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "supported"
+  ],
+  "$defs": {
+    "VersionRange": {
+      "description": "An inclusive range of protocol versions.",
+      "type": "object",
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "min": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max"
+      ]
+    }
+  }
+}
