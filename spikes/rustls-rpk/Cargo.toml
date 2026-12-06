@@ -1,0 +1,24 @@
+[package]
+name = "baud-spike-rustls-rpk"
+version = "0.0.0"
+description = "Spike (issue #8): rustls raw public keys (RFC 7250) over quinn and WebSocket-over-TLS"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Standalone workspace: this spike is not a member of the root workspace, so it
+# doesn't touch the root Cargo.lock, `cargo build` at the root, or CI.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+ring = "0.17"

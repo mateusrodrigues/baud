@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use baud_server::model::{BlockId, Direction, Label, Model, Scope, SessionId, WindowId};
+use baud_server::model::{
+    BlockId, Direction, Label, Model, Scope, SessionId, Size, SizePolicy, WindowId,
+};
 use baud_server::persist::{
     FORMAT_VERSION, JOURNAL_FILE, Options, PersistError, Recovery, SNAPSHOT_FILE, Store,
 };
@@ -231,13 +233,20 @@ fn compaction_writes_a_new_snapshot_and_empties_the_journal() {
     let dir = test_dir("compaction");
     let (mut store, mut m) = open(&dir, opts(600));
     let n = m.create_session(None);
+    m.set_session_size_policy(
+        n.session,
+        Some(SizePolicy::Fixed(Size::new(60_000, 60_000))),
+    )
+    .unwrap();
     let mut target = n.block;
     let mut generations = vec![store.generation()];
     for i in 0..20 {
-        target = m
-            .split(target, Direction::Down, label(&format!("p{i}")))
-            .unwrap();
-        m.resize(target, Direction::Up, 0.01).unwrap();
+        let (d, back) = [
+            (Direction::Down, Direction::Up),
+            (Direction::Right, Direction::Left),
+        ][i % 2];
+        target = m.split(target, d, label(&format!("p{i}"))).unwrap();
+        m.resize(target, back, 0.01).unwrap();
         store.record(&m).unwrap();
         assert!(
             store.journal_len() <= 600,
@@ -393,12 +402,16 @@ fn the_v1_snapshot_format_still_loads() {
     let rects = w.layout().rects();
     assert!((rects[0].1.width - 0.625).abs() < 1e-12);
 
-    // Writing it back gives the same file.
+    // Writing it back gives the same file, plus fields added since.
     store.compact().unwrap();
     let written: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join(SNAPSHOT_FILE)).unwrap()).unwrap();
     let mut expected: serde_json::Value = serde_json::from_str(golden).unwrap();
     expected["generation"] = 8.into();
+    // Window sizes came later (#130); older snapshots get the default.
+    for w in expected["windows"].as_array_mut().unwrap() {
+        w["size"] = serde_json::json!({ "cols": 80, "rows": 24 });
+    }
     assert_eq!(written, expected);
 }
 
@@ -483,7 +496,8 @@ fn random_operations_survive_restarts() {
                 }
                 2 | 3 => {
                     if let Some(b) = rng.pick(&blocks) {
-                        m.split(b, d, None).unwrap();
+                        // May not fit in the window.
+                        let _ = m.split(b, d, None);
                     }
                 }
                 4 => {
@@ -585,11 +599,24 @@ fn deep_layouts_read_back_from_journal_and_snapshot() {
     let dir = test_dir("deep");
     let (mut store, mut m) = open(&dir, never_compact());
     let n = m.create_session(None);
-    let mut target = n.block;
-    for i in 0..200 {
+    let target = n.block;
+    // A window big enough for a deep chain: each split leaves the original
+    // block 95% of the space and nests it one level deeper.
+    m.set_session_size_policy(
+        n.session,
+        Some(SizePolicy::Fixed(Size::new(60_000, 60_000))),
+    )
+    .unwrap();
+    for i in 0..120 {
         let d = [Direction::Right, Direction::Down][i % 2];
-        target = m.split(target, d, None).unwrap();
+        m.split(target, d, None).unwrap();
+        m.set_divider(target, d, 0.95).unwrap();
     }
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&json).is_err(),
+        "deeper than serde_json's default limit"
+    );
     store.record(&m).unwrap();
     drop(store);
     let (mut store, back) = open(&dir, never_compact());
