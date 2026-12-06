@@ -90,13 +90,13 @@ pub fn write_snapshot(dir: &Path, generation: u64, image: &Image) -> Result<(), 
 /// Reads the snapshot: its generation and contents.
 pub fn read_snapshot(path: &Path) -> Result<(u64, Image), PersistError> {
     let bytes = fs::read(path).map_err(io_err(path))?;
-    let header: SnapshotHeader = serde_json::from_slice(&bytes)
-        .map_err(|e| corrupt(path, format!("not a snapshot: {e}")))?;
+    let header: SnapshotHeader =
+        from_json(&bytes).map_err(|e| corrupt(path, format!("not a snapshot: {e}")))?;
     if header.format != SNAPSHOT_FORMAT {
         return Err(corrupt(path, format!("unknown format {:?}", header.format)));
     }
     check_version(path, header.version)?;
-    let s: SnapshotIn = serde_json::from_slice(&bytes).map_err(|e| corrupt(path, e.to_string()))?;
+    let s: SnapshotIn = from_json(&bytes).map_err(|e| corrupt(path, e.to_string()))?;
     let image = Image::from_lists(s.sessions, s.windows, s.blocks).map_err(|e| corrupt(path, e))?;
     Ok((s.generation, image))
 }
@@ -153,9 +153,11 @@ pub fn open_journal(path: &Path) -> Result<File, PersistError> {
     Ok(file)
 }
 
-/// Reads a journal. A short, oversized or checksum-failing record ends it:
-/// that is what a crash in the middle of an append leaves. A record that
-/// passes its checksum but doesn't parse is corruption, not a torn write.
+/// Reads a journal. A record that runs past the end of the file, or the last
+/// record failing its checksum, or an all-zero tail is what a crash in the
+/// middle of an append leaves: it ends the journal. Anything else that
+/// doesn't check out, with bytes after it, is corruption, because dropping
+/// it would also drop the whole records that follow.
 pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
     let bytes = fs::read(path).map_err(io_err(path))?;
     let header_len = JOURNAL_HEADER_LEN as usize;
@@ -168,21 +170,38 @@ pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
 
     let mut records = Vec::new();
     let mut pos = header_len;
-    while let Some(frame) = bytes.get(pos..pos + FRAME_HEADER_LEN) {
+    while pos < bytes.len() {
+        // A file extended but not yet written (after a crash) reads as zeros.
+        if bytes[pos..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let Some(frame) = bytes.get(pos..pos + FRAME_HEADER_LEN) else {
+            break;
+        };
         let len = u32::from_le_bytes(frame[..4].try_into().expect("4 bytes"));
         let crc = u32::from_le_bytes(frame[4..].try_into().expect("4 bytes"));
         if len > MAX_RECORD_LEN {
-            break;
+            return Err(corrupt(
+                path,
+                format!("record at byte {pos} is {len} bytes long"),
+            ));
         }
         let start = pos + FRAME_HEADER_LEN;
-        let Some(payload) = bytes.get(start..start + len as usize) else {
+        let end = start + len as usize;
+        let Some(payload) = bytes.get(start..end) else {
             break;
         };
         if crc32fast::hash(payload) != crc {
-            break;
+            if end == bytes.len() {
+                break;
+            }
+            return Err(corrupt(
+                path,
+                format!("record at byte {pos} fails its checksum and is not the last"),
+            ));
         }
-        let record: Record = serde_json::from_slice(payload)
-            .map_err(|e| corrupt(path, format!("record at byte {pos}: {e}")))?;
+        let record: Record =
+            from_json(payload).map_err(|e| corrupt(path, format!("record at byte {pos}: {e}")))?;
         let expected = records.len() as u64 + 1;
         if record.seq != expected {
             return Err(corrupt(
@@ -194,7 +213,7 @@ pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
             ));
         }
         records.push(record);
-        pos = start + len as usize;
+        pos = end;
     }
     Ok(JournalContents {
         generation,
@@ -204,15 +223,28 @@ pub fn read_journal(path: &Path) -> Result<JournalContents, PersistError> {
     })
 }
 
-/// A record framed for appending to the journal.
-pub fn frame(record: &Record) -> Vec<u8> {
+/// Parses JSON with no nesting limit: deep split trees are valid layouts, and
+/// whatever the writer produced must read back.
+fn from_json<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> serde_json::Result<T> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// A record framed for appending to the journal, or `None` if it is longer
+/// than `limit` (or than recovery accepts), and so belongs in a snapshot.
+pub fn frame(record: &Record, limit: u64) -> Option<Vec<u8>> {
     let payload = serde_json::to_vec(record).expect("the model serializes");
-    let len = u32::try_from(payload.len()).expect("record under 4 GiB");
+    let len = u32::try_from(payload.len())
+        .ok()
+        .filter(|&len| len <= MAX_RECORD_LEN && u64::from(len) <= limit)?;
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
     out.extend_from_slice(&payload);
-    out
+    Some(out)
 }
 
 // ---- Files and directories ----
@@ -259,13 +291,22 @@ fn restrict_file(file: &File) -> io::Result<()> {
 }
 
 /// Creates `dir` and any missing parents as owner-only directories, and
-/// makes `dir` itself owner-only if it already existed.
+/// makes `dir` itself owner-only if it already existed. Each directory it
+/// creates is synced into its parent, so a crash can't lose it after a
+/// record in it was reported durable.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
+    // Outermost first, so each parent's own entry is durable before it.
+    for created in missing.iter().rev() {
+        if let Some(parent) = created.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

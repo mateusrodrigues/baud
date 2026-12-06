@@ -23,11 +23,15 @@
 //! next generation and starts an empty journal.
 //!
 //! Recovery ([`Store::open`]) reads the snapshot and replays the journal. It
-//! drops a torn last record (a crash in the middle of an append) and
-//! truncates it away. A journal from an older generation, left by a crash
-//! between writing a new snapshot and starting its journal, is already in
-//! the snapshot and is discarded. Files from another format version are
-//! refused, never overwritten.
+//! drops a torn last record (a crash in the middle of an append: a record cut
+//! short, a last record failing its checksum, or a zero-filled tail) and
+//! truncates it away. Damage with whole records after it is refused instead,
+//! since dropping it would drop them too. A journal from an older
+//! generation, left by a crash between writing a new snapshot and starting
+//! its journal, is already in the snapshot and is discarded. Files from
+//! another format version, and state that doesn't make a valid model, are
+//! refused; recovery checks everything before it repairs anything, so
+//! refused files are left as they were.
 //!
 //! One server process must own a state directory at a time; the store does
 //! not lock it.
@@ -141,6 +145,9 @@ pub struct Store {
     /// The state as of the last durable record.
     recorded: Image,
     recovery: Recovery,
+    /// An append or compaction failed part way: nothing more may be
+    /// appended until a compaction succeeds.
+    unfinished_compaction: bool,
 }
 
 impl Store {
@@ -168,6 +175,9 @@ impl Store {
         let snapshot_path = dir.join(SNAPSHOT_FILE);
         let journal_path = dir.join(JOURNAL_FILE);
         let mut recovery = Recovery::default();
+
+        // Read and check everything before writing anything, so refused
+        // state is left exactly as it was found.
         let (generation, mut image) = if snapshot_path.exists() {
             file::read_snapshot(&snapshot_path)?
         } else if journal_path.exists() {
@@ -177,49 +187,61 @@ impl Store {
             });
         } else {
             recovery.created = true;
-            let image = Image::default();
-            file::write_snapshot(&dir, 0, &image)?;
-            (0, image)
+            (0, Image::default())
         };
         recovery.generation = generation;
-
-        let mut next_seq = 1;
-        let (journal, journal_len) = if !journal_path.exists() {
-            recovery.journal_recreated = !recovery.created;
-            (file::create_journal(&dir, generation)?, JOURNAL_HEADER_LEN)
+        let contents = if journal_path.exists() {
+            Some(file::read_journal(&journal_path)?)
         } else {
-            let contents = file::read_journal(&journal_path)?;
-            if contents.generation > generation {
+            recovery.journal_recreated = !recovery.created;
+            None
+        };
+        let mut next_seq = 1;
+        // The good length of a journal that belongs to this snapshot.
+        let mut keep_journal = None;
+        if let Some(c) = contents {
+            if c.generation > generation {
                 return Err(PersistError::Corrupt {
                     path: journal_path,
                     reason: format!(
                         "journal is for snapshot generation {}, newer than the snapshot's {generation}",
-                        contents.generation
+                        c.generation
                     ),
                 });
             }
-            if contents.generation < generation {
+            if c.generation < generation {
                 recovery.stale_journal_discarded = true;
-                (file::create_journal(&dir, generation)?, JOURNAL_HEADER_LEN)
             } else {
-                recovery.records_replayed = contents.records.len() as u64;
+                recovery.records_replayed = c.records.len() as u64;
+                recovery.torn_bytes_discarded = c.file_len - c.good_len;
                 next_seq += recovery.records_replayed;
-                for record in contents.records {
+                for record in c.records {
                     image.apply(record.ops);
                 }
+                keep_journal = Some(c.good_len);
+            }
+        }
+        let model = image.to_model().map_err(PersistError::Invalid)?;
+
+        // Now repair: write a first snapshot, start a fresh journal, or cut
+        // off a torn record.
+        if recovery.created {
+            file::write_snapshot(&dir, 0, &image)?;
+        }
+        let (journal, journal_len) = match keep_journal {
+            Some(good_len) => {
                 let journal = file::open_journal(&journal_path)?;
-                if contents.good_len < contents.file_len {
-                    recovery.torn_bytes_discarded = contents.file_len - contents.good_len;
+                if recovery.torn_bytes_discarded > 0 {
                     journal
-                        .set_len(contents.good_len)
+                        .set_len(good_len)
                         .and_then(|()| journal.sync_all())
                         .map_err(io_err(&journal_path))?;
                 }
-                (journal, contents.good_len)
+                (journal, good_len)
             }
+            None => (file::create_journal(&dir, generation)?, JOURNAL_HEADER_LEN),
         };
 
-        let model = image.to_model().map_err(PersistError::Invalid)?;
         let mut store = Self {
             dir,
             options,
@@ -229,6 +251,7 @@ impl Store {
             next_seq,
             recorded: image,
             recovery,
+            unfinished_compaction: false,
         };
         store.compact_if_due()?;
         Ok((store, model))
@@ -258,28 +281,39 @@ impl Store {
     /// whether anything changed. Call it after every model operation, or
     /// batch of operations that should be restored together.
     ///
-    /// Compacts afterwards if the journal is due. If writing fails, the state
-    /// is as of the last successful call, and the next call journals the
-    /// changes again. A failed compaction leaves the record durable and is
-    /// retried on the next call.
+    /// A change too large for one journal record goes into a new snapshot
+    /// instead. Compacts afterwards if the journal is due. If writing fails,
+    /// the state is as of the last successful call, and the next call
+    /// records the changes again. After a failed append or compaction the
+    /// journal can't be trusted, so the next call writes a snapshot rather
+    /// than appending.
     pub fn record<H>(&mut self, model: &Model<H>) -> Result<bool, PersistError> {
         let next = Image::of(model);
         let ops = self.recorded.diff(&next);
         if ops.is_empty() {
             return Ok(false);
         }
-        let frame = file::frame(&Record {
+        let record = Record {
             seq: self.next_seq,
             ops,
-        });
+        };
+        let frame = file::frame(&record, self.options.compact_after_bytes);
+        let Some(frame) = frame.filter(|_| !self.unfinished_compaction) else {
+            let previous = std::mem::replace(&mut self.recorded, next);
+            if let Err(e) = self.compact() {
+                self.recorded = previous;
+                return Err(e);
+            }
+            return Ok(true);
+        };
         let written = self
             .journal
             .write_all(&frame)
             .and_then(|()| self.journal.sync_data());
         if let Err(source) = written {
-            // Take back any partial write so later records don't land behind
-            // a damaged one, which recovery would treat as the end.
-            let _ = self.journal.set_len(self.journal_len);
+            // Part of the frame may be on disk; appending after it would make
+            // recovery refuse the journal.
+            self.unfinished_compaction = true;
             return Err(PersistError::Io {
                 path: self.dir.join(JOURNAL_FILE),
                 source,
@@ -295,7 +329,12 @@ impl Store {
     /// Writes a snapshot of the last recorded state with the next generation
     /// and starts an empty journal. Call [`record`](Self::record) first to
     /// include the latest changes.
+    ///
+    /// If it fails, the next [`record`](Self::record) compacts again instead
+    /// of appending: the new snapshot may already be in place, which would
+    /// make anything appended to the old journal stale.
     pub fn compact(&mut self) -> Result<(), PersistError> {
+        self.unfinished_compaction = true;
         let generation = self.generation + 1;
         file::write_snapshot(&self.dir, generation, &self.recorded)?;
         // A crash here leaves the old journal, which recovery sees as stale.
@@ -303,6 +342,7 @@ impl Store {
         self.journal_len = JOURNAL_HEADER_LEN;
         self.generation = generation;
         self.next_seq = 1;
+        self.unfinished_compaction = false;
         Ok(())
     }
 

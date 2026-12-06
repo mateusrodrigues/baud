@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use baud_server::model::{BlockId, Direction, Label, Model, Scope};
+use baud_server::model::{BlockId, Direction, Label, Model, Scope, SessionId, WindowId};
 use baud_server::persist::{
     FORMAT_VERSION, JOURNAL_FILE, Options, PersistError, Recovery, SNAPSHOT_FILE, Store,
 };
@@ -543,4 +543,128 @@ fn duplicate_ids_in_a_snapshot_are_corruption() {
     fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     let err = Store::open::<()>(&dir, never_compact()).unwrap_err();
     assert!(matches!(err, PersistError::Corrupt { .. }), "{err}");
+}
+
+#[test]
+fn damage_before_the_last_record_is_refused_not_truncated() {
+    let dir = test_dir("mid_damage");
+    let steps = record_steps(&dir, 3);
+    let path = dir.join(JOURNAL_FILE);
+    let mut journal = fs::read(&path).unwrap();
+    // A byte inside record 2's payload; record 3 is whole after it.
+    let inside_second = steps[0].1 as usize + 12;
+    journal[inside_second] ^= 0x20;
+    fs::write(&path, &journal).unwrap();
+
+    let err = Store::open::<()>(&dir, never_compact()).unwrap_err();
+    assert!(matches!(err, PersistError::Corrupt { .. }), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), journal);
+}
+
+#[test]
+fn a_zero_filled_tail_is_a_torn_write() {
+    let dir = test_dir("zero_tail");
+    let steps = record_steps(&dir, 2);
+    let path = dir.join(JOURNAL_FILE);
+    let mut journal = fs::read(&path).unwrap();
+    journal.extend_from_slice(&[0; 300]);
+    fs::write(&path, &journal).unwrap();
+
+    let (store, m) = open(&dir, never_compact());
+    assert_eq!(state(&m), steps[1].0);
+    assert_eq!(store.recovery().torn_bytes_discarded, 300);
+}
+
+#[test]
+fn deep_layouts_read_back_from_journal_and_snapshot() {
+    let dir = test_dir("deep");
+    let (mut store, mut m) = open(&dir, never_compact());
+    let n = m.create_session(None);
+    let mut target = n.block;
+    for i in 0..200 {
+        let d = [Direction::Right, Direction::Down][i % 2];
+        target = m.split(target, d, None).unwrap();
+    }
+    store.record(&m).unwrap();
+    drop(store);
+    let (mut store, back) = open(&dir, never_compact());
+    assert_eq!(state(&back), state(&m));
+    store.compact().unwrap();
+    drop(store);
+    let (_, back) = open(&dir, never_compact());
+    assert_eq!(state(&back), state(&m));
+}
+
+#[test]
+fn a_change_too_large_for_the_journal_goes_into_a_snapshot() {
+    let dir = test_dir("oversized");
+    let (mut store, mut m) = open(&dir, opts(100));
+    let header_len = store.journal_len();
+    let n = m.create_session(label("big"));
+    m.split(n.block, Direction::Right, None).unwrap();
+    assert!(store.record(&m).unwrap());
+    assert_eq!(store.generation(), 1);
+    assert_eq!(store.journal_len(), header_len);
+    drop(store);
+    let (_, back) = open(&dir, opts(100));
+    assert_eq!(state(&back), state(&m));
+}
+
+#[test]
+fn a_failed_compaction_is_finished_before_the_next_append() {
+    let dir = test_dir("failed_compaction");
+    let (mut store, mut m) = open(&dir, never_compact());
+    let n = m.create_session(None);
+    store.record(&m).unwrap();
+    // The new snapshot is written, then starting its journal fails.
+    let blocker = dir.join(format!("{JOURNAL_FILE}.tmp"));
+    fs::create_dir(&blocker).unwrap();
+    assert!(store.compact().is_err());
+    assert!(m.split(n.block, Direction::Down, label("x")).is_ok());
+    assert!(store.record(&m).is_err(), "still blocked");
+    fs::remove_dir(&blocker).unwrap();
+
+    m.set_label(n.block, label("y")).unwrap();
+    assert!(store.record(&m).unwrap());
+    drop(store);
+    let (store, back) = open(&dir, never_compact());
+    assert_eq!(state(&back), state(&m));
+    assert!(!store.recovery().stale_journal_discarded);
+}
+
+#[test]
+fn refused_state_is_not_repaired() {
+    let dir = test_dir("refused");
+    record_steps(&dir, 2);
+    let snapshot_path = dir.join(SNAPSHOT_FILE);
+    let journal_path = dir.join(JOURNAL_FILE);
+    // Add a session with no windows to the snapshot, so the restored model
+    // is invalid, and tear the journal.
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+    snapshot["sessions"] = serde_json::json!([{
+        "id": SessionId::new().to_string(),
+        "label": null,
+        "windows": [],
+        "active_window": WindowId::new().to_string(),
+    }]);
+    fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let mut journal = fs::read(&journal_path).unwrap();
+    journal.truncate(journal.len() - 3);
+    fs::write(&journal_path, &journal).unwrap();
+
+    let err = Store::open::<()>(&dir, never_compact()).unwrap_err();
+    assert!(matches!(err, PersistError::Invalid(_)), "{err}");
+    assert_eq!(fs::read(&journal_path).unwrap(), journal, "torn tail kept");
+
+    // Same with a stale journal: it isn't replaced.
+    snapshot["generation"] = 5.into();
+    fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let err = Store::open::<()>(&dir, never_compact()).unwrap_err();
+    assert!(matches!(err, PersistError::Invalid(_)), "{err}");
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        journal,
+        "stale journal kept"
+    );
 }
