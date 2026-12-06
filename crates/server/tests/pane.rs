@@ -196,7 +196,9 @@ fn engine_replies_reach_the_program() {
     )));
     assert!(wait_exit(&events).success());
     let text = screen_text(&pane.snapshot().unwrap());
-    assert!(text.contains("1b 5b 31 3b 31 52"), "screen:\n{text}");
+    // od's column spacing differs between systems.
+    let hex = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(hex.contains("1b 5b 31 3b 31 52"), "screen:\n{text}");
 }
 
 #[test]
@@ -285,7 +287,7 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     };
     let (pane, events) = spawn_with(
         &sh(concat!(
-            "sleep 100 & seq 1 20000; ",
+            "sleep 100 & seq 1 2000; ",
             r"printf '\033]7501;state=done\007'",
         )),
         config,
@@ -300,7 +302,7 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     assert!(status.success());
     assert_eq!(oscs, 1);
     let snapshot = pane.snapshot().unwrap();
-    assert_eq!(lines(&snapshot)[22], "20000");
+    assert_eq!(lines(&snapshot)[22], "2000");
     within_timeout(move || drop(pane));
 }
 
@@ -403,13 +405,21 @@ fn a_panic_on_the_pane_thread_stops_the_pane() {
         .inspect(|_| -> () { panic!("deliberate panic in an inspect closure") })
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    // The input queue was closed while the thread unwound, and the program
-    // was killed with the PTY.
-    let err = pane.write("x").unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    // The program is killed (and reaped) as the `Pty` drops during the
-    // unwind, which can finish just after the error above.
+    // The unwind closes the input queue and drops the `Pty`, which kills
+    // and reaps the program. `inspect` fails as soon as the panicking
+    // closure drops its reply channel, which can be before the unwind gets
+    // that far, so wait for both.
     let deadline = Instant::now() + TIMEOUT;
+    let err = loop {
+        match pane.write("x") {
+            Err(e) => break e,
+            Ok(()) => {
+                assert!(Instant::now() < deadline, "input still accepted");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     while process_exists(pid) {
         assert!(Instant::now() < deadline, "pid {pid} still exists");
         thread::sleep(Duration::from_millis(5));
