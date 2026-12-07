@@ -29,9 +29,10 @@ use rustix::termios::Winsize;
 
 use super::{EnvOp, PtyCommand, PtySize};
 
-/// Opens a PTY master of `size`, returning it and the slave's path. Only
-/// the master is open; [`command`] has the child open the slave.
-pub(super) fn open_master(size: PtySize) -> io::Result<(OwnedFd, CString)> {
+/// Opens a PTY master, returning it and the slave's path. Only the master
+/// is open; [`command`] has the child open the slave and set the initial
+/// window size.
+pub(super) fn open_master() -> io::Result<(OwnedFd, CString)> {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -56,20 +57,26 @@ pub(super) fn open_master(size: PtySize) -> io::Result<(OwnedFd, CString)> {
     rustix::pty::grantpt(&master)?;
     rustix::pty::unlockpt(&master)?;
     let slave = rustix::pty::ptsname(&master, Vec::new())?;
-    set_size(&master, size)?;
     Ok((master, slave))
 }
 
 /// Sets the window size through the master; the kernel sends the
 /// foreground process group SIGWINCH.
+///
+/// macOS refuses this (ENOTTY) until the slave has been opened once, which
+/// is why the child sets the initial size; by the time `spawn` returns, the
+/// child has opened the slave and resizing through the master works.
 pub(super) fn set_size(master: impl AsFd, size: PtySize) -> io::Result<()> {
-    let winsize = Winsize {
+    Ok(rustix::termios::tcsetwinsize(master, winsize(size))?)
+}
+
+fn winsize(size: PtySize) -> Winsize {
+    Winsize {
         ws_row: size.rows,
         ws_col: size.cols,
         ws_xpixel: size.pixel_width,
         ws_ypixel: size.pixel_height,
-    };
-    Ok(rustix::termios::tcsetwinsize(master, winsize)?)
+    }
 }
 
 /// The window size as the kernel has it.
@@ -144,17 +151,20 @@ pub(super) fn command(cmd: &PtyCommand, slave: CString) -> io::Result<Command> {
     };
     command.current_dir(&dir).env_clear().envs(&env);
 
+    let size = winsize(cmd.size);
     // SAFETY: `child_setup` makes only async-signal-safe calls (signal,
     // setsid, open, ioctl, dup2, close) and allocates nothing.
     unsafe {
-        command.pre_exec(move || child_setup(&slave));
+        command.pre_exec(move || child_setup(&slave, size));
     }
     Ok(command)
 }
 
-/// Runs in the child between `fork` and `exec`: starts a new session and
-/// makes the slave its controlling terminal and stdio.
-fn child_setup(slave: &CStr) -> io::Result<()> {
+/// Runs in the child between `fork` and `exec`: starts a new session, makes
+/// the slave its controlling terminal and stdio, and sets the initial window
+/// size (through the slave, since macOS refuses it on the master until the
+/// slave has been opened).
+fn child_setup(slave: &CStr, size: Winsize) -> io::Result<()> {
     // Handlers reset on exec by themselves, but a disposition the server
     // set to "ignore" would carry over; a program in a terminal expects
     // these at their defaults. (std already cleared the signal mask.)
@@ -174,6 +184,7 @@ fn child_setup(slave: &CStr) -> io::Result<()> {
     // Not close-on-exec: it becomes the program's stdio below.
     let tty = rustix::fs::open(slave, OFlags::RDWR, Mode::empty())?;
     rustix::process::ioctl_tiocsctty(&tty)?;
+    rustix::termios::tcsetwinsize(&tty, size)?;
     rustix::stdio::dup2_stdin(&tty)?;
     rustix::stdio::dup2_stdout(&tty)?;
     rustix::stdio::dup2_stderr(&tty)?;

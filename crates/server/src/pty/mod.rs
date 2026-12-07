@@ -249,7 +249,7 @@ impl Pty {
             ));
         }
 
-        let (master, slave) = spawn::open_master(cmd.size)?;
+        let (master, slave) = spawn::open_master()?;
         let mut command = spawn::command(cmd, slave)?;
 
         // Everything that can fail is set up before the child exists, so a
