@@ -6,11 +6,16 @@ native clients on Linux, macOS, Windows, iOS/iPadOS and Android pick them up.
 ## Read the design docs first
 
 Before design or architecture work (protocol, server, client core, any UI),
-read the relevant docs. They live on claude.ai, not in this repo:
+read the relevant docs. They live outside this repo: the written specs are
+tabs of the Google Doc "Baud specs" (the source of truth for them), and the
+designs are claude.ai artifacts:
 
 | Doc | Link | How to read it |
 |---|---|---|
-| Plan (scope, architecture, **Decisions**) | https://claude.ai/artifact/46RYwh1vYH53S7R4RF3wSd | Claude Docs connector (`read`) |
+| Plan (scope, architecture, **Decisions**) | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.0 | Google Docs connector (`read_doc`) |
+| Monorepo memo | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.lupfkjfae6pq | Google Docs connector (`read_doc`) |
+| Server security model | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.mg89t5u7dssa | Google Docs connector (`read_doc`) |
+| OSC 7501/7577 note | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.y8vm2x2vw35k | Google Docs connector (`read_doc`) |
 | Design system | https://claude.ai/artifact/Tx29uLeMXMLfAVuuntBLkE | claude.ai artifacts connector (`list_files`, then `read_file`) |
 | Client designs | https://claude.ai/artifact/PhMyjGAEgLF3JoFfLqWDp9 | claude.ai artifacts connector (`list_files`, then `read_file`) |
 
