@@ -6,8 +6,8 @@
 //! with the `ghostty` feature, `alacritty_terminal` otherwise). VT engines
 //! can't be shared between threads, so the terminal never leaves that
 //! thread: the [`Pane`] handle talks to it through a channel, and everything
-//! that reads the screen ([`Pane::snapshot`], [`Pane::inspect`]) is a request
-//! the pane thread answers.
+//! that reads the screen ([`Pane::snapshot`], [`Pane::scrollback`],
+//! [`Pane::inspect`]) is a request the pane thread answers.
 //!
 //! ```text
 //!  PTY reader thread ──output──▶ pane thread ──▶ terminal.feed()
@@ -22,6 +22,19 @@
 //! - **Output**: the pane thread feeds everything the program prints into
 //!   the terminal, in order. Backpressure is the PTY layer's: if the pane
 //!   thread falls behind, the program blocks on output.
+//! - **Stream position**: the pane thread counts the output bytes it has
+//!   fed to the terminal. That count is the pane's *output offset*: byte `n`
+//!   of the program's output (from 0, as read from the PTY, before the
+//!   terminal parses it) is at offset `n`. A read tagged with offset `n`
+//!   ([`PaneSnapshot`], [`PaneScrollback`]) reflects output bytes `0..n`,
+//!   all of them, and none after. Attach builds on this: send a snapshot
+//!   taken at `n`, then the output from offset `n` on, and the client's
+//!   terminal sees every byte once. Offsets only grow; resizes, reads and
+//!   input don't change them. An offset can fall inside an escape sequence
+//!   or a UTF-8 character (it is wherever a PTY read ended), and a snapshot
+//!   doesn't carry the parser's state there, so a client that applies a
+//!   snapshot and then parses from its offset can misread those first
+//!   bytes; attach has to deal with that.
 //! - **Input**: [`Pane::write`] queues bytes for a separate input thread, as
 //!   do the engine's own replies to queries. Queueing never blocks, so a
 //!   program that stops reading input while it floods output (or the
@@ -49,6 +62,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -56,7 +70,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use baud_vt::{DefaultTerminal, OscTerminator, Size, Snapshot, Terminal};
+use baud_vt::{DefaultTerminal, OscTerminator, Row, Size, Snapshot, Terminal};
 
 use crate::pty::{ExitStatus, Pty, PtyCommand, PtyInput, PtyInputCanceller, PtyOutput, PtySize};
 
@@ -139,6 +153,36 @@ impl PaneEvent {
             PaneEvent::Exited(_) => None,
         }
     }
+}
+
+/// A copy of a pane's screen and the output offset it was taken at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneSnapshot {
+    /// The output offset (see the [module docs](self)) the screen is
+    /// current to: it reflects every output byte before this offset and
+    /// none from it on. The output after the snapshot starts here.
+    pub offset: u64,
+    /// The screen: text, layout, cursor and how many lines of scrollback
+    /// were above it. [`Snapshot`] lists what it doesn't have yet.
+    pub screen: Snapshot,
+}
+
+/// Lines read from a pane's scrollback and the output offset they were read
+/// at. See [`Terminal::scrollback`] for how lines are numbered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneScrollback {
+    /// The output offset (see the [module docs](self)) the scrollback was
+    /// read at, as for [`PaneSnapshot::offset`].
+    pub offset: u64,
+    /// Lines of scrollback the pane held at that offset; the lines were
+    /// numbered `0..scrollback_len`.
+    pub scrollback_len: usize,
+    /// The number of the first line in `rows`: the start of the requested
+    /// range, or `scrollback_len` if that was past the end.
+    pub start: usize,
+    /// The lines, oldest first. Fewer than requested if the range reached
+    /// past the end.
+    pub rows: Vec<Row>,
 }
 
 /// Receives a pane's [`PaneEvent`]s on the pane thread. It must not block
@@ -267,21 +311,42 @@ impl Pane {
     }
 
     /// A copy of the visible screen (text, layout and cursor), as of every
-    /// byte the pane has fed so far.
+    /// byte the pane has fed so far, and the output offset that is.
     ///
-    /// This is the [`Terminal::snapshot`] of the pane's engine, so it has
-    /// what that has: no styles or scrollback yet. The terminal keeps
-    /// [`PaneConfig::scrollback_lines`] of scrollback; reading it needs the
-    /// [`Terminal`] trait to grow a way to, after which [`inspect`] can.
+    /// The screen is the [`Terminal::snapshot`] of the pane's engine, so it
+    /// has what that has: no styles yet, for one. The scrollback above it is
+    /// read with [`scrollback`](Self::scrollback).
+    pub fn snapshot(&self) -> io::Result<PaneSnapshot> {
+        self.call(|s| PaneSnapshot {
+            offset: s.fed,
+            screen: s.terminal.snapshot(),
+        })
+    }
+
+    /// Copies the scrollback lines in `range` (oldest first), as of every
+    /// byte the pane has fed so far, and the output offset that is.
     ///
-    /// [`inspect`]: Self::inspect
-    pub fn snapshot(&self) -> io::Result<Snapshot> {
-        self.call(|s| s.terminal.snapshot())
+    /// Lines are numbered as [`Terminal::scrollback`] numbers them: from 0,
+    /// the oldest kept, to the one just above the screen. The terminal keeps
+    /// at most [`PaneConfig::scrollback_lines`]. The part of `range` past
+    /// the end is ignored.
+    pub fn scrollback(&self, range: Range<usize>) -> io::Result<PaneScrollback> {
+        self.call(move |s| {
+            let scrollback_len = s.terminal.scrollback_len();
+            PaneScrollback {
+                offset: s.fed,
+                scrollback_len,
+                start: range.start.min(scrollback_len),
+                rows: s.terminal.scrollback(range),
+            }
+        })
     }
 
     /// Runs `f` on the pane thread with read access to the terminal and
     /// returns its result. This is the general way to read terminal state
     /// from outside; `f` must be quick, since output waits while it runs.
+    /// Unlike [`snapshot`](Self::snapshot), it doesn't report the output
+    /// offset.
     pub fn inspect<R: Send + 'static>(
         &self,
         f: impl FnOnce(&dyn Terminal) -> R + Send + 'static,
@@ -467,6 +532,8 @@ struct PaneState {
     pty: Pty,
     output: PtyOutput,
     terminal: DefaultTerminal,
+    /// The output offset: bytes of output fed to `terminal` so far.
+    fed: u64,
     events: Rc<RefCell<EventSink>>,
     /// Closed when the pane thread ends, however it ends (a panic in a job
     /// or the event sink included), so the input thread stops with it.
@@ -518,6 +585,7 @@ impl PaneState {
             pty,
             output,
             terminal,
+            fed: 0,
             events,
             input,
             pending,
@@ -570,6 +638,7 @@ impl PaneState {
             Ok(bytes) => {
                 self.last_output = Instant::now();
                 self.terminal.feed(&bytes);
+                self.fed += bytes.len() as u64;
                 // EOF may have come with these bytes, its wakeup merged
                 // with theirs, so no later wakeup will report it.
                 if self.output.is_eof() {

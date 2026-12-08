@@ -126,11 +126,23 @@ On attach, the server sends a snapshot of the pane's visible screen plus
 recent scrollback, serialized from its own terminal state, then streams output
 frames with byte offsets that continue from the snapshot's.
 
+A pane's byte offset counts the bytes of PTY output the server has fed to its
+terminal, from 0 when the program starts. A snapshot at offset `n` reflects
+output bytes `0..n` and nothing after, so the output frames that follow it
+start at `n`. An offset is wherever a PTY read ended, so it can fall inside an
+escape sequence or a UTF-8 character.
+
 After a snapshot-on-lag the client has skipped output it never saw. It fetches
-the skipped scrollback from the server on demand.
+the skipped scrollback from the server on demand. The server reads scrollback
+as a range of lines numbered from the oldest it still keeps, so numbers shift
+as old lines are trimmed; each read reports the offset it was taken at and how
+many lines there were.
 
 - **TODO**: the attach and detach calls (control plane), how much scrollback
   an attach sends, and the scrollback fetch call. (#26)
+- **TODO**: how a snapshot whose offset falls inside an escape sequence or a
+  UTF-8 character carries the parser state, or whether the server only
+  snapshots between sequences. (#26)
 - **TODO**: how a client that reconnects resumes from its last offset instead
   of a full snapshot. (#26)
 

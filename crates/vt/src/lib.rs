@@ -17,6 +17,8 @@
 
 mod osc;
 
+use std::ops::Range;
+
 #[cfg(feature = "alacritty")]
 mod alacritty;
 #[cfg(feature = "ghostty")]
@@ -47,7 +49,9 @@ impl Size {
 pub struct Config {
     /// Initial size. Both dimensions must be non-zero.
     pub size: Size,
-    /// Lines of scrollback to keep.
+    /// Lines of scrollback to keep. Older lines are trimmed as new ones
+    /// scroll off the screen; [`Terminal::scrollback`] never shows more than
+    /// this many.
     pub scrollback_lines: usize,
 }
 
@@ -79,7 +83,7 @@ pub struct Cell {
     pub width: u8,
 }
 
-/// One row of a [`Snapshot`].
+/// One row of a [`Snapshot`] or of the scrollback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub cells: Vec<Cell>,
@@ -105,13 +109,30 @@ impl Row {
 
 /// The visible (active) screen at one point in time.
 ///
-/// Text and layout only for now; styles, colors, hyperlinks and scrollback
-/// come with the attach snapshot work.
+/// Text, layout and the cursor only. Still missing, for attach to send a
+/// screen a client can render as the server sees it:
+///
+/// - styles and colors (SGR attributes, the palette and default colors),
+/// - hyperlinks (OSC 8),
+/// - terminal modes (alternate screen, cursor keys, bracketed paste, mouse
+///   reporting and the like) and the cursor's shape,
+/// - the title and working directory,
+/// - images,
+/// - the parser's state, when the snapshot falls inside an escape sequence
+///   or a UTF-8 character.
+///
+/// The scrollback above the screen is read separately, a range at a time,
+/// with [`Terminal::scrollback`]; [`scrollback_len`](Self::scrollback_len)
+/// says how much there was when the snapshot was taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub size: Size,
     pub cursor: Cursor,
+    /// The screen's rows, top to bottom.
     pub rows: Vec<Row>,
+    /// Lines of scrollback above the screen: [`Terminal::scrollback_len`]
+    /// at the time of the snapshot.
+    pub scrollback_len: usize,
 }
 
 /// Receives every complete OSC sequence; see [`Terminal::set_osc_handler`].
@@ -145,6 +166,28 @@ pub trait Terminal {
     /// Copies the active screen.
     fn snapshot(&self) -> Snapshot;
 
+    /// Lines of scrollback above the active screen, at most
+    /// [`Config::scrollback_lines`]: the lines [`scrollback`] can read.
+    ///
+    /// Only the primary screen has scrollback, so this is 0 while the
+    /// alternate screen is active.
+    ///
+    /// [`scrollback`]: Self::scrollback
+    fn scrollback_len(&self) -> usize;
+
+    /// Copies the scrollback lines in `range`, oldest first.
+    ///
+    /// Lines are numbered from the oldest one still kept (0) to the one just
+    /// above the screen's top row (`scrollback_len() - 1`). The numbers are
+    /// positions in the scrollback as it is now, not names for lines: each
+    /// line trimmed off the top past the limit moves every other line down
+    /// by one, and a resize (which may reflow lines) or clearing the
+    /// scrollback (`CSI 3 J`, `ESC c`) renumbers them as well.
+    ///
+    /// The part of `range` past the end is ignored, so the result may be
+    /// shorter than the range, or empty. Rows have the screen's width.
+    fn scrollback(&self, range: Range<usize>) -> Vec<Row>;
+
     /// Sets the handler for OSC sequences.
     ///
     /// The handler sees every complete OSC, whether or not the engine also
@@ -166,6 +209,13 @@ pub type DefaultTerminal = GhosttyTerminal;
 /// on, otherwise the alacritty_terminal fallback.
 #[cfg(all(feature = "alacritty", not(feature = "ghostty")))]
 pub type DefaultTerminal = AlacrittyTerminal;
+
+/// The part of `range` within `0..len`; empty when it starts past the end.
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+pub(crate) fn clamp_range(range: Range<usize>, len: usize) -> Range<usize> {
+    let end = range.end.min(len);
+    range.start.min(end)..end
+}
 
 #[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub(crate) fn clamp_size(size: Size) -> Size {

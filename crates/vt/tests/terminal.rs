@@ -4,15 +4,37 @@
 #![cfg(any(feature = "alacritty", feature = "ghostty"))]
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
-use baud_vt::{Config, OscTerminator, Size, Terminal};
+use baud_vt::{Config, OscTerminator, Row, Size, Terminal};
 
 fn term<T: Terminal>(cols: u16, rows: u16) -> T {
+    term_with(cols, rows, 100)
+}
+
+fn term_with<T: Terminal>(cols: u16, rows: u16, scrollback_lines: usize) -> T {
     T::new(Config {
         size: Size::new(cols, rows),
-        scrollback_lines: 100,
+        scrollback_lines,
     })
+}
+
+/// Lines `l<i>` for each `i` in `range`, each ended by CR LF.
+fn numbered(range: Range<usize>) -> Vec<u8> {
+    range
+        .map(|i| format!("l{i}\r\n"))
+        .collect::<String>()
+        .into()
+}
+
+/// The texts [`numbered`] prints, without line ends.
+fn names(range: Range<usize>) -> Vec<String> {
+    range.map(|i| format!("l{i}")).collect()
+}
+
+fn texts(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(Row::text).collect()
 }
 
 /// (OSC number, payload, terminator)
@@ -114,6 +136,80 @@ fn replies_go_to_pty_writer<T: Terminal>() {
     assert_eq!(&*out.borrow(), b"\x1b[1;3R");
 }
 
+fn scrollback_ranges<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    assert_eq!(t.scrollback_len(), 0);
+    assert!(t.scrollback(0..10).is_empty());
+
+    // 12 lines and the empty one the cursor ends on: the top 10 scroll off.
+    t.feed(&numbered(0..12));
+    let snap = t.snapshot();
+    assert_eq!(texts(&snap.rows), ["l10", "l11", ""]);
+    assert_eq!(snap.scrollback_len, 10);
+    assert_eq!(t.scrollback_len(), 10);
+
+    let all = t.scrollback(0..10);
+    assert_eq!(texts(&all), names(0..10));
+    assert!(all.iter().all(|r| r.cells.len() == 10 && !r.wrapped));
+    assert_eq!(texts(&t.scrollback(3..5)), names(3..5));
+    assert_eq!(texts(&t.scrollback(9..10)), ["l9"]);
+
+    // Ranges reaching past the end are cut short, or come back empty.
+    assert_eq!(texts(&t.scrollback(8..20)), names(8..10));
+    assert!(t.scrollback(10..11).is_empty());
+    assert!(t.scrollback(50..60).is_empty());
+    assert!(t.scrollback(4..4).is_empty());
+    let (start, end) = (6, 2);
+    assert!(t.scrollback(start..end).is_empty());
+
+    // The alternate screen has no scrollback; the primary's comes back.
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.scrollback_len(), 0);
+    assert!(t.scrollback(0..10).is_empty());
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(texts(&t.scrollback(0..10)), names(0..10));
+}
+
+fn scrollback_keeps_cells_and_wrapping<T: Terminal>() {
+    let mut t: T = term(4, 2);
+    // Rows "漢xa" and "bcde" soft-wrap, then "f" and two empty rows; the
+    // screen keeps the last two.
+    t.feed("漢xabcdef\r\n\r\n".as_bytes());
+    let rows = t.scrollback(0..10);
+    assert_eq!(texts(&rows), ["漢xa", "bcde", "f"]);
+    assert_eq!(
+        rows.iter().map(|r| r.wrapped).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert_eq!(rows[0].cells[0].text, "漢");
+    assert_eq!(rows[0].cells[0].width, 2);
+    assert_eq!(rows[0].cells[1].width, 0);
+}
+
+fn scrollback_limit_trims_the_oldest_lines<T: Terminal>() {
+    let mut t: T = term_with(10, 3, 5);
+    // l0..l17 scroll off; the limit keeps the newest five.
+    t.feed(&numbered(0..20));
+    assert_eq!(t.scrollback_len(), 5);
+    assert_eq!(t.snapshot().scrollback_len, 5);
+    assert_eq!(texts(&t.scrollback(0..100)), names(13..18));
+
+    // Two more lines trim two more, and the rest move down by two.
+    t.feed(&numbered(20..22));
+    assert_eq!(texts(&t.scrollback(0..5)), names(15..20));
+    assert_eq!(texts(&t.scrollback(4..5)), ["l19"]);
+    assert!(t.scrollback(5..6).is_empty());
+
+    // Many pages' worth (libghostty-vt stores and trims scrollback in pages
+    // of a few hundred lines, and also caps it by memory): the line limit is
+    // what counts.
+    let mut t: T = term_with(80, 3, 2000);
+    t.feed(&numbered(0..5000));
+    assert_eq!(t.scrollback_len(), 2000);
+    assert_eq!(texts(&t.scrollback(0..2)), names(2998..3000));
+    assert_eq!(texts(&t.scrollback(1998..2000)), names(4996..4998));
+}
+
 macro_rules! suite {
     ($module:ident, $backend:ty) => {
         mod $module {
@@ -140,6 +236,18 @@ macro_rules! suite {
             #[test]
             fn replies_go_to_pty_writer() {
                 super::replies_go_to_pty_writer::<$backend>();
+            }
+            #[test]
+            fn scrollback_ranges() {
+                super::scrollback_ranges::<$backend>();
+            }
+            #[test]
+            fn scrollback_keeps_cells_and_wrapping() {
+                super::scrollback_keeps_cells_and_wrapping::<$backend>();
+            }
+            #[test]
+            fn scrollback_limit_trims_the_oldest_lines() {
+                super::scrollback_limit_trims_the_oldest_lines::<$backend>();
             }
         }
     };

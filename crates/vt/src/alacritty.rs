@@ -1,6 +1,7 @@
 //! Fallback backend on `alacritty_terminal` (pure Rust).
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -11,7 +12,8 @@ use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal, clamp_size,
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal,
+    clamp_range, clamp_size,
 };
 
 /// Collects engine events; replies are drained after each chunk so they keep
@@ -55,6 +57,43 @@ pub struct AlacrittyTerminal {
 }
 
 impl AlacrittyTerminal {
+    /// Copies one line of the grid: a screen line (0 and up) or a scrollback
+    /// line (negative).
+    fn row(&self, y: Line) -> Row {
+        let line = &self.term.grid()[y];
+        let cols = self.term.grid().columns();
+        let cells = (0..cols)
+            .map(|x| {
+                let c = &line[Column(x)];
+                if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    return Cell {
+                        text: String::new(),
+                        width: 0,
+                    };
+                }
+                let mut text = String::new();
+                if c.c != ' ' || c.zerowidth().is_some() {
+                    text.push(c.c);
+                    if let Some(zw) = c.zerowidth() {
+                        text.extend(zw);
+                    }
+                }
+                Cell {
+                    text,
+                    width: if c.flags.contains(Flags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    },
+                }
+            })
+            .collect();
+        Row {
+            cells,
+            wrapped: line[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
+        }
+    }
+
     fn flush_replies(listener: &Listener, pty_writer: &mut Option<PtyWriter>) {
         let mut replies = listener.replies.borrow_mut();
         if replies.is_empty() {
@@ -130,48 +169,25 @@ impl Terminal for AlacrittyTerminal {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let grid = self.term.grid();
-        let rows = (0..grid.screen_lines())
-            .map(|y| {
-                let line = &grid[Line(y as i32)];
-                let cols = grid.columns();
-                let cells = (0..cols)
-                    .map(|x| {
-                        let c = &line[Column(x)];
-                        if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                            return Cell {
-                                text: String::new(),
-                                width: 0,
-                            };
-                        }
-                        let mut text = String::new();
-                        if c.c != ' ' || c.zerowidth().is_some() {
-                            text.push(c.c);
-                            if let Some(zw) = c.zerowidth() {
-                                text.extend(zw);
-                            }
-                        }
-                        Cell {
-                            text,
-                            width: if c.flags.contains(Flags::WIDE_CHAR) {
-                                2
-                            } else {
-                                1
-                            },
-                        }
-                    })
-                    .collect();
-                Row {
-                    cells,
-                    wrapped: line[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
-                }
-            })
-            .collect();
+        let lines = self.term.grid().screen_lines();
         Snapshot {
             size: self.size,
             cursor: self.cursor(),
-            rows,
+            rows: (0..lines).map(|y| self.row(Line(y as i32))).collect(),
+            scrollback_len: self.scrollback_len(),
         }
+    }
+
+    fn scrollback_len(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    fn scrollback(&self, range: Range<usize>) -> Vec<Row> {
+        let len = self.scrollback_len();
+        // Line -1 is the one just above the screen, -len the oldest.
+        clamp_range(range, len)
+            .map(|i| self.row(Line(i as i32 - len as i32)))
+            .collect()
     }
 
     fn set_osc_handler(&mut self, handler: OscHandler) {
