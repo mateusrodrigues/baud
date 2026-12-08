@@ -6,6 +6,10 @@
     "client": {
       "$ref": "#/$defs/Software"
     },
+    "framing": {
+      "description": "How messages are framed after the handshake. Default: `lines`.",
+      "$ref": "#/$defs/Framing"
+    },
     "protocol": {
       "description": "The protocol versions the client speaks.",
       "$ref": "#/$defs/VersionRange"
@@ -17,6 +21,21 @@
     "client"
   ],
   "$defs": {
+    "Framing": {
+      "description": "How a single-stream connection frames its messages once the handshake\nsucceeds. The handshake itself is always one line (see\n`spec/protocol.md`).",
+      "oneOf": [
+        {
+          "description": "One JSON-RPC message per line, and no data plane.",
+          "type": "string",
+          "const": "lines"
+        },
+        {
+          "description": "Data plane frames in both directions, the control plane in `control`\nframes ([`crate::frame`]). Both sides switch right after the\nhandshake's response line.",
+          "type": "string",
+          "const": "frames"
+        }
+      ]
+    },
     "Software": {
       "description": "A program and its version, as each side reports it in the handshake.",
       "type": "object",

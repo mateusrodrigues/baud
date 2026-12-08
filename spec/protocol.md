@@ -46,12 +46,14 @@ the input and the control plane share **one ordered stream**, so nothing in
 flow control may rely on per-pane transport streams (see
 [data-plane.md](data-plane.md#ordering-per-transport)).
 
-- **TODO**: how control and data are framed on single-stream transports, and
-  how a receiver tells them apart. (#25)
-- **TODO**: QUIC stream layout: which stream is opened by whom, stream ids,
-  ALPN string. (#25)
-- **TODO**: mapping onto WebSocket messages (one frame per message, or a byte
-  stream). (#25)
+On single-stream transports the control plane and the data plane share the
+stream: the handshake is a line, and a client that asks for frames in it gets
+frames in both directions from then on, the control plane in control frames
+([data-plane.md](data-plane.md#single-stream-framing)). The same section
+sketches the WebSocket and QUIC mappings.
+
+- **TODO**: QUIC stream layout in full: stream ids, who opens what, the ALPN
+  string.
 
 ### Local socket
 
@@ -65,14 +67,17 @@ to 64 ASCII letters, digits, `-`, `_` and `.`, not starting with a dot.
 
 ### Local socket framing
 
-Provisional, until #25 decides the framing for single-stream transports.
+Every connection starts with lines, and a connection that doesn't ask for
+frames in the handshake stays on them (control plane only).
 
 On the local Unix socket each control plane message is one line: a JSON
 text with no newline inside it (JSON escapes newlines in strings, so compact
 JSON never has one), followed by `\n`. Empty lines are ignored. A line
 longer than 1 MiB is a `parse_error` (with a `null` id), after which the
-server closes the connection. There is no data plane on the local socket
-yet (#25, #26).
+server closes the connection. A connection that asked for frames in
+`server.hello` switches to [frames](data-plane.md#single-stream-framing)
+right after the handshake's response line; the SSH bridge carries the same
+bytes.
 
 ## Connection lifecycle
 
@@ -80,8 +85,8 @@ yet (#25, #26).
    peer credentials).
 2. The client sends the version handshake (below). Nothing else is allowed
    until it succeeds.
-3. The client attaches to panes and starts receiving output on the data plane.
-   See [data-plane.md](data-plane.md#attach).
+3. The client subscribes to panes (later, attaches; #26) and receives their
+   output on the data plane. See [data-plane.md](data-plane.md#subscribing).
 4. Either side closes the transport. Panes keep running on the server.
 
 - **TODO**: reconnect and resume after a network change (QUIC connection
@@ -145,12 +150,15 @@ Rules:
 - The server sends nothing on the data plane before the handshake succeeds.
 - `name` and `version` are informational (logs, the client list). Neither side
   may decide compatibility from them.
+- The handshake has to be readable before the peers agree on a version, so
+  its framing never changes: on single-stream transports it is one line each
+  way, whatever comes after it.
+- The optional `framing` param (`"lines"`, the default, or `"frames"`) picks
+  how the connection is framed after the handshake
+  ([data-plane.md](data-plane.md#single-stream-framing)).
 
 Open:
 
-- **TODO**: the handshake has to be readable before the peers agree on a
-  version, so its framing must never change. Decide that outer framing
-  together with the single-stream framing. (#25, #31)
 - **TODO**: capability flags for optional features, or whether `api.list` is
   enough. (#31)
 - **TODO**: whether the result reports the connection's access scope (full,

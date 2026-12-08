@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use baud_proto::frame::{self, Frame, FrameType, PaneHandle};
+use baud_proto::methods::block::SubscribeResult;
 use baud_proto::methods::session::{Closed, SessionCreateResult, SessionListResult};
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
@@ -921,4 +923,365 @@ fn server_names_are_checked() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid server name"));
+}
+
+// ---- The data plane ----
+
+/// A client that asks for frames in the handshake.
+struct FrameClient {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+    next_id: i64,
+    /// Frames read while waiting for a response.
+    pending: std::collections::VecDeque<Frame>,
+}
+
+impl FrameClient {
+    fn hello(path: &Path) -> Self {
+        let mut lines = Client::connect(path);
+        let mut params = hello_params(PROTOCOL_VERSION, PROTOCOL_VERSION);
+        params["framing"] = json!("frames");
+        let r = lines.call("server.hello", params);
+        assert_eq!(r["result"]["protocol"], json!(PROTOCOL_VERSION), "{r}");
+        let Client { writer, reader, .. } = lines;
+        Self {
+            writer,
+            reader,
+            next_id: 1,
+            pending: Default::default(),
+        }
+    }
+
+    fn send(&mut self, frame: &Frame) {
+        self.writer.write_all(&frame.to_bytes().unwrap()).unwrap();
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+    }
+
+    /// The next frame from the server, or `None` at EOF.
+    fn read(&mut self) -> Option<Frame> {
+        if let Some(f) = self.pending.pop_front() {
+            return Some(f);
+        }
+        frame::read_frame(&mut self.reader).unwrap()
+    }
+
+    /// The next control message, keeping other frames for [`read`].
+    fn read_control(&mut self) -> Option<Value> {
+        loop {
+            match frame::read_frame(&mut self.reader).unwrap()? {
+                Frame::Control(text) => return Some(serde_json::from_str(&text).unwrap()),
+                other => self.pending.push_back(other),
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(&Frame::Control(req.to_string()));
+        let r = self.read_control().expect("a response");
+        assert_eq!(r["id"], json!(id), "{r}");
+        r
+    }
+
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        let r = self.call(method, params);
+        assert!(r.get("error").is_none(), "{method} failed: {r}");
+        r["result"].clone()
+    }
+
+    fn err(&mut self, method: &str, params: Value) -> i64 {
+        let r = self.call(method, params);
+        r["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{method} should fail: {r}"))
+    }
+
+    fn subscribe(&mut self, block: &str) -> (PaneHandle, u64) {
+        let r: SubscribeResult =
+            serde_json::from_value(self.ok("block.subscribe", json!({"block": block}))).unwrap();
+        assert_eq!(r.block, block);
+        (PaneHandle::new(r.pane).unwrap(), r.offset)
+    }
+
+    /// Reads `pane`'s output frames, checking that each starts where the
+    /// last ended and acking each, until the output so far contains `want`.
+    /// Returns the output.
+    fn read_output_until(&mut self, pane: PaneHandle, start: u64, want: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !String::from_utf8_lossy(&out).contains(want) {
+            match self.read() {
+                Some(Frame::Output {
+                    pane: p,
+                    offset,
+                    data,
+                }) if p == pane => {
+                    assert_eq!(offset, start + out.len() as u64, "a gap in the output");
+                    assert!(data.len() <= 64 * 1024, "a frame of {} bytes", data.len());
+                    out.extend_from_slice(&data);
+                    self.send(&Frame::Ack {
+                        pane,
+                        acked: FrameType::Output,
+                        seq: offset,
+                    });
+                }
+                other => panic!(
+                    "waiting for {want:?} in {:?}, got {other:?}",
+                    String::from_utf8_lossy(&out)
+                ),
+            }
+        }
+        out
+    }
+
+    /// Expects an error response with a `null` id, then the end of the
+    /// connection, and returns the error's code.
+    fn protocol_error(&mut self) -> i64 {
+        let r = self.read_control().expect("an error before the close");
+        assert_eq!(r["id"], Value::Null, "{r}");
+        let code = r["error"]["code"].as_i64().unwrap();
+        assert_eq!(frame::read_frame(&mut self.reader).ok().flatten(), None);
+        code
+    }
+}
+
+fn input(pane: PaneHandle, offset: u64, data: &[u8]) -> Frame {
+    Frame::Input {
+        pane,
+        offset,
+        data: data.to_vec(),
+    }
+}
+
+#[test]
+fn typed_input_comes_back_as_acked_output_frames() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let (pane, start) = c.subscribe(&new.block);
+    assert_eq!(start, 0, "cat prints nothing until it reads");
+
+    // A second connection watches the same pane, under its own handle.
+    let mut watcher = FrameClient::hello(&dirs.socket());
+    let (watched, watch_start) = watcher.subscribe(&new.block);
+
+    // The terminal echoes the line, then cat prints it.
+    c.send(&input(pane, 0, b"hello\n"));
+    let out = c.read_output_until(pane, start, "hello\r\nhello\r\n");
+    assert_eq!(out, b"hello\r\nhello\r\n");
+    c.send(&input(pane, 6, b"again\n"));
+    let more = c.read_output_until(pane, start + out.len() as u64, "again\r\nagain\r\n");
+    let seen = watcher.read_output_until(watched, watch_start, "again\r\nagain\r\n");
+    assert_eq!(seen, [out.clone(), more.clone()].concat());
+
+    // The acks were all in order: the connection still serves calls.
+    assert_eq!(c.list_len(), 1);
+
+    // Closing the block ends both streams where the output ended.
+    let end = (out.len() + more.len()) as u64;
+    c.ok("session.close_block", json!({"block": new.block}));
+    assert_eq!(c.read(), Some(Frame::Closed { pane, offset: end }));
+    assert_eq!(
+        watcher.read(),
+        Some(Frame::Closed {
+            pane: watched,
+            offset: end
+        })
+    );
+    // Its handle is retired: unsubscribing it is an error, and late input
+    // and acks for it are ignored.
+    assert_eq!(
+        c.err("block.unsubscribe", json!({"pane": pane.get()})),
+        code(ErrorCode::InvalidParams)
+    );
+    c.send(&input(pane, 12, b"late\n"));
+    c.send(&Frame::Ack {
+        pane,
+        acked: FrameType::Output,
+        seq: 0,
+    });
+    assert_eq!(c.list_len(), 0);
+    assert!(c.pending.is_empty(), "{:?}", c.pending);
+    // Shutdown ends a framed connection like any other.
+    server.stop();
+    assert_eq!(c.read(), None);
+}
+
+#[test]
+fn a_flood_arrives_whole_in_bounded_frames() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    // Waits for a line, so the subscription sees all of the flood.
+    let script = "read x; head -c 300000 /dev/zero | tr '\\0' x; echo; echo END";
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let (pane, start) = c.subscribe(&new.block);
+    c.send(&input(pane, 0, b"\n"));
+    let out = c.read_output_until(pane, start, "END\r\n");
+    let xs = out.iter().filter(|&&b| b == b'x').count();
+    assert_eq!(xs, 300_000);
+}
+
+#[test]
+fn subscriptions_start_and_stop_cleanly() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    assert_eq!(
+        c.err("block.subscribe", json!({"block": "nope"})),
+        code(ErrorCode::NotFound)
+    );
+    let (pane, start) = c.subscribe(&new.block);
+    assert_eq!(pane.get(), 1, "a failed subscribe uses up no handle");
+    assert_eq!(
+        c.err("block.subscribe", json!({"block": new.block})),
+        code(ErrorCode::InvalidParams)
+    );
+    c.send(&input(pane, 0, b"one\n"));
+    c.read_output_until(pane, start, "one\r\none\r\n");
+    c.ok("block.unsubscribe", json!({"pane": pane.get()}));
+    assert_eq!(
+        c.err("block.unsubscribe", json!({"pane": pane.get()})),
+        code(ErrorCode::InvalidParams)
+    );
+    // Input to the retired handle is dropped; nothing more arrives for it.
+    c.send(&input(pane, 4, b"two\n"));
+    // Subscribing again gives a new handle, starting where the output is.
+    let (again, offset) = c.subscribe(&new.block);
+    assert_ne!(again, pane);
+    assert_eq!(offset, 10);
+    c.send(&input(again, 0, b"three\n"));
+    c.read_output_until(again, offset, "three\r\nthree\r\n");
+    assert!(c.pending.is_empty(), "{:?}", c.pending);
+}
+
+#[test]
+fn line_connections_have_no_data_plane() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    assert_eq!(
+        c.err("block.subscribe", json!({"block": new.block})),
+        code(ErrorCode::MethodNotFound)
+    );
+    assert_eq!(
+        c.err("block.unsubscribe", json!({"pane": 1})),
+        code(ErrorCode::MethodNotFound)
+    );
+}
+
+#[test]
+fn bad_frames_close_the_connection_with_an_error() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let block = {
+        let mut c = Client::hello(&dirs.socket());
+        let new: SessionCreateResult =
+            serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+        new.block
+    };
+    let one = PaneHandle::new(1).unwrap();
+    let ack = move |seq| Frame::Ack {
+        pane: one,
+        acked: FrameType::Output,
+        seq,
+    };
+    // Bytes that aren't a frame.
+    let mut c = FrameClient::hello(&dirs.socket());
+    c.send_raw(b"{\"jsonrpc\": \"2.0\"}\n");
+    assert_eq!(c.protocol_error(), code(ErrorCode::ParseError));
+
+    type Case = Box<dyn Fn(&mut FrameClient, PaneHandle)>;
+    let cases: Vec<(&str, Case)> = vec![
+        (
+            "a handle never given out",
+            Box::new(move |c, _| c.send(&input(one, 0, b"x"))),
+        ),
+        (
+            "an ack for a handle never given out",
+            Box::new(move |c, _| c.send(&ack(0))),
+        ),
+        (
+            "an ack for a frame never sent",
+            Box::new(move |c, p| {
+                c.send(&Frame::Ack {
+                    pane: p,
+                    acked: FrameType::Output,
+                    seq: 1000,
+                })
+            }),
+        ),
+        (
+            "input out of step",
+            Box::new(|c, p| c.send(&input(p, 5, b"x"))),
+        ),
+        (
+            "a frame only the server sends",
+            Box::new(|c, p| {
+                c.send(&Frame::Closed { pane: p, offset: 0 });
+            }),
+        ),
+    ];
+    for (what, case) in cases {
+        let mut c = FrameClient::hello(&dirs.socket());
+        let pane = if what.contains("never given out") {
+            one
+        } else {
+            c.subscribe(&block).0
+        };
+        case(&mut c, pane);
+        assert_eq!(
+            c.protocol_error(),
+            code(ErrorCode::InvalidRequest),
+            "{what}"
+        );
+    }
+}
+
+impl FrameClient {
+    fn list_len(&mut self) -> usize {
+        let list: SessionListResult =
+            serde_json::from_value(self.ok("session.list", json!({}))).unwrap();
+        list.sessions.len()
+    }
+}
+
+/// A client that stops reading while its pane floods leaves the writer
+/// thread blocked in a write. Ending the connection must not wait on it.
+#[test]
+fn a_client_that_stops_reading_doesnt_hold_its_connection_open() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let events = server.events.subscribe(Filter::all());
+    for bad in [false, true] {
+        let mut c = FrameClient::hello(&dirs.socket());
+        let new: SessionCreateResult =
+            serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
+        c.subscribe(&new.block);
+        // Don't read: the socket's buffers fill and the writer blocks.
+        thread::sleep(Duration::from_millis(300));
+        if bad {
+            // A protocol error the server can't deliver: it gives up after
+            // its drain timeout.
+            c.send_raw(&[0xff; 18]);
+        } else {
+            // The client is done sending.
+            c.writer.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        wait_for(&events, "client disconnected", |e| {
+            matches!(e, Event::ClientDisconnected { .. })
+        });
+    }
 }

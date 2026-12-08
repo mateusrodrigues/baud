@@ -49,16 +49,18 @@ Push relay and distro packaging live in separate repos.
   panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
   local Unix socket listener (`listener`), the object model (`model`), its
   persistence across restarts (`persist`), the event bus (`events`), and the
-  main loop that runs them as one daemon and serves the control plane on
-  the socket (`daemon`; one thread owns the model, others send it
-  messages). The `baud-server` binary (`src/main.rs`) starts it and stops
+  main loop that runs them as one daemon and serves the control plane and
+  the data plane on the socket (`daemon`; one thread owns the model, others
+  send it messages; pane output reaches connections without passing
+  through it). The `baud-server` binary (`src/main.rs`) starts it and stops
   on SIGTERM or SIGINT. Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
-- `crates/proto` (`baud-proto`): wire protocol types. So far the control
-  plane: the JSON-RPC envelope, error codes, methods (the handshake,
-  introspection and the first `session.*` methods), versions, the JSON
+- `crates/proto` (`baud-proto`): wire protocol types. The control plane:
+  the JSON-RPC envelope, error codes, methods (the handshake, introspection,
+  the first `session.*` methods and `block.subscribe`), versions, the JSON
   Schemas generated from them (spec in `spec/protocol.md`), and the local
-  socket's path (`local`), which server and clients share.
+  socket's path (`local`), which server and clients share. The data plane's
+  binary frames (`frame`, spec in `spec/data-plane.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.

@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use baud_proto::methods::block::{Subscribe, Unsubscribe};
 use baud_proto::methods::{
-    ApiDescribe, ApiDescribeParams, ApiList, ApiListResult, Hello, HelloParams, HelloResult,
-    MethodSummary, NoParams, Software, UnsupportedVersionData,
+    ApiDescribe, ApiDescribeParams, ApiList, ApiListResult, Framing, Hello, HelloParams,
+    HelloResult, MethodSummary, NoParams, Software, UnsupportedVersionData,
 };
 use baud_proto::{
     ErrorCode, ErrorObject, Method, Notification, Request, Response, VersionRange, schema,
@@ -125,6 +126,7 @@ fn hello_params() -> HelloParams {
             name: "baud-gtk".into(),
             version: "0.1.0".into(),
         },
+        framing: Framing::Lines,
     }
 }
 
@@ -223,6 +225,28 @@ fn method_params_and_results_validate() {
         &method_file::<Hello>("params"),
         &json!({"protocol": {"min": 0}, "client": {"name": "x", "version": "y"}}),
     );
+    assert_valid(
+        &method_file::<Hello>("params"),
+        &json!({"protocol": {"min": 0, "max": 0}, "client": {"name": "x", "version": "y"},
+                "framing": "frames"}),
+    );
+    assert_invalid(
+        &method_file::<Hello>("params"),
+        &json!({"protocol": {"min": 0, "max": 0}, "client": {"name": "x", "version": "y"},
+                "framing": "cbor"}),
+    );
+    assert_valid(&method_file::<Subscribe>("params"), &json!({"block": "1"}));
+    assert_valid(
+        &method_file::<Subscribe>("result"),
+        &json!({"block": "block:x", "pane": 1, "offset": 0}),
+    );
+    assert_invalid(
+        &method_file::<Subscribe>("result"),
+        &json!({"block": "block:x", "pane": 0, "offset": 0}),
+    );
+    assert_valid(&method_file::<Unsubscribe>("params"), &json!({"pane": 3}));
+    assert_invalid(&method_file::<Unsubscribe>("params"), &json!({"pane": 0}));
+    assert_valid(&method_file::<Unsubscribe>("result"), &json!({}));
     assert_valid(&method_file::<ApiList>("params"), &json!({}));
     assert_invalid(&method_file::<ApiList>("params"), &json!({"extra": 1}));
     assert_valid(

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubscribeParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block: a target, resolved like `session.close_block`'s.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

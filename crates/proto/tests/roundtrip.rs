@@ -2,8 +2,8 @@
 //! rejected with the right JSON-RPC error.
 
 use baud_proto::methods::{
-    self, ApiDescribe, ApiDescribeParams, ApiList, ApiListResult, Hello, HelloParams, HelloResult,
-    NoParams, Software,
+    self, ApiDescribe, ApiDescribeParams, ApiList, ApiListResult, Framing, Hello, HelloParams,
+    HelloResult, NoParams, Software,
 };
 use baud_proto::version::SUPPORTED;
 use baud_proto::{
@@ -29,6 +29,7 @@ fn hello_params() -> HelloParams {
             name: "baud-gtk".into(),
             version: "0.1.0".into(),
         },
+        framing: Framing::Lines,
     }
 }
 

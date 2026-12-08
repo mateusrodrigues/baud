@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubscribeResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block's ID.",
+      "type": "string"
+    },
+    "offset": {
+      "description": "The output offset the stream starts at: the first output frame's\n`seq`, unless the server had to drop output since.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
+    "pane": {
+      "description": "The pane handle that names the block in data plane frames on this\nconnection, until a `closed` frame or `block.unsubscribe` retires it.\nNever 0.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "pane",
+    "offset"
+  ]
+}

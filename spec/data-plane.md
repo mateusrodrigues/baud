@@ -1,7 +1,8 @@
 # Data plane
 
-Status: **skeleton**. See [protocol.md](protocol.md) for transports and the
-handshake.
+Status: **draft**. Frames and acks are settled for protocol version 0;
+attach and flow control are still open. See [protocol.md](protocol.md) for
+transports and the handshake.
 
 The data plane carries terminal I/O as binary frames: output from server to
 client, keystrokes and resizes from client to server, and the acks that drive
@@ -11,32 +12,126 @@ stay responsive while a pane floods output.
 
 ## Frames
 
-Tracked in #25.
+Tracked in #25. `baud_proto::frame` implements this section.
 
-Every frame has a small fixed header followed by an optional payload. The
-header names the frame type, the pane, a 64-bit position field whose meaning
-depends on the type, and the payload length.
+Every frame is an 18-byte header followed by a payload. Integers are
+little-endian.
 
-Frame types, by direction:
+| Bytes | Field | Meaning |
+|---|---|---|
+| 0 | `type` | the frame type (table below) |
+| 1 | `flags` | 0; reserved |
+| 2–5 | `pane` | u32: the pane handle, or 0 for a frame that isn't about a pane |
+| 6–13 | `seq` | u64: the sequence number; its meaning depends on the type |
+| 14–17 | `len` | u32: the payload's length in bytes, at most 1 MiB (1,048,576) |
+| 18– | payload | `len` bytes |
 
-| Direction | Type | Position field | Payload |
-|---|---|---|---|
-| server → client | output | pane byte offset of the payload's first byte | raw PTY output |
-| server → client | snapshot | pane byte offset the screen is current to | serialized screen state |
-| client → server | input | — | keystrokes or pasted text |
-| client → server | resize | — | new size |
-| client → server | ack | see [Acks](#acks) | — |
+A custom header rather than CBOR: every field has a fixed place and size, so
+a receiver checks the header before it reads (or allocates for) the payload,
+and an output frame's payload is the PTY bytes as they are.
 
-- **TODO**: the exact header layout, byte order, type codes and maximum
-  payload size. The netsim prototype used
-  `[type u8][pane u8][position u64 LE][len u32 LE]`; a pane id needs more than
-  one byte. (#25)
-- **TODO**: how a frame names a pane: the full block id, or a short
-  per-connection handle assigned at attach. (#25, #26)
-- **TODO**: custom header or CBOR. (#25)
-- **TODO**: snapshot encoding: what it carries from the server's terminal
-  state (screen, styles, cursor, modes, images) and its size budget. (#26)
-- **TODO**: whether resize belongs here or on the control plane. (#30)
+Frame types:
+
+| Code | Type | Sent by | `pane` | `seq` | Payload |
+|---|---|---|---|---|---|
+| `0x01` | control | both | 0 | 0 | one JSON-RPC message: UTF-8 JSON text with no newline, not empty |
+| `0x10` | output | server | handle | pane output offset of the payload's first byte | PTY output, not empty |
+| `0x11` | snapshot | — | | | reserved (#26, #28) |
+| `0x12` | closed | server | handle | pane output offset the stream ended at | empty |
+| `0x20` | input | client | handle | input offset of the payload's first byte | keystrokes or pasted text, not empty |
+| `0x21` | resize | — | | | reserved (#30) |
+| `0x22` | ack | client | handle | the acked frame's `seq` | 1 byte: the acked frame's type code |
+
+A receiver MUST reject a frame that breaks any of these rules: an unknown or
+reserved type, nonzero `flags`, a `pane` of 0 where the table names a handle
+or nonzero where it says 0, a nonzero `seq` on a control frame, a `len` over
+1 MiB or outside what the type allows, a control payload that isn't UTF-8 or
+holds a newline, an ack whose payload names a type that isn't acked (only
+output, so far), or a frame from the wrong side. A stream can't be
+resynchronized after a bad frame, so the receiver closes the connection; a
+server first sends a control frame with a JSON-RPC error response (`null`
+id): `parse_error` for bytes that aren't a valid frame, `invalid_request` for
+a valid frame that breaks the rules below (an ack for a frame never sent, an
+input offset out of step, a handle never given out).
+
+Because decoding is strict, every valid frame has exactly one encoding.
+
+- **TODO**: the snapshot frame's payload: what it carries from the server's
+  terminal state (screen, styles, cursor, modes, images) and its size budget.
+  (#26)
+- **TODO**: whether resize is a frame or a control plane call. (#30)
+
+### Panes and offsets
+
+- **Pane handles.** A frame names a pane by a per-connection *handle*, a
+  nonzero u32 the server gives out when the client subscribes to the pane
+  (`block.subscribe`, see [control-plane.md](control-plane.md)), not by its
+  16-byte block id. A handle stays valid until its block closes (the server
+  then sends a `closed` frame for it) or the response to `block.unsubscribe`;
+  it is never reused on the same connection.
+  Frames for a retired handle that were already in flight (acks, input) are
+  ignored; frames for a handle the server never gave out are a protocol error.
+- **Output offsets.** An output frame's `seq` is the pane's byte offset of its
+  first payload byte: bytes of PTY output since the program started, the same
+  numbering snapshots use ([Attach](#attach)). Within one pane, each output
+  frame starts where the previous one ended, unless the server dropped output
+  in between (see [Backlog](#backlog-until-28)). The plan's "per-block
+  sequence numbers" are these offsets.
+- **Input offsets.** An input frame's `seq` counts the input bytes this
+  connection sent to the pane before it, from 0 at subscribe. Each input frame
+  MUST start where the previous one ended, so the server can tell lost or
+  repeated input from new input.
+
+### Subscribing
+
+After `block.subscribe` answers, output frames for the new handle follow on
+the same connection, starting at the result's `offset`; none comes before the
+response. After `block.unsubscribe` answers, none follows. When the block
+closes (its program exited, or a client closed it), the server sends the rest
+of its output, then a `closed` frame, and retires the handle.
+
+The server writes input frames to the pane's program in order. If the
+program has stopped reading and its input queue is full, the server drops the
+frame.
+
+### Backlog (until #28)
+
+The server never lets a client hold up a pane: output for a client that reads
+too slowly queues per pane, and past a cap (1 MiB for now) the server drops
+that queue. The next output frame then starts past the end of the previous
+one; a client that sees that gap has missed output. #28 replaces the gap with
+a snapshot.
+
+## Single-stream framing
+
+On the local socket and the SSH bridge, one ordered byte stream carries
+everything. It starts with line framing (one JSON-RPC message per line,
+[protocol.md](protocol.md#local-socket-framing)), which is all the handshake
+ever uses. In `server.hello` the client picks what follows:
+
+- `"framing": "lines"` (the default): lines, and only the control plane.
+  The `baud` CLI uses this; so can a person with `socat`.
+- `"framing": "frames"`: right after the handshake's response line, both
+  sides switch to frames, and every control plane message after it travels in
+  a control frame.
+
+A client asking for frames SHOULD wait for the handshake's response before
+sending anything else: if the handshake fails, the connection stays on lines
+(or closes, for `unsupported_version`), and bytes it sent as frames would be
+read as a line. The server sends nothing on the connection between its
+response line and the first frame.
+
+Other transports, sketched so the format fits them; their issues settle the
+details:
+
+- **WebSocket**: the handshake as one text message, then one frame per binary
+  message, header included.
+- **QUIC**: the handshake as one line on the first bidirectional stream,
+  which then carries control frames; input and acks on a client
+  unidirectional stream; each subscribed pane's output (and its `closed`
+  frame) on its own server unidirectional stream. The frames are the same,
+  and the `pane` field still names the pane, so nothing depends on which
+  stream a frame came on.
 
 ## Ordering per transport
 
@@ -50,25 +145,31 @@ per-pane transport stream to lean on, so:
 - Flow control MUST work from app-level acks and per-pane windows alone (rules
   below), never from transport stream state.
 - A sender SHOULD keep frames small enough that one pane's frame doesn't hold
-  up another pane's for long.
+  up another pane's for long. The server puts at most 64 KiB of output in a
+  frame and takes turns between panes, one frame each, with control frames
+  first.
 - Within one pane, frames arrive in order on every transport. Across panes,
   only the single-stream transports guarantee an order, and receivers MUST NOT
   rely on it.
-
-**TODO**: frame size limits and interleaving on single-stream transports.
-(#25)
 
 ## Acks
 
 Tracked in #25 and #27.
 
-The client acks output and snapshot frames per pane. The server times each
-frame from the moment it writes it to the transport to the moment the ack
-arrives; that write-to-ack time is the RTT flow control uses (rule 1).
+The client acks every output frame, per pane: an ack frame with the output
+frame's handle, its type code as the payload, and its `seq`. An ack also
+covers every earlier frame of that pane, so a client MAY ack only the last of
+several frames it read together; the server matches an ack to the oldest
+unacked frame of that pane with that type and `seq`. An ack that matches no
+unacked frame is a protocol error.
 
-- **TODO**: ack contents: cumulative wire bytes received per pane (as in the
-  prototype) or per-frame sequence numbers; ack frequency and delayed acks.
-  (#25, #27)
+Acks are app-level, the same on every transport: the server times each frame
+from the moment it writes the frame to the transport to the moment its ack
+arrives, and that write-to-ack time is the RTT flow control uses (rule 1).
+The server tracks, per connection and pane, the frames and bytes in flight and
+the latest and minimum RTT; #27 builds the window on them.
+
+- **TODO**: ack frequency and delayed acks. (#27)
 
 ## Flow control
 

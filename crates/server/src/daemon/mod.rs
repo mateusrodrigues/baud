@@ -25,7 +25,9 @@
 //!
 //! - **Connection threads**, one per client, read requests, answer the
 //!   handshake and introspection calls themselves, and send everything that
-//!   reads or changes the model to the main loop as a typed call.
+//!   reads or changes the model to the main loop as a typed call. A
+//!   connection that asked for frames in the handshake also has a writer
+//!   thread, and carries the data plane (see [below](self#the-data-plane)).
 //! - **Pane threads** report what the main loop needs (title changes from
 //!   OSC 0 and 2, and the program's exit) through each pane's event sink,
 //!   which only sends a message and so never blocks the pane. Other OSC
@@ -56,6 +58,19 @@
 //! Blocks restored from a previous run have no pane: they keep their place in
 //! the layout and list as not running until resume (#69) restarts them.
 //!
+//! # The data plane
+//!
+//! Pane output doesn't pass through the main loop. Each pane has a tap that
+//! its output sink feeds on the pane thread; a connection that subscribes to
+//! a block (`block.subscribe`, a call the main loop answers) is added to the
+//! tap, which from then on queues the pane's output in the connection's
+//! outbox. The connection's writer thread sends it as output frames, and the
+//! connection thread matches the client's acks to them. Input frames go
+//! straight from the connection thread to the pane's input queue. When a
+//! block closes, the main loop closes its tap, which ends each subscriber's
+//! stream with a closed frame. The `data` module has the details, and the
+//! hooks flow control (#27, #28) will use.
+//!
 //! # Shutdown
 //!
 //! In this order: stop accepting connections, close the open ones, stop
@@ -73,6 +88,7 @@
 
 mod conn;
 mod core;
+mod data;
 
 use std::collections::HashMap;
 use std::fmt;

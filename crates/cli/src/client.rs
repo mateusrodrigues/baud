@@ -1,14 +1,14 @@
 //! A control plane connection to a local server: connect to its socket,
 //! check who is on the other end, do the handshake, then make calls.
 //!
-//! Messages are one JSON text per line, as `spec/protocol.md` says for the
-//! local socket until #25 settles the framing.
+//! Messages are one JSON text per line: the CLI doesn't ask for the data
+//! plane's frames in the handshake (see `spec/protocol.md`).
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use baud_proto::methods::{Hello, HelloParams, HelloResult, Method, Software};
+use baud_proto::methods::{Framing, Hello, HelloParams, HelloResult, Method, Software};
 use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Outcome, Request, Response};
 use serde_json::Value;
@@ -52,6 +52,8 @@ impl Client {
                 name: CLIENT_NAME.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             },
+            // The CLI only makes control plane calls.
+            framing: Framing::Lines,
         };
         let hello = match client.call::<Hello>(&params) {
             Ok(r) => r,

@@ -47,9 +47,10 @@ Receivers classify a message by its members: `method` and `id` make a request,
 
 - **TODO**: batches (a top-level array). JSON-RPC allows them; Baud may reject
   them with `invalid_request` instead. (#24)
-- **TODO**: how messages are delimited on the network transports. (#25) On
-  the local socket, for now, each message is one line (see
-  [protocol.md](protocol.md#local-socket-framing)).
+- Delimiting: on the local socket and the SSH bridge each message is one
+  line ([protocol.md](protocol.md#local-socket-framing)), or, on a
+  connection that asked for frames in the handshake, one control frame
+  ([data-plane.md](data-plane.md#single-stream-framing)).
 - **TODO**: request ids: whether each side picks its own freely, limits on
   in-flight requests, cancellation of a long call. (#24)
 
@@ -94,6 +95,8 @@ Their shapes may change until protocol version 1.
 | `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
 | `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block |
 | `session.close_block` | [params](schemas/methods/session.close_block.params.json) | [result](schemas/methods/session.close_block.result.json) | close a block and stop its program |
+| `block.subscribe` | [params](schemas/methods/block.subscribe.params.json) | [result](schemas/methods/block.subscribe.result.json) | stream a block's output to this connection; returns its pane handle and starting offset |
+| `block.unsubscribe` | [params](schemas/methods/block.unsubscribe.params.json) | [result](schemas/methods/block.unsubscribe.result.json) | stop streaming a block's output |
 
 `api.list` and `api.describe` back `baud api list` and `baud api describe`.
 `api.describe` returns the same schemas as the files under `schemas/methods/`.
@@ -138,6 +141,21 @@ block (input, capture, title).
 - **TODO**: `session.select_window`, focus, labels, moves and swaps.
 - **TODO**: whether a block whose program exited may stay open (like
   tmux's `remain-on-exit`) instead of closing.
+
+### Streaming output
+
+`block.subscribe` and `block.unsubscribe` need a connection that asked for
+frames in the handshake; on a line-framed connection they fail with
+`method_not_found`. `block.subscribe` takes a block target and answers with
+the block's ID, a pane handle for data plane frames and the output offset the
+stream starts at. Subscribing twice to one block on one connection is
+`invalid_params`, as is a block with no running program (restored, not yet
+resumed). Unsubscribing a handle that is retired, because it was already
+unsubscribed or its block closed, is `invalid_params`; a block that closed
+still gets its `closed` frame. See
+[data-plane.md](data-plane.md#subscribing) for what follows on
+the data plane. They are provisional: attach (#26) adds the snapshot and
+scrollback.
 
 ## Errors
 
