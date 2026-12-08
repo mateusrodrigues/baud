@@ -22,9 +22,10 @@ every packaging target have Zig.
   `scrollback` (a range of scrollback lines, oldest first, in the same
   rows), `set_osc_handler`, `set_pty_writer`. Not `Send`, because
   libghostty-vt isn't thread-safe: keep each terminal on one thread.
-  libghostty-vt trims scrollback a page at a time, so it keeps somewhat more
-  than the configured lines; its backend shows only the newest configured
-  number, as the fallback does.
+  libghostty-vt trims scrollback a whole page at a time (a few hundred lines
+  at 80 columns), so it holds from about a page fewer than the configured
+  lines to a page more; its backend shows at most the configured number, as
+  the fallback does, but can show fewer right after a trim.
 - `GhosttyTerminal` (feature `ghostty`, needs Zig) and `AlacrittyTerminal`
   (feature `alacritty`, on by default). `DefaultTerminal` picks ghostty when
   it's enabled.

@@ -49,9 +49,12 @@ impl Size {
 pub struct Config {
     /// Initial size. Both dimensions must be non-zero.
     pub size: Size,
-    /// Lines of scrollback to keep. Older lines are trimmed as new ones
-    /// scroll off the screen; [`Terminal::scrollback`] never shows more than
-    /// this many.
+    /// Lines of scrollback to keep, at most. Older lines are trimmed as new
+    /// ones scroll off the screen; [`Terminal::scrollback`] never shows more
+    /// than this many. The alacritty backend keeps exactly this many once
+    /// they have scrolled off. libghostty-vt trims a whole page at a time
+    /// (a few hundred lines at 80 columns), so right after a trim it keeps
+    /// up to about a page fewer.
     pub scrollback_lines: usize,
 }
 

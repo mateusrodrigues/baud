@@ -42,9 +42,10 @@ pub struct GhosttyTerminal {
     term: Engine,
     tap: OscTap,
     osc_handler: Option<OscHandler>,
-    /// [`Config::scrollback_lines`]. libghostty-vt trims scrollback a page
-    /// at a time, so it keeps more than this (up to about a hundred lines
-    /// more); only the newest this many are shown, as on the other backend.
+    /// [`Config::scrollback_lines`]. libghostty-vt trims scrollback a whole
+    /// page at a time once it holds more than this, so it holds anywhere
+    /// from about a page fewer to a page more; only the newest this many
+    /// are shown, so neither backend shows more than the limit.
     scrollback_max: usize,
 }
 

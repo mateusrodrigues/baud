@@ -200,14 +200,17 @@ fn scrollback_limit_trims_the_oldest_lines<T: Terminal>() {
     assert_eq!(texts(&t.scrollback(4..5)), ["l19"]);
     assert!(t.scrollback(5..6).is_empty());
 
-    // Many pages' worth (libghostty-vt stores and trims scrollback in pages
-    // of a few hundred lines, and also caps it by memory): the line limit is
-    // what counts.
+    // Many pages' worth. libghostty-vt stores scrollback in pages of a few
+    // hundred lines and trims whole pages, so it can keep up to a page fewer
+    // than the limit (the fallback keeps exactly the limit). It also caps
+    // scrollback by memory, one page by default; the line limit must be the
+    // one that counts.
     let mut t: T = term_with(80, 3, 2000);
     t.feed(&numbered(0..5000));
-    assert_eq!(t.scrollback_len(), 2000);
-    assert_eq!(texts(&t.scrollback(0..2)), names(2998..3000));
-    assert_eq!(texts(&t.scrollback(1998..2000)), names(4996..4998));
+    // l0..l4997 scrolled off; whatever is kept is the newest of them.
+    let len = t.scrollback_len();
+    assert!((1000..=2000).contains(&len), "kept {len} lines");
+    assert_eq!(texts(&t.scrollback(0..len)), names(4998 - len..4998));
 }
 
 macro_rules! suite {
