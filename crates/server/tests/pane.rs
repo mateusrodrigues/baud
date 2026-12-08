@@ -63,7 +63,7 @@ fn screen_text(snapshot: &Snapshot) -> String {
 fn wait_screen(pane: &Pane, what: &str, pred: impl Fn(&Snapshot) -> bool) -> Snapshot {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let snapshot = pane.snapshot().unwrap();
+        let snapshot = pane.snapshot().unwrap().screen;
         if pred(&snapshot) {
             return snapshot;
         }
@@ -91,12 +91,78 @@ fn output_reaches_the_screen_before_the_exit_is_reported() {
     let (pane, events) = spawn(PtyCommand::new("printf").arg(r"hello\nworld"));
     // The exit comes after all output has been fed, so no polling is needed.
     assert!(wait_exit(&events).success());
-    let snapshot = pane.snapshot().unwrap();
+    let snapshot = pane.snapshot().unwrap().screen;
     assert_eq!(snapshot.size, Size::new(80, 24));
     assert_eq!(lines(&snapshot)[..3], ["hello", "world", ""]);
     assert_eq!((snapshot.cursor.col, snapshot.cursor.row), (5, 1));
     // The screen stays readable after the program is gone.
     assert_eq!(pane.inspect(|t| t.cursor().row).unwrap(), 1);
+}
+
+#[test]
+fn snapshots_carry_the_output_offset() {
+    // No echo and no output processing (which would turn LF into CR LF), so
+    // the program's writes are exactly the output.
+    let (pane, events) = spawn(&sh(
+        r"stty -echo -opost; printf 'hello\r\n'; read _; head -c 100000 /dev/zero | tr '\0' x",
+    ));
+    // The cursor on the next line means all 7 bytes are in, not just "hello".
+    let screen = wait_screen(&pane, "hello and a new line", |s| {
+        lines(s)[0] == "hello" && (s.cursor.col, s.cursor.row) == (0, 1)
+    });
+    let snapshot = pane.snapshot().unwrap();
+    assert_eq!(snapshot.offset, 7);
+    assert_eq!(snapshot.screen, screen);
+
+    pane.write("\n").unwrap();
+    assert!(wait_exit(&events).success());
+    let snapshot = pane.snapshot().unwrap();
+    assert_eq!(snapshot.offset, 7 + 100_000);
+    // 100,000 x's at 80 columns fill 1,250 rows exactly.
+    assert_eq!(lines(&snapshot.screen)[23], "x".repeat(80));
+    // A scrollback read at the same point has the same offset.
+    assert_eq!(pane.scrollback(0..1).unwrap().offset, snapshot.offset);
+}
+
+#[test]
+fn scrollback_reads_carry_the_output_offset() {
+    let config = PaneConfig {
+        scrollback_lines: 10,
+    };
+    // l0..l49, one per line, at 10x3: l0..l47 scroll off and the newest 10
+    // of them (l38..l47) are kept.
+    let script =
+        r#"stty -opost; i=0; while [ $i -lt 50 ]; do printf 'l%d\r\n' $i; i=$((i + 1)); done"#;
+    let (pane, events) = spawn_with(sh(script).size(PtySize::new(10, 3)), config);
+    assert!(wait_exit(&events).success());
+    // 10 lines of 4 bytes, 40 of 5.
+    let offset = 10 * 4 + 40 * 5;
+
+    let snapshot = pane.snapshot().unwrap();
+    assert_eq!(snapshot.offset, offset);
+    assert_eq!(lines(&snapshot.screen), ["l48", "l49", ""]);
+    assert_eq!(snapshot.screen.scrollback_len, 10);
+
+    let read = pane.scrollback(0..10).unwrap();
+    assert_eq!(
+        (read.offset, read.scrollback_len, read.start),
+        (offset, 10, 0)
+    );
+    let names: Vec<_> = (38..48).map(|i| format!("l{i}")).collect();
+    assert_eq!(
+        read.rows.iter().map(|r| r.text()).collect::<Vec<_>>(),
+        names
+    );
+
+    // Past the end: cut short, or empty with `start` at the end.
+    let read = pane.scrollback(8..20).unwrap();
+    assert_eq!(read.start, 8);
+    assert_eq!(
+        read.rows.iter().map(|r| r.text()).collect::<Vec<_>>(),
+        names[8..]
+    );
+    let read = pane.scrollback(30..40).unwrap();
+    assert_eq!((read.offset, read.start, read.rows.len()), (offset, 10, 0));
 }
 
 #[test]
@@ -123,7 +189,7 @@ fn resize_reaches_the_pty_and_the_terminal() {
     pane.write("\n").unwrap();
     assert!(wait_exit(&events).success());
 
-    let snapshot = pane.snapshot().unwrap();
+    let snapshot = pane.snapshot().unwrap().screen;
     assert_eq!(snapshot.size, Size::new(50, 20));
     assert_eq!(snapshot.rows.len(), 20);
     assert!(snapshot.rows.iter().all(|r| r.cells.len() == 50));
@@ -182,7 +248,7 @@ fn osc_sequences_reach_the_event_sink_in_stream_order() {
         }
     );
     assert!(matches!(next_event(&events), PaneEvent::Exited(s) if s.success()));
-    assert_eq!(lines(&pane.snapshot().unwrap())[0], "abc");
+    assert_eq!(lines(&pane.snapshot().unwrap().screen)[0], "abc");
 }
 
 #[test]
@@ -195,7 +261,7 @@ fn engine_replies_reach_the_program() {
         "printf '%s' \"$r\" | od -An -tx1",
     )));
     assert!(wait_exit(&events).success());
-    let text = screen_text(&pane.snapshot().unwrap());
+    let text = screen_text(&pane.snapshot().unwrap().screen);
     // od's column spacing differs between systems.
     let hex = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(hex.contains("1b 5b 31 3b 31 52"), "screen:\n{text}");
@@ -223,7 +289,7 @@ fn exit_is_reported_while_a_background_process_holds_the_pty() {
     // The shell exits at once, but `sleep` keeps the PTY open, so no EOF.
     let (pane, events) = spawn(&sh("sleep 100 & echo started"));
     assert!(wait_exit(&events).success());
-    assert_eq!(lines(&pane.snapshot().unwrap())[0], "started");
+    assert_eq!(lines(&pane.snapshot().unwrap().screen)[0], "started");
     // Dropping the pane hangs up the PTY; it must not wait for `sleep`.
     within_timeout(move || drop(pane));
 }
@@ -309,7 +375,7 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     };
     assert!(status.success());
     assert_eq!(oscs, 1);
-    let snapshot = pane.snapshot().unwrap();
+    let snapshot = pane.snapshot().unwrap().screen;
     assert_eq!(lines(&snapshot)[22], "2000");
     within_timeout(move || drop(pane));
 }
@@ -343,7 +409,7 @@ fn large_input_and_output_do_not_deadlock() {
             pane.write(paste).unwrap();
             pane.write("END\n").unwrap();
             loop {
-                let lines = lines(&pane.snapshot().unwrap());
+                let lines = lines(&pane.snapshot().unwrap().screen);
                 if lines.iter().any(|l| l == "END") {
                     break;
                 }
@@ -398,7 +464,7 @@ fn panes_can_move_between_threads() {
     let (pane, events) = spawn(PtyCommand::new("printf").arg("moved"));
     let text = thread::spawn(move || {
         wait_exit(&events);
-        lines(&pane.snapshot().unwrap())[0].clone()
+        lines(&pane.snapshot().unwrap().screen)[0].clone()
     })
     .join()
     .unwrap();

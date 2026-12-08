@@ -18,9 +18,14 @@ every packaging target have Zig.
 ## What's in the crate
 
 - `Terminal` trait: `new`, `feed`, `resize`, `size`, `cursor`, `snapshot`
-  (rows of cells: grapheme, width, soft-wrap flag), `set_osc_handler`,
-  `set_pty_writer`. Not `Send`, because libghostty-vt isn't thread-safe: keep
-  each terminal on one thread.
+  (rows of cells: grapheme, width, soft-wrap flag), `scrollback_len` and
+  `scrollback` (a range of scrollback lines, oldest first, in the same
+  rows), `set_osc_handler`, `set_pty_writer`. Not `Send`, because
+  libghostty-vt isn't thread-safe: keep each terminal on one thread.
+  libghostty-vt trims scrollback a whole page at a time (a few hundred lines
+  at 80 columns), so it holds from about a page fewer than the configured
+  lines to a page more; its backend shows at most the configured number, as
+  the fallback does, but can show fewer right after a trim.
 - `GhosttyTerminal` (feature `ghostty`, needs Zig) and `AlacrittyTerminal`
   (feature `alacritty`, on by default). `DefaultTerminal` picks ghostty when
   it's enabled.
@@ -38,7 +43,8 @@ every packaging target have Zig.
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
   OSC 7501 reaching the handler (split across two reads), 7577 and known OSCs,
   ordering against engine replies, text, cursor, resize, wide characters,
-  wrapping and DSR replies. `src/ghostty.rs` also tests libghostty-vt's
+  wrapping, DSR replies, and scrollback reads (ranges past the end, the
+  alternate screen, trimming at the limit). `src/ghostty.rs` also tests libghostty-vt's
   native hooks directly.
 
 ```sh

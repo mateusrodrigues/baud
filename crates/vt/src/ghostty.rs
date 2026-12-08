@@ -7,13 +7,16 @@
 //! (an unknown-sequence callback and a typed OSC 7501 effect); the tests at
 //! the bottom exercise them. See the crate README for the trade-off.
 
+use std::ops::Range;
+
 use libghostty_vt::effect::{self, OnPtyWrite};
 use libghostty_vt::error::Error;
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::CellWide;
 
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal, clamp_size,
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal,
+    clamp_range, clamp_size,
 };
 
 type Engine = libghostty_vt::Terminal<'static>;
@@ -39,14 +42,38 @@ pub struct GhosttyTerminal {
     term: Engine,
     tap: OscTap,
     osc_handler: Option<OscHandler>,
+    /// [`Config::scrollback_lines`]. libghostty-vt trims scrollback a whole
+    /// page at a time once it holds more than this, so it holds anywhere
+    /// from about a page fewer to a page more; only the newest this many
+    /// are shown, so neither backend shows more than the limit.
+    scrollback_max: usize,
 }
 
 impl GhosttyTerminal {
-    fn cell_at(&self, x: u16, y: u16, buf: &mut Vec<char>) -> Cell {
-        let Ok(r) = self
+    /// Scrollback rows the engine holds, and how many of the oldest to hide
+    /// to stay within `scrollback_max`.
+    fn scrollback_window(&self) -> (usize, usize) {
+        let held = self.term.scrollback_rows().unwrap_or(0);
+        let len = held.min(self.scrollback_max);
+        (len, held - len)
+    }
+
+    /// Copies one row; `point` names the row's cell in column `x`.
+    fn row(&self, point: impl Fn(u16) -> Point, cols: u16, buf: &mut Vec<char>) -> Row {
+        // Cell-by-cell grid refs are the simple, slow path; the render state,
+        // formatter and snapshot APIs are the fast ones for real snapshots.
+        let cells = (0..cols).map(|x| self.cell_at(point(x), buf)).collect();
+        let wrapped = self
             .term
-            .grid_ref(Point::Active(Coordinate { x, y: u32::from(y) }))
-        else {
+            .grid_ref(point(0))
+            .and_then(|r| r.row())
+            .and_then(|r| r.is_wrapped())
+            .unwrap_or(false);
+        Row { cells, wrapped }
+    }
+
+    fn cell_at(&self, point: Point, buf: &mut Vec<char>) -> Cell {
+        let Ok(r) = self.term.grid_ref(point) else {
             return Cell::default();
         };
         let width = match r.cell().and_then(|c| c.wide()) {
@@ -79,7 +106,17 @@ impl Terminal for GhosttyTerminal {
         let size = clamp_size(config.size);
         let mut term =
             Engine::new(size.cols, size.rows).expect("libghostty-vt: terminal allocation failed");
+        // The byte limit defaults to one page (a few hundred lines at 80
+        // columns); lift it so the line limit is the one that applies. A
+        // line limit of 0 still keeps a page, so no scrollback at all takes
+        // a byte limit of 0.
+        let max_bytes = if config.scrollback_lines == 0 {
+            0
+        } else {
+            usize::MAX
+        };
         term.set_scrollback_max_lines(Some(config.scrollback_lines))
+            .and_then(|t| t.set_scrollback_max_bytes(Some(max_bytes)))
             .expect("libghostty-vt: setting the scrollback limit failed");
         term.register_effects(Effects::default())
             .and_then(effect::Effects::with_on_pty_write)
@@ -88,6 +125,7 @@ impl Terminal for GhosttyTerminal {
             term,
             tap: OscTap::default(),
             osc_handler: None,
+            scrollback_max: config.scrollback_lines,
         }
     }
 
@@ -96,6 +134,7 @@ impl Terminal for GhosttyTerminal {
             term,
             tap,
             osc_handler,
+            ..
         } = self;
         tap.feed(
             bytes,
@@ -128,32 +167,37 @@ impl Terminal for GhosttyTerminal {
     }
 
     fn snapshot(&self) -> Snapshot {
-        // Cell-by-cell grid refs are the simple, slow path; the render state,
-        // formatter and snapshot APIs are the fast ones for real snapshots.
         let size = self.size();
         let mut buf = vec!['\0'; 8];
         let rows = (0..size.rows)
             .map(|y| {
-                let cells = (0..size.cols)
-                    .map(|x| self.cell_at(x, y, &mut buf))
-                    .collect();
-                let wrapped = self
-                    .term
-                    .grid_ref(Point::Active(Coordinate {
-                        x: 0,
-                        y: u32::from(y),
-                    }))
-                    .and_then(|r| r.row())
-                    .and_then(|r| r.is_wrapped())
-                    .unwrap_or(false);
-                Row { cells, wrapped }
+                let y = u32::from(y);
+                self.row(|x| Point::Active(Coordinate { x, y }), size.cols, &mut buf)
             })
             .collect();
         Snapshot {
             size,
             cursor: self.cursor(),
             rows,
+            scrollback_len: self.scrollback_len(),
         }
+    }
+
+    fn scrollback_len(&self) -> usize {
+        self.scrollback_window().0
+    }
+
+    fn scrollback(&self, range: Range<usize>) -> Vec<Row> {
+        let (len, hidden) = self.scrollback_window();
+        let cols = self.size().cols;
+        let mut buf = vec!['\0'; 8];
+        // History row 0 is the oldest the engine holds.
+        clamp_range(range, len)
+            .map(|i| {
+                let y = u32::try_from(hidden + i).unwrap_or(u32::MAX);
+                self.row(|x| Point::History(Coordinate { x, y }), cols, &mut buf)
+            })
+            .collect()
     }
 
     fn set_osc_handler(&mut self, handler: OscHandler) {
