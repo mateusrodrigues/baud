@@ -107,9 +107,16 @@ impl Terminal for GhosttyTerminal {
         let mut term =
             Engine::new(size.cols, size.rows).expect("libghostty-vt: terminal allocation failed");
         // The byte limit defaults to one page (a few hundred lines at 80
-        // columns); lift it so the line limit is the one that applies.
+        // columns); lift it so the line limit is the one that applies. A
+        // line limit of 0 still keeps a page, so no scrollback at all takes
+        // a byte limit of 0.
+        let max_bytes = if config.scrollback_lines == 0 {
+            0
+        } else {
+            usize::MAX
+        };
         term.set_scrollback_max_lines(Some(config.scrollback_lines))
-            .and_then(|t| t.set_scrollback_max_bytes(Some(usize::MAX)))
+            .and_then(|t| t.set_scrollback_max_bytes(Some(max_bytes)))
             .expect("libghostty-vt: setting the scrollback limit failed");
         term.register_effects(Effects::default())
             .and_then(effect::Effects::with_on_pty_write)

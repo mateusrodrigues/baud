@@ -106,8 +106,10 @@ fn snapshots_carry_the_output_offset() {
     let (pane, events) = spawn(&sh(
         r"stty -echo -opost; printf 'hello\r\n'; read _; head -c 100000 /dev/zero | tr '\0' x",
     ));
-    let screen = wait_screen(&pane, "hello", |s| lines(s)[0] == "hello");
-    assert_eq!(lines(&screen)[1], "");
+    // The cursor on the next line means all 7 bytes are in, not just "hello".
+    let screen = wait_screen(&pane, "hello and a new line", |s| {
+        lines(s)[0] == "hello" && (s.cursor.col, s.cursor.row) == (0, 1)
+    });
     let snapshot = pane.snapshot().unwrap();
     assert_eq!(snapshot.offset, 7);
     assert_eq!(snapshot.screen, screen);

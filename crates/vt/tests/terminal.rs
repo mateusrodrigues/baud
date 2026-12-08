@@ -200,6 +200,15 @@ fn scrollback_limit_trims_the_oldest_lines<T: Terminal>() {
     assert_eq!(texts(&t.scrollback(4..5)), ["l19"]);
     assert!(t.scrollback(5..6).is_empty());
 
+    // No scrollback at all: nothing is kept, so growing the screen can't
+    // pull old lines back into view either.
+    let mut t: T = term_with(10, 3, 0);
+    t.feed(&numbered(0..20));
+    assert_eq!(t.scrollback_len(), 0);
+    assert!(t.scrollback(0..10).is_empty());
+    t.resize(Size::new(10, 6));
+    assert_eq!(texts(&t.snapshot().rows)[..2], ["l18", "l19"]);
+
     // Many pages' worth. libghostty-vt stores scrollback in pages of a few
     // hundred lines and trims whole pages, so it can keep up to a page fewer
     // than the limit (the fallback keeps exactly the limit). It also caps
