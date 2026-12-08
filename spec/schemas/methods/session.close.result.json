@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Closed",
+  "description": "What a close removed. Closing a window's last block closes the window,\nand closing a session's last window closes the session.",
+  "type": "object",
+  "properties": {
+    "blocks": {
+      "description": "Block IDs, innermost objects first.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "sessions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "windows": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "blocks",
+    "windows",
+    "sessions"
+  ]
+}

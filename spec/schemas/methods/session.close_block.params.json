@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CloseBlockParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Target: the block to close.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

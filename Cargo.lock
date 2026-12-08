@@ -172,12 +172,14 @@ dependencies = [
 name = "baud-server"
 version = "0.1.0"
 dependencies = [
+ "baud-proto",
  "baud-vt",
  "crc32fast",
  "libc",
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "uuid",
 ]
 

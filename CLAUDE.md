@@ -48,11 +48,15 @@ Push relay and distro packaging live in separate repos.
 - `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
   panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
   local Unix socket listener (`listener`), the object model (`model`), its
-  persistence across restarts (`persist`) and the event bus (`events`).
-  Feature `ghostty` switches it to libghostty-vt.
+  persistence across restarts (`persist`), the event bus (`events`), and the
+  main loop that runs them as one daemon and serves the control plane on
+  the socket (`daemon`; one thread owns the model, others send it
+  messages). The `baud-server` binary (`src/main.rs`) starts it and stops
+  on SIGTERM or SIGINT. Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
 - `crates/proto` (`baud-proto`): wire protocol types. So far the control
-  plane: the JSON-RPC envelope, error codes, methods, versions and the JSON
+  plane: the JSON-RPC envelope, error codes, methods (the handshake,
+  introspection and the first `session.*` methods), versions and the JSON
   Schemas generated from them (spec in `spec/protocol.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
@@ -99,6 +103,9 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 # (server, core, netsim, all; default all). `ci netsim` runs the four above.
 cargo xtask ci netsim
 
+# Run a server in the foreground (Ctrl-C stops it); --help for options
+cargo run -p baud-server
+
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
@@ -110,7 +117,7 @@ CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
 `cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
-on `crates/vt/**` and `crates/server/**`) and `xtask` (clippy and tests for
+on `crates/vt/**`, `crates/server/**` and `crates/proto/**`) and `xtask` (clippy and tests for
 xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
 four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs

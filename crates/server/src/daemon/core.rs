@@ -1,0 +1,593 @@
+//! The main loop's state: the model and everything that changes with it.
+//! See the [daemon docs](super) for who sends what here.
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::mpsc::{Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+
+use baud_proto::ErrorCode;
+use baud_proto::ErrorObject;
+use baud_proto::methods::session as proto;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{DaemonConfig, log};
+use crate::events::{Event, EventBus, ExitInfo, PaneChange};
+use crate::model::{
+    BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, Model,
+    ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
+};
+use crate::pane::{Pane, PaneConfig, PaneEvent};
+use crate::persist::Store;
+use crate::pty::{ExitStatus, PtyCommand, PtySize};
+
+/// What the main loop is sent.
+pub(super) enum Msg {
+    /// A control plane call that reads or changes the model.
+    Call {
+        call: Call,
+        reply: SyncSender<CallResult>,
+    },
+    /// A connection finished its handshake: register it as a client.
+    Connect {
+        label: Option<Label>,
+        reply: SyncSender<ClientId>,
+    },
+    /// A connection closed.
+    Disconnect(ClientId),
+    /// A pane reported something. `key` names the pane, not the block: a
+    /// pane starts before its block exists.
+    Pane { key: u64, report: PaneReport },
+    /// The acceptor stopped: shut down.
+    Shutdown,
+}
+
+/// Calls the main loop answers, with their typed params.
+pub(super) enum Call {
+    SessionCreate(proto::SessionCreateParams),
+    SessionList,
+    SessionClose(proto::SessionCloseParams),
+    NewWindow(proto::NewWindowParams),
+    NewSplit(proto::NewSplitParams),
+    ResizeBlock(proto::ResizeBlockParams),
+    CloseBlock(proto::CloseBlockParams),
+}
+
+/// A call's result as JSON, or the error to answer with.
+pub(super) type CallResult = Result<Value, ErrorObject>;
+
+/// What a pane's event sink forwards.
+pub(super) enum PaneReport {
+    Title(String),
+    Exited(ExitStatus),
+}
+
+/// The runtime's handle on a block: its pane and what the main loop
+/// remembers about it.
+pub(super) struct LivePane {
+    pane: Pane,
+    key: u64,
+    /// The size the pane was last given, in cells.
+    size: Size,
+    title: Option<String>,
+}
+
+pub(super) struct Core {
+    model: Model<LivePane>,
+    store: Store,
+    bus: EventBus,
+    /// For pane event sinks.
+    tx: Sender<Msg>,
+    command: PtyCommand,
+    pane_config: PaneConfig,
+    next_key: u64,
+    /// Which block each live pane belongs to.
+    blocks: HashMap<u64, BlockId>,
+    /// Threads dropping closed panes.
+    reapers: Vec<JoinHandle<()>>,
+}
+
+impl Core {
+    pub(super) fn new(
+        model: Model<LivePane>,
+        store: Store,
+        bus: EventBus,
+        tx: Sender<Msg>,
+        config: &DaemonConfig,
+    ) -> Self {
+        let mut core = Self {
+            model,
+            store,
+            bus,
+            tx,
+            command: config.command.clone(),
+            pane_config: config.pane,
+            next_key: 0,
+            blocks: HashMap::new(),
+            reapers: Vec::new(),
+        };
+        // A fixed policy may resize restored windows; save that.
+        core.model.set_default_size_policy(config.size_policy);
+        core.commit(Vec::new());
+        core
+    }
+
+    /// Handles one message. Breaks on shutdown.
+    pub(super) fn handle(&mut self, msg: Msg) -> ControlFlow<()> {
+        match msg {
+            Msg::Call { call, reply } => {
+                let _ = reply.send(self.call(call));
+            }
+            Msg::Connect { label, reply } => {
+                let client = self.model.connect_client(label);
+                self.commit(vec![Event::ClientConnected { client }]);
+                let _ = reply.send(client);
+            }
+            Msg::Disconnect(client) => self.disconnect(client),
+            Msg::Pane { key, report } => self.pane_report(key, report),
+            Msg::Shutdown => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Stops every program and records the model a last time. The blocks
+    /// stay in the model, so they come back (not running) after a restart.
+    pub(super) fn shutdown(mut self) {
+        let mut panes = Vec::new();
+        for block in self.model.blocks_in(Scope::Server) {
+            if let Ok(Some(live)) = self.model.take_terminal(block) {
+                panes.push(live);
+            }
+        }
+        self.reap(panes);
+        for reaper in self.reapers.drain(..) {
+            let _ = reaper.join();
+        }
+        self.record();
+    }
+
+    fn call(&mut self, call: Call) -> CallResult {
+        match call {
+            Call::SessionCreate(p) => self.session_create(p),
+            Call::SessionList => json(&self.session_list()),
+            Call::SessionClose(p) => {
+                let session = self
+                    .model
+                    .resolve_session(&p.session)
+                    .map_err(resolve_error)?;
+                let removed = self.model.close_session(session).map_err(model_error)?;
+                self.closed(session, removed)
+            }
+            Call::NewWindow(p) => self.new_window(p),
+            Call::NewSplit(p) => self.new_split(p),
+            Call::ResizeBlock(p) => {
+                let block = self.resolve_block(&p.block)?;
+                let ratio = self
+                    .model
+                    .resize(block, direction(p.direction), p.delta)
+                    .map_err(model_error)?;
+                self.commit(Vec::new());
+                json(&proto::ResizeBlockResult { ratio })
+            }
+            Call::CloseBlock(p) => {
+                let block = self.resolve_block(&p.block)?;
+                let session = self.session_of(block);
+                let removed = self.model.close_block(block).map_err(model_error)?;
+                self.closed(session, removed)
+            }
+        }
+    }
+
+    fn session_create(&mut self, p: proto::SessionCreateParams) -> CallResult {
+        let label = label(p.label)?;
+        let cmd = self.command_for(p.command)?;
+        // What create_session will give the window, which its only block
+        // fills.
+        let size = match self.model.default_size_policy() {
+            SizePolicy::Fixed(size) => size,
+            _ => DEFAULT_WINDOW_SIZE,
+        };
+        let live = self.spawn(&cmd, size)?;
+        let new = self.model.create_session(label);
+        self.adopt(new.block, live);
+        self.commit(Event::session_created(new).into());
+        json(&proto::SessionCreateResult {
+            session: new.session.to_string(),
+            window: new.window.to_string(),
+            block: new.block.to_string(),
+        })
+    }
+
+    fn new_window(&mut self, p: proto::NewWindowParams) -> CallResult {
+        let session = self
+            .model
+            .resolve_session(&p.session)
+            .map_err(resolve_error)?;
+        let label = label(p.label)?;
+        let cmd = self.command_for(p.command)?;
+        // A new window takes its session's size.
+        let active = self
+            .model
+            .session(session)
+            .expect("resolved")
+            .active_window();
+        let size = self.model.window(active).expect("exists").size();
+        let live = self.spawn(&cmd, size)?;
+        let new = match self.model.create_window(session, label) {
+            Ok(new) => new,
+            Err(e) => {
+                self.reap(vec![live]);
+                return Err(model_error(e));
+            }
+        };
+        self.adopt(new.block, live);
+        self.commit(Event::window_created(session, new).into());
+        json(&proto::NewWindowResult {
+            window: new.window.to_string(),
+            block: new.block.to_string(),
+        })
+    }
+
+    fn new_split(&mut self, p: proto::NewSplitParams) -> CallResult {
+        let target = self.resolve_block(&p.block)?;
+        let dir = direction(p.direction);
+        let label = label(p.label)?;
+        let cmd = self.command_for(p.command)?;
+        // Split a copy first: that checks for room and gives the new block's
+        // size before its program starts.
+        let window = self.model.block(target).expect("resolved").window();
+        let w = self.model.window(window).expect("exists");
+        let mut layout = w.layout().clone();
+        let probe = BlockId::new();
+        layout
+            .split(target, dir, probe, Some(w.size()))
+            .map_err(layout_error)?;
+        let area = layout
+            .cells(w.size())
+            .into_iter()
+            .find(|&(b, _)| b == probe)
+            .map(|(_, area)| area)
+            .expect("the split block is in the layout");
+        let live = self.spawn(&cmd, Size::new(area.cols, area.rows))?;
+        let block = match self.model.split(target, dir, label) {
+            Ok(block) => block,
+            Err(e) => {
+                self.reap(vec![live]);
+                return Err(model_error(e));
+            }
+        };
+        self.adopt(block, live);
+        let session = self.session_of(block);
+        self.commit(vec![Event::BlockCreated {
+            session,
+            window,
+            block,
+        }]);
+        json(&proto::NewSplitResult {
+            block: block.to_string(),
+        })
+    }
+
+    fn session_list(&self) -> proto::SessionListResult {
+        let label = |l: Option<&Label>| l.map(|l| l.as_str().to_owned());
+        let sessions = self
+            .model
+            .sessions()
+            .map(|s| proto::SessionInfo {
+                id: s.id().to_string(),
+                label: label(s.label()),
+                active_window: s.active_window().to_string(),
+                windows: s
+                    .windows()
+                    .iter()
+                    .map(|&w| {
+                        let w = self.model.window(w).expect("listed windows exist");
+                        proto::WindowInfo {
+                            id: w.id().to_string(),
+                            label: label(w.label()),
+                            size: proto::CellSize {
+                                cols: w.size().cols,
+                                rows: w.size().rows,
+                            },
+                            focused: w.focused().to_string(),
+                            blocks: w
+                                .cells()
+                                .into_iter()
+                                .map(|(b, area)| {
+                                    let block = self.model.block(b).expect("laid out blocks exist");
+                                    proto::BlockInfo {
+                                        id: b.to_string(),
+                                        label: label(block.label()),
+                                        area: cell_area(area),
+                                        running: block.terminal().is_some(),
+                                    }
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        proto::SessionListResult { sessions }
+    }
+
+    /// Finishes a close: events, stopping the removed blocks' programs, and
+    /// the answer listing what went.
+    fn closed(&mut self, session: SessionId, removed: Removed<LivePane>) -> CallResult {
+        let events = Event::closed(session, &removed);
+        let result = proto::Closed {
+            blocks: removed.blocks.iter().map(|b| b.id().to_string()).collect(),
+            windows: removed.windows.iter().map(ToString::to_string).collect(),
+            sessions: removed.sessions.iter().map(ToString::to_string).collect(),
+        };
+        self.drop_blocks(removed);
+        self.commit(events);
+        json(&result)
+    }
+
+    fn disconnect(&mut self, client: ClientId) {
+        let Ok(c) = self.model.disconnect_client(client) else {
+            return;
+        };
+        let mut events = Vec::new();
+        if let Some(session) = c.attached() {
+            events.push(Event::ClientDetached { client, session });
+        }
+        events.push(Event::ClientDisconnected { client });
+        self.commit(events);
+    }
+
+    fn pane_report(&mut self, key: u64, report: PaneReport) {
+        // A pane whose block is gone (closed, or never made because the call
+        // failed) has nothing left to report to.
+        let Some(&block) = self.blocks.get(&key) else {
+            return;
+        };
+        match report {
+            PaneReport::Title(title) => {
+                let Some(live) = self.model.terminal_mut(block) else {
+                    return;
+                };
+                if live.title.as_ref() == Some(&title) {
+                    return;
+                }
+                live.title = Some(title.clone());
+                if let Some(e) = Event::pane(&self.model, block, PaneChange::Title(title)) {
+                    self.bus.publish(e);
+                }
+            }
+            PaneReport::Exited(status) => {
+                let exit = PaneChange::Exited(ExitInfo::from(status));
+                let Some(exited) = Event::pane(&self.model, block, exit) else {
+                    return;
+                };
+                // The program is done: close its block.
+                let session = self.session_of(block);
+                let Ok(removed) = self.model.close_block(block) else {
+                    return;
+                };
+                let mut events = vec![exited];
+                events.extend(Event::closed(session, &removed));
+                self.drop_blocks(removed);
+                self.commit(events);
+            }
+        }
+    }
+
+    /// After every change: make it durable, publish its events and any
+    /// window resizes, then give every pane its block's size.
+    fn commit(&mut self, events: Vec<Event>) {
+        self.record();
+        let resized = self.model.take_resized();
+        for e in events
+            .into_iter()
+            .chain(Event::windows_resized(&self.model, &resized))
+        {
+            self.bus.publish(e);
+        }
+        self.sync_sizes();
+    }
+
+    fn record(&mut self) {
+        // Not durable, but the change stands: the store retries everything
+        // since its last good record on the next change.
+        if let Err(e) = self.store.record(&self.model) {
+            log(format_args!("cannot save state: {e}"));
+        }
+    }
+
+    /// Resizes each pane whose block's area no longer matches its size.
+    /// Layout changes (splits, closes, dividers) and window resizes both end
+    /// up here.
+    fn sync_sizes(&mut self) {
+        let areas: Vec<(BlockId, CellRect)> = self
+            .model
+            .windows_in(Scope::Server)
+            .into_iter()
+            .flat_map(|w| self.model.window(w).expect("listed").cells())
+            .collect();
+        for (block, area) in areas {
+            let size = Size::new(area.cols, area.rows);
+            let Some(live) = self.model.terminal_mut(block) else {
+                continue;
+            };
+            if live.size == size {
+                continue;
+            }
+            match live.pane.resize(PtySize::new(size.cols, size.rows)) {
+                Ok(()) => live.size = size,
+                Err(e) => log(format_args!("cannot resize {block}: {e}")),
+            }
+        }
+    }
+
+    /// Starts `cmd` at `size`. Its reports reach the main loop tagged with
+    /// a fresh key, which [`adopt`](Self::adopt) ties to a block.
+    fn spawn(&mut self, cmd: &PtyCommand, size: Size) -> Result<LivePane, ErrorObject> {
+        let mut cmd = cmd.clone();
+        cmd.size(PtySize::new(size.cols, size.rows));
+        let key = self.next_key;
+        self.next_key += 1;
+        let tx = self.tx.clone();
+        // A program that sets the same title over and over (every prompt,
+        // say) shouldn't queue a message each time.
+        let mut last_title = None;
+        let pane = Pane::spawn(&cmd, self.pane_config, move |event| {
+            let Some(report) = report(&event) else {
+                return;
+            };
+            if let PaneReport::Title(t) = &report {
+                if last_title.as_ref() == Some(t) {
+                    return;
+                }
+                last_title = Some(t.clone());
+            }
+            // The main loop may be gone at shutdown; nothing to do then.
+            let _ = tx.send(Msg::Pane { key, report });
+        })
+        .map_err(|e| {
+            ErrorObject::new(
+                ErrorCode::InternalError,
+                format!("cannot start the program: {e}"),
+            )
+        })?;
+        Ok(LivePane {
+            pane,
+            key,
+            size,
+            title: None,
+        })
+    }
+
+    fn adopt(&mut self, block: BlockId, live: LivePane) {
+        self.blocks.insert(live.key, block);
+        self.model
+            .set_terminal(block, live)
+            .expect("the block was just made");
+    }
+
+    /// Stops the programs of removed blocks.
+    fn drop_blocks(&mut self, removed: Removed<LivePane>) {
+        let panes: Vec<LivePane> = removed
+            .blocks
+            .into_iter()
+            .filter_map(|b| b.into_terminal())
+            .collect();
+        self.reap(panes);
+    }
+
+    /// Drops panes on their own threads: dropping one kills its program,
+    /// which can take a moment (see [`Pty`](crate::pty::Pty)'s drop).
+    fn reap(&mut self, panes: Vec<LivePane>) {
+        self.reapers.retain(|r| !r.is_finished());
+        for live in panes {
+            self.blocks.remove(&live.key);
+            let reaper = thread::Builder::new()
+                .name("baud-reap".into())
+                .spawn(move || drop(live));
+            match reaper {
+                Ok(r) => self.reapers.push(r),
+                // The closure, and the pane in it, was dropped right here.
+                Err(e) => log(format_args!("cannot start a thread to stop a pane: {e}")),
+            }
+        }
+    }
+
+    fn command_for(&self, argv: Option<Vec<String>>) -> Result<PtyCommand, ErrorObject> {
+        match argv.as_deref() {
+            None => Ok(self.command.clone()),
+            Some([]) => Err(invalid_params("command must name a program")),
+            Some([program, args @ ..]) => {
+                let mut cmd = PtyCommand::new(program);
+                cmd.args(args);
+                Ok(cmd)
+            }
+        }
+    }
+
+    fn resolve_block(&self, target: &str) -> Result<BlockId, ErrorObject> {
+        self.model
+            .resolve_block(target, Scope::Server)
+            .map_err(resolve_error)
+    }
+
+    /// The session of an existing block.
+    fn session_of(&self, block: BlockId) -> SessionId {
+        let window = self.model.block(block).expect("exists").window();
+        self.model.window(window).expect("exists").session()
+    }
+}
+
+/// The report a pane event becomes, if the main loop cares about it.
+fn report(event: &PaneEvent) -> Option<PaneReport> {
+    match event {
+        PaneEvent::Exited(status) => Some(PaneReport::Exited(*status)),
+        PaneEvent::Osc { .. } => {
+            let osc = event.as_osc()?;
+            // OSC 0 sets the icon name and title, OSC 2 the title.
+            matches!(osc.number(), Some(0 | 2))
+                .then(|| PaneReport::Title(String::from_utf8_lossy(osc.payload()).into_owned()))
+        }
+    }
+}
+
+fn json<T: Serialize>(value: &T) -> CallResult {
+    serde_json::to_value(value).map_err(|e| {
+        ErrorObject::new(
+            ErrorCode::InternalError,
+            format!("cannot encode result: {e}"),
+        )
+    })
+}
+
+fn label(label: Option<String>) -> Result<Option<Label>, ErrorObject> {
+    label
+        .map(|l| Label::new(l.clone()).map_err(|e| invalid_params(format!("label {l:?}: {e}"))))
+        .transpose()
+}
+
+fn direction(d: proto::Direction) -> Direction {
+    match d {
+        proto::Direction::Left => Direction::Left,
+        proto::Direction::Right => Direction::Right,
+        proto::Direction::Up => Direction::Up,
+        proto::Direction::Down => Direction::Down,
+    }
+}
+
+fn cell_area(a: CellRect) -> proto::CellArea {
+    proto::CellArea {
+        col: a.col,
+        row: a.row,
+        cols: a.cols,
+        rows: a.rows,
+    }
+}
+
+fn invalid_params(message: impl Into<String>) -> ErrorObject {
+    ErrorObject::new(ErrorCode::InvalidParams, message)
+}
+
+fn resolve_error(e: ResolveError) -> ErrorObject {
+    let code = match e {
+        ResolveError::NotFound(_) => ErrorCode::NotFound,
+        ResolveError::Ambiguous { .. } => ErrorCode::Ambiguous,
+    };
+    ErrorObject::new(code, e.to_string())
+}
+
+fn model_error(e: ModelError) -> ErrorObject {
+    match e {
+        ModelError::NotFound(_) => ErrorObject::new(ErrorCode::NotFound, e.to_string()),
+        ModelError::Layout(e) => layout_error(e),
+    }
+}
+
+fn layout_error(e: LayoutError) -> ErrorObject {
+    let code = match e {
+        LayoutError::NoSpace { .. } | LayoutError::TooLarge { .. } => ErrorCode::NoSpace,
+        _ => ErrorCode::InvalidParams,
+    };
+    ErrorObject::new(code, e.to_string())
+}

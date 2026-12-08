@@ -47,7 +47,9 @@ Receivers classify a message by its members: `method` and `id` make a request,
 
 - **TODO**: batches (a top-level array). JSON-RPC allows them; Baud may reject
   them with `invalid_request` instead. (#24)
-- **TODO**: how messages are delimited on each transport. (#25)
+- **TODO**: how messages are delimited on the network transports. (#25) On
+  the local socket, for now, each message is one line (see
+  [protocol.md](protocol.md#local-socket-framing)).
 - **TODO**: request ids: whether each side picks its own freely, limits on
   in-flight requests, cancellation of a long call. (#24)
 
@@ -78,19 +80,64 @@ Families:
 
 ## Methods so far
 
-Placeholders. Their shapes may change until protocol version 1.
+Their shapes may change until protocol version 1.
 
 | Method | Params | Result | What it does |
 |---|---|---|---|
 | `server.hello` | [params](schemas/methods/server.hello.params.json) | [result](schemas/methods/server.hello.result.json) | the version handshake ([protocol.md](protocol.md#version-handshake)) |
 | `api.list` | [params](schemas/methods/api.list.params.json) | [result](schemas/methods/api.list.result.json) | every method the server offers, with a one-line summary |
 | `api.describe` | [params](schemas/methods/api.describe.params.json) | [result](schemas/methods/api.describe.result.json) | one method's params and result schemas |
+| `session.create` | [params](schemas/methods/session.create.params.json) | [result](schemas/methods/session.create.result.json) | a new session with one window and one block running a program |
+| `session.list` | [params](schemas/methods/session.list.params.json) | [result](schemas/methods/session.list.result.json) | every session with its windows and blocks |
+| `session.close` | [params](schemas/methods/session.close.params.json) | [result](schemas/methods/session.close.result.json) | close a session and stop its programs |
+| `session.new_window` | [params](schemas/methods/session.new_window.params.json) | [result](schemas/methods/session.new_window.result.json) | add a window (tab) running a program, and make it active |
+| `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
+| `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block |
+| `session.close_block` | [params](schemas/methods/session.close_block.params.json) | [result](schemas/methods/session.close_block.result.json) | close a block and stop its program |
 
 `api.list` and `api.describe` back `baud api list` and `baud api describe`.
 `api.describe` returns the same schemas as the files under `schemas/methods/`.
 
-- **TODO**: whether `api.list` shows only what the connection's scope allows.
-- **TODO**: examples and validation notes per method, as `api.describe` output.
+### Sessions, windows and blocks
+
+The `session.*` family covers everything that makes, removes or lays out
+sessions, windows and blocks. `block.*` is left for what happens inside a
+block (input, capture, title).
+
+- **IDs.** Objects are named by their ID's text form, `<kind>:<uuid>`, such
+  as `block:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a`. IDs are UUIDv7, never
+  reused, so they sort in creation order.
+- **Targets.** A param that picks an existing object (`session`, `block`)
+  is a target string, resolved like the CLI's targets: full ID (with or
+  without the `<kind>:` prefix), then label, then 1-based position across
+  the server, then a suffix of the ID. No match is `not_found`; more than one
+  match at the first step that matches anything is `ambiguous`.
+- **Programs.** Every method that makes a block starts a program in it:
+  `command` as an argv array (looked up on `PATH` unless it holds a `/`), or
+  by default the user's login shell. A program that can't start fails the
+  call with `internal_error` and changes nothing. When a block's program
+  exits, the server closes the block, which may close its window and
+  session (see the events below).
+- **Labels.** 1 to 64 ASCII letters, digits, `-`, `_` and `.`, starting with
+  a letter, digit or `_`, and not all digits. Anything else is
+  `invalid_params`.
+- **Sizes.** Every window of a session has the same size in cells, set by
+  the session's size policy; blocks split it with no cells for dividers. A
+  split that would leave a block smaller than 2×1 cells fails with
+  `no_space`. Until clients report their size (with attach, #26), windows
+  are 80×24, or the server's fixed size if its policy is fixed.
+- **Closing.** `session.close` and `session.close_block` stop the programs
+  they remove and return what they removed (`blocks`, `windows`,
+  `sessions`): closing a window's last block closes the window, and a
+  session's last window the session.
+- **Restarts.** Sessions, windows, layouts and labels survive a server
+  restart; programs don't. A restored block lists as `"running": false`
+  until resume (#69) brings programs back. Splitting it, or making a new
+  window, starts programs as usual.
+
+- **TODO**: `session.select_window`, focus, labels, moves and swaps.
+- **TODO**: whether a block whose program exited may stay open (like
+  tmux's `remain-on-exit`) instead of closing.
 
 ## Errors
 
@@ -112,6 +159,7 @@ codes it doesn't know.
 | -32002 | `permission_denied` | the connection's access scope doesn't allow this call | — |
 | -32003 | `not_found` | the target session, window, block or client doesn't exist | — |
 | -32004 | `ambiguous` | the target matches more than one object | — |
+| -32005 | `no_space` | the window has no room: a block would get smaller than the minimum (2×1 cells) | — |
 
 The names are stable and are what logs and the CLI's `--json` output show.
 The Baud codes (-32000 and below) are provisional until the methods that

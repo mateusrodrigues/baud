@@ -1,0 +1,458 @@
+//! The server main loop: the [listener](crate::listener), the
+//! [model](crate::model), [panes](crate::pane), [persistence](crate::persist)
+//! and the [event bus](crate::events) run together as one daemon.
+//!
+//! [`Daemon::start`] binds the local socket, opens the state directory and
+//! recovers the model; [`Daemon::run`] serves until [`ShutdownHandle::shutdown`]
+//! is called or, after [`Daemon::stop_on_signals`], SIGTERM or SIGINT
+//! arrives. The `baud-server` binary is a thin wrapper around this.
+//!
+//! # Ownership and threads
+//!
+//! One thread owns the model: the thread that calls [`Daemon::run`], the
+//! *main loop*. It also owns the [`Store`] and every block's [`Pane`]
+//! handle, and it is the only publisher on the [`EventBus`]. Every other
+//! thread reaches the model by sending the main loop a message on one
+//! channel and, if it needs an answer, waiting for the reply:
+//!
+//! ```text
+//!   acceptor thread ──spawns──▶ connection threads ──calls──┐
+//!        │ (poll: socket + wake-up)                         ▼
+//!        └──shutdown──────────────────────────────▶ main loop ──▶ model, store
+//!   pane threads ──title, exit──────────────────────────────▲          │
+//!                                                           event bus ◀┘
+//! ```
+//!
+//! - **Connection threads**, one per client, read requests, answer the
+//!   handshake and introspection calls themselves, and send everything that
+//!   reads or changes the model to the main loop as a typed call.
+//! - **Pane threads** report what the main loop needs (title changes from
+//!   OSC 0 and 2, and the program's exit) through each pane's event sink,
+//!   which only sends a message and so never blocks the pane. Other OSC
+//!   sequences are dropped there for now; OSC 7501 and 7577 handling (#65)
+//!   will hook in at the same place. Nothing runs inside the VT engine's
+//!   callbacks but that send.
+//! - **The main loop** handles one message at a time. A model change is
+//!   recorded with [`Store::record`] (durable before anyone hears of it),
+//!   then its events are published, then the panes whose size changed are
+//!   resized. Pane events are placed in their block's current session and
+//!   window as they are published ([`Event::pane`]).
+//!
+//! Messages rather than a lock on the model: the pane threads must never
+//! wait for a model operation (which may wait for an fsync), every event is
+//! published in the order its change was made, and the model never has two
+//! writers. The price is that a slow operation delays the others, which a
+//! single local user doesn't notice.
+//!
+//! # Panes
+//!
+//! A method that makes a block starts its program first, at the size the
+//! block will have, and only then changes the model, so a program that can't
+//! start fails the call and leaves nothing behind. When a program exits,
+//! the main loop publishes [`Event::ProcessExited`] and closes its block (and
+//! so maybe its window and session). Closed blocks' panes are dropped on
+//! their own threads, since killing a program can take a moment.
+//!
+//! Blocks restored from a previous run have no pane: they keep their place in
+//! the layout and list as not running until resume (#69) restarts them.
+//!
+//! # Shutdown
+//!
+//! In this order: stop accepting connections, close the open ones, stop
+//! every program (their exits are not recorded, so the layout survives the
+//! restart), record the model a last time, then remove the socket and
+//! release the lock, so a new server can't start before this one is done
+//! with the state directory.
+//!
+//! [`Store`]: crate::persist::Store
+//! [`Store::record`]: crate::persist::Store::record
+//! [`Pane`]: crate::pane::Pane
+//! [`EventBus`]: crate::events::EventBus
+//! [`Event::pane`]: crate::events::Event::pane
+//! [`Event::ProcessExited`]: crate::events::Event::ProcessExited
+
+mod conn;
+mod core;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, poll};
+
+use crate::events::EventBus;
+use crate::listener::{AcceptError, BindError, Listener, ListenerConfig};
+use crate::model::SizePolicy;
+use crate::pane::PaneConfig;
+use crate::persist::{self, PersistError, Recovery, Store};
+use crate::pty::PtyCommand;
+
+use self::core::{Core, Msg};
+
+/// The name the server gives in the handshake.
+pub const SERVER_NAME: &str = "baud-server";
+
+/// Everything [`Daemon::start`] needs.
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    /// Where the local socket goes.
+    pub listener: ListenerConfig,
+    /// This server's own state directory, which holds its snapshot and
+    /// journal (`servers/<name>` under the state directory, see
+    /// [`persist::paths`]).
+    pub state_dir: PathBuf,
+    /// What a new block runs when the call doesn't name a program: the
+    /// user's login shell by default. Its size is ignored; each block's
+    /// program starts at the block's size.
+    pub command: PtyCommand,
+    pub pane: PaneConfig,
+    /// The default size policy for sessions that don't set their own.
+    pub size_policy: SizePolicy,
+    pub persist: persist::Options,
+}
+
+impl DaemonConfig {
+    /// A config with the defaults for everything but the two places.
+    pub fn new(listener: ListenerConfig, state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            listener,
+            state_dir: state_dir.into(),
+            command: PtyCommand::login_shell(),
+            pane: PaneConfig::default(),
+            size_policy: SizePolicy::default(),
+            persist: persist::Options::default(),
+        }
+    }
+
+    /// The server named `name`: its socket under `runtime_dir` (normally
+    /// `$XDG_RUNTIME_DIR`) and its state in `servers/<name>` under
+    /// `state_dir` (normally [`persist::paths::state_dir`]).
+    pub fn named(
+        name: &str,
+        runtime_dir: impl Into<PathBuf>,
+        state_dir: &Path,
+    ) -> Result<Self, StartError> {
+        let server_dir = persist::paths::server_dir(state_dir, name)
+            .map_err(|e| StartError::Config(e.to_string()))?;
+        let listener = ListenerConfig::new(runtime_dir).name(name);
+        Ok(Self::new(listener, server_dir))
+    }
+}
+
+/// Why [`Daemon::start`] or [`Daemon::run`] failed.
+#[derive(Debug)]
+pub enum StartError {
+    /// The configuration doesn't make sense (a bad server name, say).
+    Config(String),
+    /// The socket couldn't be set up, or another server holds it.
+    Bind(BindError),
+    /// The saved state couldn't be read or repaired.
+    Persist(PersistError),
+    Io(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(e) => f.write_str(e),
+            Self::Bind(e) => e.fmt(f),
+            Self::Persist(e) => write!(f, "cannot load saved state: {e}"),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(_) => None,
+            Self::Bind(e) => Some(e),
+            Self::Persist(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for StartError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// A started server, ready to [`run`](Self::run).
+pub struct Daemon {
+    listener: Listener,
+    core: Core,
+    rx: Receiver<Msg>,
+    tx: Sender<Msg>,
+    bus: EventBus,
+    recovery: Recovery,
+    wake: Wake,
+}
+
+impl fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Daemon")
+            .field("listener", &self.listener)
+            .field("recovery", &self.recovery)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Daemon {
+    /// Binds the socket, then opens the state directory and recovers the
+    /// model. Binding first takes the server's lock, so a second server with
+    /// the same name fails with [`BindError::AlreadyRunning`] before it
+    /// touches the state directory.
+    pub fn start(config: DaemonConfig) -> Result<Self, StartError> {
+        let listener = Listener::bind(&config.listener).map_err(StartError::Bind)?;
+        // Polled by the acceptor; accepting must never block once polled.
+        listener.set_nonblocking(true)?;
+        let (store, model) =
+            Store::open(&config.state_dir, config.persist.clone()).map_err(StartError::Persist)?;
+        let recovery = store.recovery().clone();
+        let bus = EventBus::new();
+        let (tx, rx) = mpsc::channel();
+        let core = Core::new(model, store, bus.clone(), tx.clone(), &config);
+        Ok(Self {
+            listener,
+            core,
+            rx,
+            tx,
+            bus,
+            recovery,
+            wake: Wake::new()?,
+        })
+    }
+
+    /// The socket clients connect to.
+    pub fn socket_path(&self) -> &Path {
+        self.listener.path()
+    }
+
+    /// What opening the state directory found and repaired.
+    pub fn recovery(&self) -> &Recovery {
+        &self.recovery
+    }
+
+    /// The bus every change is published on, for in-process subscribers.
+    pub fn events(&self) -> EventBus {
+        self.bus.clone()
+    }
+
+    /// A handle that stops [`run`](Self::run) from any thread.
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            wake: Arc::clone(&self.wake.write),
+        }
+    }
+
+    /// Makes SIGTERM and SIGINT shut the server down cleanly. The handler
+    /// only writes a byte to the main loop's wake-up socket. Stays in force
+    /// for the life of the process.
+    pub fn stop_on_signals(&self) -> io::Result<()> {
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            let write = self.wake.write.try_clone()?;
+            signal_hook::low_level::pipe::register(signal, write)?;
+        }
+        Ok(())
+    }
+
+    /// Serves clients until shut down, then cleans up as the
+    /// [module docs](self#shutdown) describe.
+    pub fn run(self) -> Result<(), StartError> {
+        let Self {
+            listener,
+            mut core,
+            rx,
+            tx,
+            bus: _,
+            recovery: _,
+            wake,
+        } = self;
+        let conns = Connections::default();
+        let acceptor = {
+            let conns = conns.clone();
+            thread::Builder::new()
+                .name("baud-accept".into())
+                .spawn(move || accept_loop(listener, &wake.read, &tx, &conns))?
+        };
+
+        while let Ok(msg) = rx.recv() {
+            if core.handle(msg).is_break() {
+                break;
+            }
+        }
+
+        // Calls still queued are dropped with the channel, which wakes their
+        // connection threads.
+        drop(rx);
+        let listener = acceptor
+            .join()
+            .map_err(|_| io::Error::other("the accept thread panicked"))?;
+        conns.close_all();
+        core.shutdown();
+        drop(listener);
+        Ok(())
+    }
+}
+
+/// Stops a running [`Daemon`]. Cheap to clone; any thread may call it.
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    wake: Arc<UnixStream>,
+}
+
+impl ShutdownHandle {
+    /// Asks the daemon to shut down. Returns at once; [`Daemon::run`]
+    /// returns when the shutdown is done.
+    pub fn shutdown(&self) {
+        // Non-blocking: if the socket is full, a wake-up is already pending.
+        let _ = (&*self.wake).write(&[1]);
+    }
+}
+
+/// A socket pair the acceptor polls next to the listener: writing a byte
+/// (from a signal handler or a [`ShutdownHandle`]) stops it.
+struct Wake {
+    read: UnixStream,
+    write: Arc<UnixStream>,
+}
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        write.set_nonblocking(true)?;
+        Ok(Self {
+            read,
+            write: Arc::new(write),
+        })
+    }
+}
+
+/// The open connections, so shutdown can close them and wait for their
+/// threads.
+#[derive(Clone, Default)]
+struct Connections {
+    inner: Arc<Mutex<ConnState>>,
+}
+
+#[derive(Default)]
+struct ConnState {
+    next: u64,
+    open: HashMap<u64, (UnixStream, JoinHandle<()>)>,
+    closing: bool,
+}
+
+impl Connections {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ConnState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Serves `stream` on a new thread.
+    fn spawn(&self, stream: UnixStream, tx: Sender<Msg>) -> io::Result<()> {
+        let mut state = self.lock();
+        if state.closing {
+            return Ok(());
+        }
+        let id = state.next;
+        state.next += 1;
+        let handle = stream.try_clone()?;
+        let this = self.clone();
+        let thread = thread::Builder::new()
+            .name(format!("baud-conn-{id}"))
+            .spawn(move || {
+                conn::serve(stream, &tx);
+                // Forget it unless shutdown has taken it to join.
+                this.lock().open.remove(&id);
+            })?;
+        state.open.insert(id, (handle, thread));
+        Ok(())
+    }
+
+    /// Shuts every connection's socket down, which ends its thread's read,
+    /// and waits for the threads.
+    fn close_all(&self) {
+        let open = {
+            let mut state = self.lock();
+            state.closing = true;
+            std::mem::take(&mut state.open)
+        };
+        for (stream, _) in open.values() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        for (_, (_, thread)) in open {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The acceptor thread: hands each connection that passes the peer check to
+/// its own thread, until the wake-up socket is readable. Returns the
+/// listener, so the socket stays bound (and the lock held) until the main
+/// loop has finished with the state directory.
+fn accept_loop(
+    listener: Listener,
+    wake: &UnixStream,
+    tx: &Sender<Msg>,
+    conns: &Connections,
+) -> Listener {
+    loop {
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                log(format_args!("cannot wait for connections: {e}"));
+                break;
+            }
+        }
+        if !fds[1].revents().is_empty() {
+            break;
+        }
+        if fds[0].revents().is_empty() {
+            continue;
+        }
+        match listener.accept() {
+            Ok(conn) => {
+                let (stream, _peer) = conn.into_parts();
+                // Accepted sockets inherit O_NONBLOCK on macOS and the BSDs.
+                let served = stream
+                    .set_nonblocking(false)
+                    .and_then(|()| conns.spawn(stream, tx.clone()));
+                if let Err(e) = served {
+                    log(format_args!("cannot serve a connection: {e}"));
+                }
+            }
+            Err(AcceptError::Rejected(r)) => log(format_args!("{r}")),
+            Err(AcceptError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(AcceptError::Io(e)) => {
+                // Out of file descriptors, say: don't spin on it.
+                log(format_args!("accept failed: {e}"));
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let _ = tx.send(Msg::Shutdown);
+    listener
+}
+
+/// Logs to stderr, which the service manager collects.
+fn log(args: fmt::Arguments<'_>) {
+    eprintln!("{SERVER_NAME}: {args}");
+}

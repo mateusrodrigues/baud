@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionListResult",
+  "type": "object",
+  "properties": {
+    "sessions": {
+      "description": "Sessions in creation order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SessionInfo"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "sessions"
+  ],
+  "$defs": {
+    "BlockInfo": {
+      "type": "object",
+      "properties": {
+        "area": {
+          "description": "Where the block sits in its window.",
+          "$ref": "#/$defs/CellArea"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "running": {
+          "description": "Whether a program runs in the block. Blocks restored after a server\nrestart are not running.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "area",
+        "running"
+      ]
+    },
+    "CellArea": {
+      "description": "A block's area in whole cells, from its window's top left corner.",
+      "type": "object",
+      "properties": {
+        "col": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "row": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "col",
+        "row",
+        "cols",
+        "rows"
+      ]
+    },
+    "CellSize": {
+      "description": "A size in terminal cells.",
+      "type": "object",
+      "properties": {
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cols",
+        "rows"
+      ]
+    },
+    "SessionInfo": {
+      "type": "object",
+      "properties": {
+        "active_window": {
+          "description": "The window clients show for this session.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "windows": {
+          "description": "Windows in tab order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WindowInfo"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "active_window",
+        "windows"
+      ]
+    },
+    "WindowInfo": {
+      "type": "object",
+      "properties": {
+        "blocks": {
+          "description": "Blocks in reading order (top to bottom, left to right).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlockInfo"
+          }
+        },
+        "focused": {
+          "description": "The block with input focus.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "The window's size, shared by every window of its session.",
+          "$ref": "#/$defs/CellSize"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "size",
+        "focused",
+        "blocks"
+      ]
+    }
+  }
+}

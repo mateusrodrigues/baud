@@ -2,14 +2,21 @@ use std::sync::Barrier;
 use std::thread;
 
 use super::*;
-use crate::model::{Direction, Model};
+use crate::model::{Direction, Model, SizeCause, SizePolicy};
 
 fn title(block: BlockId, n: usize) -> Event {
     Event::TitleChanged {
+        session: PLACE.0,
+        window: PLACE.1,
         block,
         title: format!("t{n}"),
     }
 }
+
+/// The session and window of the blocks in tests that don't care where a
+/// block is.
+static PLACE: std::sync::LazyLock<(SessionId, WindowId)> =
+    std::sync::LazyLock::new(|| (SessionId::new(), WindowId::new()));
 
 fn event(d: Delivery) -> Envelope {
     match d {
@@ -169,24 +176,25 @@ fn filters_by_kind_and_object_together() {
         code: Some(0),
         signal: None,
     };
-    bus.publish(title(block, 0));
-    bus.publish(Event::ProcessExited { block: other, exit });
-    bus.publish(Event::CwdChanged {
+    let (session, window) = *PLACE;
+    let exited = |block| Event::ProcessExited {
+        session,
+        window,
+        block,
+        exit,
+    };
+    let cwd = Event::CwdChanged {
+        session,
+        window,
         block,
         cwd: "/tmp".into(),
-    });
-    bus.publish(Event::ProcessExited { block, exit });
+    };
+    bus.publish(title(block, 0));
+    bus.publish(exited(other));
+    bus.publish(cwd.clone());
+    bus.publish(exited(block));
     let got: Vec<_> = drain(&sub).into_iter().map(|d| event(d).event).collect();
-    assert_eq!(
-        got,
-        [
-            Event::CwdChanged {
-                block,
-                cwd: "/tmp".into()
-            },
-            Event::ProcessExited { block, exit },
-        ]
-    );
+    assert_eq!(got, [cwd, exited(block)]);
 }
 
 #[test]
@@ -439,4 +447,192 @@ fn exit_info_from_status() {
             signal: Some(9)
         }
     );
+}
+
+// ---- Pane events carry their block's session and window (#135) ----
+
+fn exit0() -> ExitInfo {
+    ExitInfo {
+        code: Some(0),
+        signal: None,
+    }
+}
+
+/// Publishes a title change for `block` the way the daemon does: placed in
+/// the block's current session and window.
+fn publish_title(bus: &EventBus, model: &Model, block: BlockId, title: &str) {
+    let e = Event::pane(model, block, PaneChange::Title(title.into())).unwrap();
+    bus.publish(e);
+}
+
+fn titles(sub: &Subscription) -> Vec<String> {
+    drain(sub)
+        .into_iter()
+        .filter_map(|d| match event(d).event {
+            Event::TitleChanged { title, .. } => Some(title),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pane_events_name_the_blocks_session_and_window() {
+    let mut model = Model::<()>::new();
+    let s = model.create_session(None);
+    let e = Event::pane(&model, s.block, PaneChange::Exited(exit0())).unwrap();
+    assert_eq!(
+        e,
+        Event::ProcessExited {
+            session: s.session,
+            window: s.window,
+            block: s.block,
+            exit: exit0(),
+        }
+    );
+    let objects: Vec<ObjectId> = e.objects().collect();
+    assert_eq!(objects, [s.session.into(), s.window.into(), s.block.into()]);
+    for change in [
+        PaneChange::Title("t".into()),
+        PaneChange::Status(Some(StatusState::Working)),
+        PaneChange::Cwd("/tmp".into()),
+    ] {
+        let e = Event::pane(&model, s.block, change).unwrap();
+        assert!(Filter::all().object(s.session).matches(&e), "{e:?}");
+        assert!(Filter::all().object(s.window).matches(&e), "{e:?}");
+    }
+
+    // A block that closed gets no event.
+    let removed = model.close_session(s.session).unwrap();
+    assert_eq!(removed.blocks.len(), 1);
+    assert_eq!(
+        Event::pane(&model, s.block, PaneChange::Title("t".into())),
+        None
+    );
+}
+
+#[test]
+fn a_session_filter_follows_blocks_moving_in_and_out() {
+    let bus = EventBus::new();
+    let mut model = Model::<()>::new();
+    let a = model.create_session(None);
+    let b = model.create_session(None);
+    // A second block in b, which will move to a and back.
+    let mover = model.split(b.block, Direction::Right, None).unwrap();
+    let sub = bus.subscribe(Filter::all().object(a.session));
+
+    publish_title(&bus, &model, a.block, "a's own");
+    publish_title(&bus, &model, mover, "still in b");
+    assert_eq!(titles(&sub), ["a's own"]);
+
+    model.move_block(mover, a.block, Direction::Down).unwrap();
+    publish_title(&bus, &model, mover, "moved into a");
+    assert_eq!(titles(&sub), ["moved into a"]);
+
+    model.move_block(mover, b.block, Direction::Left).unwrap();
+    publish_title(&bus, &model, mover, "back in b");
+    publish_title(&bus, &model, a.block, "a again");
+    assert_eq!(titles(&sub), ["a again"]);
+}
+
+// ---- WindowResized (#134) ----
+
+fn resized(model: &mut Model) -> Vec<Event> {
+    let windows = model.take_resized();
+    Event::windows_resized(model, &windows)
+}
+
+fn resize_event(session: SessionId, window: WindowId, cols: u16, rows: u16) -> Event {
+    Event::WindowResized {
+        session,
+        window,
+        size: Size::new(cols, rows),
+    }
+}
+
+#[test]
+fn window_resized_is_filterable() {
+    let (session, window) = *PLACE;
+    let e = resize_event(session, window, 100, 30);
+    assert_eq!(e.kind(), EventKind::WindowResized);
+    assert!(Filter::all().kind(EventKind::WindowResized).matches(&e));
+    assert!(Filter::all().object(session).matches(&e));
+    assert!(Filter::all().object(window).matches(&e));
+    assert!(!Filter::all().object(BlockId::new()).matches(&e));
+}
+
+#[test]
+fn window_resized_after_a_policy_change() {
+    let mut model = Model::<()>::new();
+    let s = model.create_session(None);
+    let w2 = model.create_window(s.session, None).unwrap().window;
+    assert_eq!(resized(&mut model), []);
+
+    model.set_default_size_policy(SizePolicy::Fixed(Size::new(120, 40)));
+    assert_eq!(
+        resized(&mut model),
+        [
+            resize_event(s.session, s.window, 120, 40),
+            resize_event(s.session, w2, 120, 40),
+        ]
+    );
+    // Same size again: nothing to report.
+    model
+        .set_session_size_policy(s.session, Some(SizePolicy::Fixed(Size::new(120, 40))))
+        .unwrap();
+    assert_eq!(resized(&mut model), []);
+}
+
+#[test]
+fn window_resized_after_a_client_size_report() {
+    let mut model = Model::<()>::new();
+    let s = model.create_session(None);
+    let c = model.connect_client(None);
+    model.attach(c, s.session).unwrap();
+    assert_eq!(resized(&mut model), []);
+
+    model
+        .set_client_size(c, Some(Size::new(132, 43)), SizeCause::User)
+        .unwrap();
+    assert_eq!(
+        resized(&mut model),
+        [resize_event(s.session, s.window, 132, 43)]
+    );
+}
+
+#[test]
+fn window_resized_when_a_detach_hands_the_size_over() {
+    let mut model = Model::<()>::new();
+    let s = model.create_session(None);
+    let desk = model.connect_client(None);
+    let phone = model.connect_client(None);
+    for (c, size) in [(desk, Size::new(200, 60)), (phone, Size::new(50, 20))] {
+        model.attach(c, s.session).unwrap();
+        model
+            .set_client_size(c, Some(size), SizeCause::User)
+            .unwrap();
+    }
+    // The phone acted last, so it has the size.
+    assert_eq!(model.window(s.window).unwrap().size(), Size::new(50, 20));
+    resized(&mut model);
+
+    model.detach(phone).unwrap();
+    assert_eq!(
+        resized(&mut model),
+        [resize_event(s.session, s.window, 200, 60)]
+    );
+}
+
+#[test]
+fn window_resized_skips_closed_windows() {
+    let mut model = Model::<()>::new();
+    let s = model.create_session(None);
+    let gone = model.create_window(s.session, None).unwrap().window;
+    model.set_default_size_policy(SizePolicy::Fixed(Size::new(90, 30)));
+    model.close_window(gone).unwrap();
+    assert_eq!(
+        resized(&mut model),
+        [resize_event(s.session, s.window, 90, 30)]
+    );
+    // Closed between take_resized and building the events.
+    assert_eq!(Event::windows_resized(&model, &[gone]), []);
 }

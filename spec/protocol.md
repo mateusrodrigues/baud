@@ -53,6 +53,17 @@ flow control may rely on per-pane transport streams (see
 - **TODO**: mapping onto WebSocket messages (one frame per message, or a byte
   stream). (#25)
 
+### Local socket framing
+
+Provisional, until #25 decides the framing for single-stream transports.
+
+On the local Unix socket each control plane message is one line: a JSON
+text with no newline inside it (JSON escapes newlines in strings, so compact
+JSON never has one), followed by `\n`. Empty lines are ignored. A line
+longer than 1 MiB is a `parse_error` (with a `null` id), after which the
+server closes the connection. There is no data plane on the local socket
+yet (#25, #26).
+
 ## Connection lifecycle
 
 1. The transport connects and authenticates (or, locally, the server checks

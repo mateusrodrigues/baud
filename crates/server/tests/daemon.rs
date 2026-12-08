@@ -1,0 +1,776 @@
+//! The daemon end to end: a server on a scratch runtime and state
+//! directory, driven over its socket with the control plane, as a client
+//! would. Blocks run `cat` (which waits quietly) or `sh` scripts, so these
+//! need a Unix system with both on `PATH`.
+
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use baud_proto::methods::session::{Closed, SessionCreateResult, SessionListResult};
+use baud_proto::{ErrorCode, PROTOCOL_VERSION};
+use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::events::{Delivery, Event, EventBus, Filter, Subscription};
+use baud_server::listener::{BindError, ListenerConfig, connect};
+use baud_server::model::{Model, Size, SizePolicy};
+use baud_server::persist::{self, JOURNAL_FILE, Store};
+use baud_server::pty::PtyCommand;
+use serde_json::{Value, json};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+// ---- Scratch directories ----
+
+/// A runtime directory and a state directory, removed on drop.
+struct Dirs {
+    root: PathBuf,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "baud-daemon-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        b.create(&root).unwrap();
+        b.create(root.join("run")).unwrap();
+        // The listener works on the resolved path (macOS's temp dir sits
+        // behind a symlink).
+        Self {
+            root: std::fs::canonicalize(root).unwrap(),
+        }
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
+    }
+
+    fn server_state(&self) -> PathBuf {
+        persist::paths::server_dir(&self.state(), "default").unwrap()
+    }
+
+    fn socket(&self) -> PathBuf {
+        ListenerConfig::new(self.runtime()).socket_path()
+    }
+
+    fn config(&self) -> DaemonConfig {
+        let mut config = DaemonConfig::named("default", self.runtime(), &self.state()).unwrap();
+        config.command = PtyCommand::new("cat");
+        config
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+// ---- A running server ----
+
+struct Server {
+    shutdown: ShutdownHandle,
+    events: EventBus,
+    thread: Option<JoinHandle<Result<(), StartError>>>,
+}
+
+impl Server {
+    fn start(config: DaemonConfig) -> Self {
+        let daemon = Daemon::start(config).unwrap();
+        let shutdown = daemon.shutdown_handle();
+        let events = daemon.events();
+        let thread = thread::spawn(move || daemon.run());
+        Self {
+            shutdown,
+            events,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(mut self) {
+        self.shutdown.shutdown();
+        self.thread.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.shutdown.shutdown();
+            let _ = t.join();
+        }
+    }
+}
+
+// ---- A client ----
+
+struct Client {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+    next_id: i64,
+}
+
+impl Client {
+    fn connect(path: &Path) -> Self {
+        let stream = connect(path).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        Self {
+            writer: stream.try_clone().unwrap(),
+            reader: BufReader::new(stream),
+            next_id: 1,
+        }
+    }
+
+    /// Connects and does the handshake.
+    fn hello(path: &Path) -> Self {
+        let mut c = Self::connect(path);
+        let r = c.call(
+            "server.hello",
+            hello_params(PROTOCOL_VERSION, PROTOCOL_VERSION),
+        );
+        assert_eq!(r["result"]["protocol"], json!(PROTOCOL_VERSION), "{r}");
+        assert_eq!(r["result"]["server"]["name"], "baud-server");
+        c
+    }
+
+    fn send_line(&mut self, line: &str) {
+        self.writer.write_all(line.as_bytes()).unwrap();
+        self.writer.write_all(b"\n").unwrap();
+    }
+
+    /// The next message from the server, or `None` at EOF.
+    fn read(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).unwrap() == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
+    /// Sends a request and returns the whole response.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send_line(&req.to_string());
+        let r = self.read().expect("a response");
+        assert_eq!(r["id"], json!(id), "{r}");
+        r
+    }
+
+    /// Calls a method that must succeed and returns its result.
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        let r = self.call(method, params);
+        assert!(r.get("error").is_none(), "{method} failed: {r}");
+        r["result"].clone()
+    }
+
+    /// Calls a method that must fail and returns its error code.
+    fn err(&mut self, method: &str, params: Value) -> i64 {
+        let r = self.call(method, params);
+        r["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{method} should fail: {r}"))
+    }
+
+    fn list(&mut self) -> SessionListResult {
+        serde_json::from_value(self.ok("session.list", json!({}))).unwrap()
+    }
+}
+
+fn hello_params(min: u32, max: u32) -> Value {
+    json!({"protocol": {"min": min, "max": max},
+           "client": {"name": "baud-test", "version": "0"}})
+}
+
+fn code(c: ErrorCode) -> i64 {
+    c.code().into()
+}
+
+// ---- Events ----
+
+/// Waits for the next event matching `pred`, skipping others.
+fn wait_for(sub: &Subscription, what: &str, mut pred: impl FnMut(&Event) -> bool) -> Event {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match sub.recv_timeout(left) {
+            Ok(Delivery::Event(e)) if pred(&e.event) => return e.event,
+            Ok(_) => {}
+            Err(e) => panic!("no {what} event: {e}"),
+        }
+    }
+}
+
+fn drain(sub: &Subscription) -> Vec<Event> {
+    std::iter::from_fn(|| sub.try_recv().ok())
+        .filter_map(|d| match d {
+            Delivery::Event(e) => Some(e.event),
+            Delivery::Lagged { .. } => None,
+        })
+        .collect()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---- Tests ----
+
+#[test]
+fn creates_lists_and_closes_a_session() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let events = server.events.subscribe(Filter::all());
+    let journal = dirs.server_state().join(JOURNAL_FILE);
+    let journal_len = || std::fs::metadata(&journal).unwrap().len();
+    let empty_journal = journal_len();
+
+    let mut c = Client::hello(&dirs.socket());
+    let methods = c.ok("api.list", json!({}));
+    let names: Vec<&str> = methods["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    for m in ["session.create", "session.list", "session.close"] {
+        assert!(names.contains(&m), "{names:?}");
+    }
+    let described = c.ok("api.describe", json!({"method": "session.create"}));
+    assert_eq!(described["name"], "session.create");
+
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"label": "work"}))).unwrap();
+    assert!(new.session.starts_with("session:"), "{new:?}");
+    // Durable before the answer came back.
+    assert!(journal_len() > empty_journal);
+
+    let list = c.list();
+    assert_eq!(list.sessions.len(), 1);
+    let s = &list.sessions[0];
+    assert_eq!(
+        (s.id.as_str(), s.label.as_deref()),
+        (&*new.session, Some("work"))
+    );
+    assert_eq!(s.active_window, new.window);
+    assert_eq!(s.windows.len(), 1);
+    let w = &s.windows[0];
+    assert_eq!((w.size.cols, w.size.rows), (80, 24));
+    assert_eq!(w.focused, new.block);
+    assert_eq!(w.blocks.len(), 1);
+    let b = &w.blocks[0];
+    assert_eq!(b.id, new.block);
+    assert!(b.running);
+    assert_eq!(
+        (b.area.col, b.area.row, b.area.cols, b.area.rows),
+        (0, 0, 80, 24)
+    );
+
+    // Close it by label.
+    let closed: Closed =
+        serde_json::from_value(c.ok("session.close", json!({"session": "work"}))).unwrap();
+    assert_eq!(closed.sessions, std::slice::from_ref(&new.session));
+    assert_eq!(closed.windows, std::slice::from_ref(&new.window));
+    assert_eq!(closed.blocks, std::slice::from_ref(&new.block));
+    assert!(c.list().sessions.is_empty());
+
+    drop(c);
+    let mut seen = Vec::new();
+    wait_for(&events, "ClientDisconnected", |e| {
+        seen.push(format!("{:?}", e.kind()));
+        matches!(e, Event::ClientDisconnected { .. })
+    });
+    server.stop();
+    assert_eq!(drain(&events), []);
+
+    let kinds = seen;
+    assert_eq!(
+        kinds,
+        [
+            "ClientConnected",
+            "SessionCreated",
+            "WindowCreated",
+            "BlockCreated",
+            "BlockClosed",
+            "WindowClosed",
+            "SessionClosed",
+            "ClientDisconnected",
+        ]
+    );
+
+    // The journal holds both changes, and replays to an empty model.
+    let (store, model) =
+        Store::open::<()>(dirs.server_state(), persist::Options::default()).unwrap();
+    assert!(!store.recovery().created);
+    assert!(
+        store.recovery().records_replayed >= 2,
+        "{:?}",
+        store.recovery()
+    );
+    assert_eq!(model.sessions().count(), 0);
+}
+
+#[test]
+fn handshake_comes_first() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::connect(&dirs.socket());
+
+    assert_eq!(
+        c.err("session.list", json!({})),
+        code(ErrorCode::HandshakeRequired)
+    );
+    assert_eq!(
+        c.err("no.such", json!({})),
+        code(ErrorCode::HandshakeRequired)
+    );
+    // Notifications before the handshake are ignored: the next thing read
+    // is the answer to the request after it.
+    c.send_line(r#"{"jsonrpc": "2.0", "method": "api.list"}"#);
+    assert_eq!(
+        c.err("server.hello", json!({"protocol": {"min": 0}})),
+        code(ErrorCode::InvalidParams)
+    );
+    c.ok("server.hello", hello_params(0, 5));
+    assert_eq!(
+        c.err("server.hello", hello_params(0, 0)),
+        code(ErrorCode::InvalidRequest)
+    );
+    c.ok("session.list", json!({}));
+}
+
+#[test]
+fn unsupported_version_closes_the_connection() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::connect(&dirs.socket());
+    let r = c.call(
+        "server.hello",
+        hello_params(PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 3),
+    );
+    assert_eq!(
+        r["error"]["code"],
+        json!(code(ErrorCode::UnsupportedVersion))
+    );
+    assert_eq!(
+        r["error"]["data"]["supported"],
+        json!({"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION})
+    );
+    assert_eq!(c.read(), None);
+}
+
+#[test]
+fn bad_messages_get_spec_errors() {
+    let dirs = Dirs::new();
+    let mut config = dirs.config();
+    // A window just big enough for one split side by side.
+    config.size_policy = SizePolicy::Fixed(Size::new(4, 2));
+    let _server = Server::start(config);
+    let mut c = Client::hello(&dirs.socket());
+
+    c.send_line("{not json");
+    let r = c.read().unwrap();
+    assert_eq!(r["error"]["code"], json!(code(ErrorCode::ParseError)));
+    assert_eq!(r["id"], Value::Null);
+
+    c.send_line(r#"{"jsonrpc": "2.0", "id": 9, "method": 5}"#);
+    let r = c.read().unwrap();
+    assert_eq!(r["error"]["code"], json!(code(ErrorCode::InvalidRequest)));
+
+    assert_eq!(
+        c.err("session.nope", json!({})),
+        code(ErrorCode::MethodNotFound)
+    );
+    assert_eq!(
+        c.err("session.list", json!({"extra": 1})),
+        code(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        c.err("session.create", json!({"label": "no spaces"})),
+        code(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        c.err("session.create", json!({"command": []})),
+        code(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        c.err("api.describe", json!({"method": "no.such"})),
+        code(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        c.err("session.close", json!({"session": "nothing"})),
+        code(ErrorCode::NotFound)
+    );
+
+    // Two sessions with one label: ambiguous.
+    for _ in 0..2 {
+        c.ok("session.create", json!({"label": "twin"}));
+    }
+    assert_eq!(
+        c.err("session.close", json!({"session": "twin"})),
+        code(ErrorCode::Ambiguous)
+    );
+
+    // A program that can't start fails the call and leaves nothing behind.
+    let before = c.list();
+    assert_eq!(
+        c.err(
+            "session.create",
+            json!({"command": ["/nonexistent/baud-test-program"]})
+        ),
+        code(ErrorCode::InternalError)
+    );
+    assert_eq!(c.list(), before);
+
+    // 4x2 cells: one split side by side fits, a second doesn't.
+    let block = before.sessions[0].windows[0].blocks[0].id.clone();
+    let half = c.ok(
+        "session.new_split",
+        json!({"block": block, "direction": "right"}),
+    );
+    assert_eq!(
+        c.err(
+            "session.new_split",
+            json!({"block": half["block"], "direction": "right"})
+        ),
+        code(ErrorCode::NoSpace)
+    );
+    // No divider above a block that fills its window's height.
+    assert_eq!(
+        c.err(
+            "session.resize_block",
+            json!({"block": block, "direction": "up", "delta": 0.1})
+        ),
+        code(ErrorCode::InvalidParams)
+    );
+}
+
+#[test]
+fn windows_splits_resizes_and_closes() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let events = server.events.subscribe(Filter::all());
+    let mut c = Client::hello(&dirs.socket());
+
+    let s: SessionCreateResult = serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let w2 = c.ok(
+        "session.new_window",
+        json!({"session": s.session, "label": "logs"}),
+    );
+    let right = c.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right", "label": "side"}),
+    )["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let list = c.list();
+    let session = &list.sessions[0];
+    // A new window becomes active; a split doesn't change that.
+    assert_eq!(session.active_window, w2["window"].as_str().unwrap());
+    let first = &session.windows[0];
+    assert_eq!(first.focused, right);
+    let areas: Vec<_> = first
+        .blocks
+        .iter()
+        .map(|b| (b.id.as_str(), b.area.col, b.area.cols, b.running))
+        .collect();
+    assert_eq!(
+        areas,
+        [(&*s.block, 0, 40, true), (right.as_str(), 40, 40, true)]
+    );
+    assert_eq!(session.windows[1].label.as_deref(), Some("logs"));
+
+    let r = c.ok(
+        "session.resize_block",
+        json!({"block": "side", "direction": "left", "delta": 0.25}),
+    );
+    assert_eq!(r["ratio"], json!(0.25));
+    let cols: Vec<u16> = c.list().sessions[0].windows[0]
+        .blocks
+        .iter()
+        .map(|b| b.area.cols)
+        .collect();
+    assert_eq!(cols, [20, 60]);
+
+    // Closing the window's other block leaves the split block alone in it;
+    // closing that closes the window but not the session.
+    let closed: Closed =
+        serde_json::from_value(c.ok("session.close_block", json!({"block": s.block}))).unwrap();
+    assert_eq!(closed.blocks, std::slice::from_ref(&s.block));
+    assert!(closed.windows.is_empty());
+    let closed: Closed =
+        serde_json::from_value(c.ok("session.close_block", json!({"block": right}))).unwrap();
+    assert_eq!(closed.windows, std::slice::from_ref(&s.window));
+    assert!(closed.sessions.is_empty());
+    assert_eq!(c.list().sessions[0].windows.len(), 1);
+
+    let created: Vec<Event> = drain(&events)
+        .into_iter()
+        .filter(|e| matches!(e, Event::BlockCreated { .. } | Event::WindowCreated { .. }))
+        .collect();
+    assert_eq!(created.len(), 5, "{created:?}");
+}
+
+#[test]
+fn a_programs_exit_flows_back_to_the_model_and_the_bus() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let events = server.events.subscribe(Filter::all());
+    let mut c = Client::hello(&dirs.socket());
+
+    // The block's program sets a title (after a moment, so the session
+    // filter below is in place), then waits for input that never comes.
+    let script = r"sleep 0.3; printf '\033]2;busy\007'; read line; exit 3";
+    let s: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let ids = |e: &Event| match *e {
+        Event::TitleChanged {
+            session,
+            window,
+            block,
+            ..
+        }
+        | Event::ProcessExited {
+            session,
+            window,
+            block,
+            ..
+        } => Some((session.to_string(), window.to_string(), block.to_string())),
+        _ => None,
+    };
+    let here = Some((s.session.clone(), s.window.clone(), s.block.clone()));
+    // A session filter sees the block's pane events.
+    let by_session = server.events.subscribe(Filter::all().object(
+        baud_server::model::ObjectId::SessionId(s.session.parse().unwrap()),
+    ));
+
+    let title = wait_for(&events, "title", |e| {
+        matches!(e, Event::TitleChanged { .. })
+    });
+    assert!(
+        matches!(&title, Event::TitleChanged { title, .. } if title == "busy"),
+        "{title:?}"
+    );
+    assert_eq!(ids(&title), here);
+    assert!(c.list().sessions[0].windows[0].blocks[0].running);
+
+    // A program that exits on its own closes its block, window and session.
+    let s2: SessionCreateResult = serde_json::from_value(c.ok(
+        "session.create",
+        json!({"command": ["sh", "-c", "sleep 0.2; exit 3"]}),
+    ))
+    .unwrap();
+    let exited = wait_for(
+        &events,
+        "exit",
+        |e| matches!(e, Event::ProcessExited { block, .. } if block.to_string() == s2.block),
+    );
+    let Event::ProcessExited { exit, .. } = exited else {
+        unreachable!()
+    };
+    assert_eq!((exit.code, exit.signal), (Some(3), None));
+    assert_eq!(
+        ids(&exited),
+        Some((s2.session.clone(), s2.window.clone(), s2.block.clone()))
+    );
+    for kind in ["BlockClosed", "WindowClosed", "SessionClosed"] {
+        let e = wait_for(&events, kind, |_| true);
+        assert_eq!(format!("{:?}", e.kind()), kind, "{e:?}");
+    }
+    // The exited session is gone; the other remains.
+    let left: Vec<String> = c.list().sessions.into_iter().map(|s| s.id).collect();
+    assert_eq!(left, std::slice::from_ref(&s.session));
+
+    // Nothing from the other session reached the session filter.
+    let seen = drain(&by_session);
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::TitleChanged { .. })),
+        "{seen:?}"
+    );
+    for e in seen {
+        assert!(
+            e.objects().any(|o| o.to_string() == s.session),
+            "{e:?} doesn't name {}",
+            s.session
+        );
+    }
+}
+
+#[test]
+fn restart_recovers_the_layout_without_processes() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let s: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"label": "keep"}))).unwrap();
+    c.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "down"}),
+    );
+    c.ok(
+        "session.resize_block",
+        json!({"block": s.block, "direction": "down", "delta": 0.25}),
+    );
+    let before = c.list();
+    drop(c);
+    server.stop();
+    // Stopping removed the socket.
+    assert!(!dirs.socket().exists());
+
+    let daemon = Daemon::start(dirs.config()).unwrap();
+    assert!(!daemon.recovery().created);
+    let server = {
+        let shutdown = daemon.shutdown_handle();
+        let events = daemon.events();
+        Server {
+            shutdown,
+            events,
+            thread: Some(thread::spawn(move || daemon.run())),
+        }
+    };
+    let mut c = Client::hello(&dirs.socket());
+    let after = c.list();
+
+    // Same objects, same layout; nothing running.
+    let mut expected = before.clone();
+    for b in expected.sessions[0].windows[0].blocks.iter_mut() {
+        b.running = false;
+    }
+    assert_eq!(after, expected);
+
+    // A restored block can be split, and its new half runs.
+    let new = c.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right"}),
+    );
+    let list = c.list();
+    let running: Vec<(String, bool)> = list.sessions[0].windows[0]
+        .blocks
+        .iter()
+        .map(|b| (b.id.clone(), b.running))
+        .collect();
+    assert!(running.contains(&(new["block"].as_str().unwrap().to_owned(), true)));
+    assert_eq!(running.iter().filter(|(_, r)| *r).count(), 1);
+
+    c.ok("session.close", json!({"session": "keep"}));
+    drop(c);
+    server.stop();
+
+    // A model with no handles reads the same state.
+    let (_, model) = Store::open::<()>(dirs.server_state(), persist::Options::default()).unwrap();
+    let model: Model = model;
+    assert_eq!(model.sessions().count(), 0);
+}
+
+#[test]
+fn a_second_server_is_refused_before_touching_state() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    c.ok("session.create", json!({}));
+    let journal = dirs.server_state().join(JOURNAL_FILE);
+    let before = std::fs::read(&journal).unwrap();
+
+    match Daemon::start(dirs.config()) {
+        Err(StartError::Bind(BindError::AlreadyRunning { .. })) => {}
+        other => panic!("expected AlreadyRunning, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    // The first server still answers.
+    assert_eq!(c.list().sessions.len(), 1);
+}
+
+#[test]
+fn shutdown_ends_open_connections() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let mut idle = Client::hello(&dirs.socket());
+    let mut fresh = Client::connect(&dirs.socket());
+    // Make sure the server has picked up the second connection.
+    fresh.ok("server.hello", hello_params(0, 0));
+    server.stop();
+    assert_eq!(idle.read(), None);
+    assert_eq!(fresh.read(), None);
+    assert!(!dirs.socket().exists());
+}
+
+#[test]
+fn the_binary_serves_until_sigterm() {
+    let dirs = Dirs::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baud-server"))
+        .arg("--runtime-dir")
+        .arg(dirs.runtime())
+        .arg("--state-dir")
+        .arg(dirs.state())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the socket", || dirs.socket().exists());
+    let mut c = Client::hello(&dirs.socket());
+    c.ok("session.list", json!({}));
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    let out = wait_with_timeout(&mut child);
+    assert!(out.success(), "exit status {out:?}");
+    assert_eq!(c.read(), None);
+    assert!(!dirs.socket().exists());
+    assert!(dirs.server_state().join(JOURNAL_FILE).exists());
+}
+
+#[test]
+fn the_binary_rejects_bad_arguments() {
+    let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
+        .arg("--bogus")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("baud-server "));
+}
+
+fn wait_with_timeout(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("baud-server didn't stop");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}

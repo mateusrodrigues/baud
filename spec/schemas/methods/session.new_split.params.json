@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NewSplitParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Target: the block to split.",
+      "type": "string"
+    },
+    "command": {
+      "description": "The program to run in the new block. Default: the user's login\nshell.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "direction": {
+      "description": "Which side of it the new block goes on.",
+      "$ref": "#/$defs/Direction"
+    },
+    "label": {
+      "description": "The new block's label (same rules as a session's).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "direction"
+  ],
+  "$defs": {
+    "Direction": {
+      "description": "A direction on screen, for splitting and resizing.",
+      "type": "string",
+      "enum": [
+        "left",
+        "right",
+        "up",
+        "down"
+      ]
+    }
+  }
+}
