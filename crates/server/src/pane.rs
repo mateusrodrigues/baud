@@ -50,6 +50,10 @@
 //!   when it sees an OSC, the terminal has processed exactly the output up
 //!   to and including it. The OSC 7501 and 7577 handlers and the event bus
 //!   build on this hook.
+//! - **Output tap**: [`Pane::spawn_with_output`] also takes an
+//!   [`OutputSink`] that receives every chunk of output, on the pane thread,
+//!   in order, right after the terminal has been fed it. The data plane
+//!   forwards output to clients from there.
 //!
 //! The pane outlives its program: after [`PaneEvent::Exited`] the screen can
 //! still be read until the [`Pane`] is dropped. Dropping it kills the program
@@ -191,6 +195,12 @@ pub struct PaneScrollback {
 /// instead). Forwarding to a channel is the intended use.
 pub type EventSink = Box<dyn FnMut(PaneEvent) + Send>;
 
+/// Receives a pane's raw output on the pane thread: every chunk, in order,
+/// once the terminal has been fed it (so OSC events from a chunk come before
+/// the chunk). The same rules as for an [`EventSink`] apply: it must not
+/// block, and must not call the pane's own methods.
+pub type OutputSink = Box<dyn FnMut(Vec<u8>) + Send>;
+
 /// A job the pane thread runs against its state.
 type Job = Box<dyn FnOnce(&mut PaneState) + Send>;
 
@@ -229,6 +239,27 @@ impl Pane {
         config: PaneConfig,
         events: impl FnMut(PaneEvent) + Send + 'static,
     ) -> io::Result<Pane> {
+        Self::start(cmd, config, Box::new(events), None)
+    }
+
+    /// Like [`spawn`](Self::spawn), and `output` receives every chunk of the
+    /// program's output after the terminal has been fed it; see
+    /// [`OutputSink`].
+    pub fn spawn_with_output(
+        cmd: &PtyCommand,
+        config: PaneConfig,
+        events: impl FnMut(PaneEvent) + Send + 'static,
+        output: impl FnMut(Vec<u8>) + Send + 'static,
+    ) -> io::Result<Pane> {
+        Self::start(cmd, config, Box::new(events), Some(Box::new(output)))
+    }
+
+    fn start(
+        cmd: &PtyCommand,
+        config: PaneConfig,
+        events: EventSink,
+        output_sink: Option<OutputSink>,
+    ) -> io::Result<Pane> {
         let size = cmd.initial_size();
         check_size(size)?;
         // Any early return below drops `pty`, which kills the child, and
@@ -262,11 +293,12 @@ impl Pane {
         }
 
         let replies = Arc::clone(&input);
-        let events: EventSink = Box::new(events);
         let thread = thread::Builder::new()
             .name(format!("pane-{pid}"))
             .spawn(move || {
-                PaneState::new(pty, output, size, config, events, replies, pending).run(rx)
+                PaneState::new(pty, output, size, config, events, replies, pending)
+                    .with_output_sink(output_sink)
+                    .run(rx)
             })?;
 
         std::mem::forget(input_guard);
@@ -294,6 +326,13 @@ impl Pane {
     /// (nothing holds its other side open).
     pub fn write(&self, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
         self.input.push(bytes.into(), INPUT_QUEUE_LIMIT)
+    }
+
+    /// A handle that queues input like [`write`](Self::write), for threads
+    /// that don't hold the pane. It doesn't keep the pane alive: once the
+    /// pane is dropped, its writes fail with [`io::ErrorKind::BrokenPipe`].
+    pub fn input(&self) -> PaneInput {
+        PaneInput(Arc::clone(&self.input))
     }
 
     /// Resizes the PTY (the program gets SIGWINCH) and the terminal together.
@@ -385,6 +424,23 @@ impl Pane {
         self.thread
             .as_ref()
             .is_some_and(|t| t.thread().id() == thread::current().id())
+    }
+}
+
+/// Queues input for a pane's program; see [`Pane::input`]. Cheap to clone.
+#[derive(Clone)]
+pub struct PaneInput(Arc<InputQueue>);
+
+impl PaneInput {
+    /// The same as [`Pane::write`].
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
+        self.0.push(bytes.into(), INPUT_QUEUE_LIMIT)
+    }
+}
+
+impl fmt::Debug for PaneInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaneInput").finish_non_exhaustive()
     }
 }
 
@@ -550,6 +606,8 @@ struct PaneState {
     /// When output last arrived.
     last_output: Instant,
     exit_reported: bool,
+    /// Receives each chunk of output after the terminal, if set.
+    output_sink: Option<OutputSink>,
 }
 
 impl PaneState {
@@ -594,7 +652,13 @@ impl PaneState {
             exit: None,
             last_output: Instant::now(),
             exit_reported: false,
+            output_sink: None,
         }
+    }
+
+    fn with_output_sink(mut self, sink: Option<OutputSink>) -> Self {
+        self.output_sink = sink;
+        self
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
@@ -643,6 +707,9 @@ impl PaneState {
                 // with theirs, so no later wakeup will report it.
                 if self.output.is_eof() {
                     self.eof = true;
+                }
+                if let Some(sink) = &mut self.output_sink {
+                    sink(bytes);
                 }
                 true
             }

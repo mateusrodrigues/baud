@@ -3,22 +3,25 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
+use baud_proto::frame::PaneHandle;
 use baud_proto::methods::session as proto;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::data::{Outbox, Tap};
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
 use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
     Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
 };
-use crate::pane::{Pane, PaneConfig, PaneEvent};
+use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
 
@@ -36,6 +39,13 @@ pub(super) enum Msg {
     },
     /// A connection closed.
     Disconnect(ClientId),
+    /// A connection asks for a block's output, to go to `outbox` as `pane`.
+    Subscribe {
+        target: String,
+        outbox: Arc<Outbox>,
+        pane: PaneHandle,
+        reply: SyncSender<Result<Subscribed, ErrorObject>>,
+    },
     /// A pane reported something. `key` names the pane, not the block: a
     /// pane starts before its block exists.
     Pane { key: u64, report: PaneReport },
@@ -54,6 +64,16 @@ pub(super) enum Call {
     CloseBlock(proto::CloseBlockParams),
 }
 
+/// A block a connection now streams: what the connection needs to forward
+/// input to it and to stop streaming it, without the main loop.
+pub(super) struct Subscribed {
+    pub(super) block: BlockId,
+    /// The output offset the stream starts at.
+    pub(super) offset: u64,
+    pub(super) tap: Arc<Tap>,
+    pub(super) input: PaneInput,
+}
+
 /// A call's result as JSON, or the error to answer with.
 pub(super) type CallResult = Result<Value, ErrorObject>;
 
@@ -68,6 +88,8 @@ pub(super) enum PaneReport {
 pub(super) struct LivePane {
     pane: Pane,
     key: u64,
+    /// Hands the pane's output to subscribed connections.
+    tap: Arc<Tap>,
     /// The size the pane was last given, in cells.
     size: Size,
     title: Option<String>,
@@ -125,6 +147,14 @@ impl Core {
                 let _ = reply.send(client);
             }
             Msg::Disconnect(client) => self.disconnect(client),
+            Msg::Subscribe {
+                target,
+                outbox,
+                pane,
+                reply,
+            } => {
+                let _ = reply.send(self.subscribe(&target, &outbox, pane));
+            }
             Msg::Pane { key, report } => self.pane_report(key, report),
             Msg::Shutdown => return ControlFlow::Break(()),
         }
@@ -333,6 +363,29 @@ impl Core {
         json(&result)
     }
 
+    fn subscribe(
+        &self,
+        target: &str,
+        outbox: &Arc<Outbox>,
+        pane: PaneHandle,
+    ) -> Result<Subscribed, ErrorObject> {
+        let block = self.resolve_block(target)?;
+        let not_running = || invalid_params(format!("{block} has no running program"));
+        let live = self
+            .model
+            .block(block)
+            .and_then(|b| b.terminal())
+            .ok_or_else(not_running)?;
+        // Taps close on the main loop, so this one is still open.
+        let offset = live.tap.subscribe(outbox, pane).ok_or_else(not_running)?;
+        Ok(Subscribed {
+            block,
+            offset,
+            tap: Arc::clone(&live.tap),
+            input: live.pane.input(),
+        })
+    }
+
     fn disconnect(&mut self, client: ClientId) {
         let Ok(c) = self.model.disconnect_client(client) else {
             return;
@@ -440,7 +493,12 @@ impl Core {
         // A program that sets the same title over and over (every prompt,
         // say) shouldn't queue a message each time.
         let mut last_title = None;
-        let pane = Pane::spawn(&cmd, self.pane_config, move |event| {
+        let tap = Tap::new();
+        let output = {
+            let tap = Arc::clone(&tap);
+            move |bytes| tap.output(bytes)
+        };
+        let events = move |event: PaneEvent| {
             let Some(report) = report(&event) else {
                 return;
             };
@@ -452,16 +510,18 @@ impl Core {
             }
             // The main loop may be gone at shutdown; nothing to do then.
             let _ = tx.send(Msg::Pane { key, report });
-        })
-        .map_err(|e| {
-            ErrorObject::new(
-                ErrorCode::InternalError,
-                format!("cannot start the program: {e}"),
-            )
-        })?;
+        };
+        let pane =
+            Pane::spawn_with_output(&cmd, self.pane_config, events, output).map_err(|e| {
+                ErrorObject::new(
+                    ErrorCode::InternalError,
+                    format!("cannot start the program: {e}"),
+                )
+            })?;
         Ok(LivePane {
             pane,
             key,
+            tap,
             size,
             title: None,
         })
@@ -490,6 +550,9 @@ impl Core {
         self.reapers.retain(|r| !r.is_finished());
         for live in panes {
             self.blocks.remove(&live.key);
+            // Subscribers get the rest of the output and a closed frame;
+            // whatever the program prints while it is killed isn't sent.
+            live.tap.close();
             let reaper = thread::Builder::new()
                 .name("baud-reap".into())
                 .spawn(move || drop(live));
