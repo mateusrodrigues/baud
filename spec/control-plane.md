@@ -168,6 +168,7 @@ code `baud-proto` defines.
 
 - **TODO**: whether `data` carries the name, so clients can show it without a
   code table. (#24)
+
 The `baud` CLI turns these into its exit status: `not_found` and
 `ambiguous` exit 3 (target not found or ambiguous), `invalid_params` and
 `method_not_found` exit 2 (bad usage), and every other code exits 1

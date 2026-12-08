@@ -5,8 +5,9 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -452,6 +453,49 @@ fn unreachable_server() {
     ok(&dirs, &["--server", "other", "api", "list"]);
 }
 
+/// A fake server on the default socket that answers `server.hello` with
+/// `error`, then hangs up.
+fn refuse_hello(dirs: &Dirs, error: Value) -> JoinHandle<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(dirs.runtime().join("baud")).unwrap();
+    let listener = UnixListener::bind(dirs.runtime().join("baud/default.sock")).unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "server.hello");
+        let reply = json!({"jsonrpc": "2.0", "id": hello["id"], "error": error});
+        (&stream)
+            .write_all(format!("{reply}\n").as_bytes())
+            .unwrap();
+    })
+}
+
+#[test]
+fn handshake_errors() {
+    // No version in common: the server is there but can't be used, 1.
+    let dirs = Dirs::new();
+    let server = refuse_hello(
+        &dirs,
+        json!({"code": -32001, "message": "Unsupported protocol version",
+               "data": {"supported": {"min": 7, "max": 9}}}),
+    );
+    let e = fails(&dirs, 1, &["api", "list"]);
+    assert_eq!(e["name"], "unsupported_version");
+    assert_eq!(e["data"], json!({"supported": {"min": 7, "max": 9}}));
+    server.join().unwrap();
+
+    // Any other failed handshake (a server shutting down, say): 4.
+    let dirs = Dirs::new();
+    let server = refuse_hello(&dirs, json!({"code": -32603, "message": "shutting down"}));
+    let e = fails(&dirs, 4, &["api", "list"]);
+    assert_eq!(e["name"], "unreachable");
+    assert!(str_of(&e["message"]).contains("handshake failed"), "{e}");
+    server.join().unwrap();
+}
+
 #[test]
 fn runtime_dir_from_the_environment() {
     let dirs = Dirs::new();
@@ -481,6 +525,26 @@ fn usage_errors() {
     assert!(r.stderr.contains("--direction"), "{}", r.stderr);
     let r = run(&dirs, &[]);
     assert_eq!(r.code, 2);
+    for args in [&["--json"][..], &["--json", "session"]] {
+        let e = run(&dirs, args).json_error(2);
+        assert!(
+            str_of(&e["message"]).contains("subcommand"),
+            "{args:?}: {e}"
+        );
+    }
+    // Not a finite number, caught before connecting (which would be 4).
+    for delta in ["NaN", "inf", "x"] {
+        let args = [
+            "session",
+            "resize-block",
+            "1",
+            "-d",
+            "left",
+            "--delta",
+            delta,
+        ];
+        assert_eq!(fails(&dirs, 2, &args)["name"], "usage", "{delta}");
+    }
 
     // Caught before connecting (no server runs here, which would be 4).
     let e = fails(&dirs, 2, &["--server", "../x", "api", "list"]);

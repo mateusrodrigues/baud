@@ -27,8 +27,8 @@ pub struct Client {
 impl Client {
     /// Connects to the socket at `path` and does the handshake. Anything
     /// that goes wrong before the handshake succeeds counts as an
-    /// unreachable server, except a server that answers but shares no
-    /// protocol version with this build.
+    /// unreachable server, except a server that answers `unsupported_version`
+    /// (it shares no protocol version with this build).
     pub fn connect(path: &Path) -> Result<(Self, HelloResult), Failure> {
         let unreachable = |e: io::Error| {
             Failure::Unreachable(match e.kind() {
@@ -55,13 +55,23 @@ impl Client {
         };
         let hello = match client.call::<Hello>(&params) {
             Ok(r) => r,
-            Err(Failure::Failed(m)) => {
+            // The server is there and works, but can't be used by this
+            // build: restarting it won't help, so this isn't "unreachable".
+            Err(
+                e @ Failure::Rpc(ErrorObject {
+                    code: ErrorCode::UnsupportedVersion,
+                    ..
+                }),
+            ) => return Err(e),
+            // Anything else (a broken connection, a server shutting down
+            // and answering internal_error, a peer that doesn't speak the
+            // handshake) means no usable server.
+            Err(e) => {
                 return Err(Failure::Unreachable(format!(
-                    "{}: handshake failed: {m}",
+                    "{}: handshake failed: {e}",
                     path.display()
                 )));
             }
-            Err(e) => return Err(e),
         };
         Ok((client, hello))
     }

@@ -42,6 +42,7 @@ mod cli {
         SessionCreate, SessionCreateParams, SessionList,
     };
     use baud_proto::methods::{ApiDescribe, ApiDescribeParams, ApiList, NoParams};
+    use clap::error::ErrorKind;
     use clap::{Args, Parser, Subcommand, ValueEnum};
     use serde::Serialize;
     use serde_json::Value;
@@ -161,7 +162,7 @@ With --json, a result is one line of JSON on stdout, shaped as
             direction: Side,
             /// How far, as a fraction of the split: 0.1 grows the block,
             /// -0.1 shrinks it
-            #[arg(long, allow_negative_numbers = true)]
+            #[arg(long, allow_negative_numbers = true, value_parser = finite)]
             delta: f64,
         },
         /// Close a block and stop its program
@@ -207,13 +208,30 @@ With --json, a result is one line of JSON on stdout, shaped as
         }
     }
 
+    /// Parses a finite number, so `--delta NaN` is a usage error caught
+    /// before connecting.
+    fn finite(s: &str) -> Result<f64, String> {
+        match s.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(v),
+            Ok(_) => Err("must be a finite number".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn main() -> ExitCode {
         let cli = match Cli::try_parse() {
             Ok(cli) => cli,
             Err(e) => {
                 // --help and --version land here too, on stdout with 0.
                 if e.use_stderr() && json_requested() {
-                    let message = first_line(&e.to_string()).to_owned();
+                    // For a missing subcommand clap's text is the help, whose
+                    // first line is the command's description.
+                    let message = if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    {
+                        "a subcommand is missing (see --help)".to_owned()
+                    } else {
+                        first_line(&e.to_string()).to_owned()
+                    };
                     print_error(&Failure::Usage(message), true);
                     return ExitCode::from(EXIT_USAGE);
                 }
@@ -365,11 +383,6 @@ With --json, a result is one line of JSON on stdout, shaped as
                     direction,
                     delta,
                 } => {
-                    if !delta.is_finite() {
-                        return Err(Failure::Usage(format!(
-                            "--delta must be a finite number, not {delta}"
-                        )));
-                    }
                     let r = client.call::<ResizeBlock>(&ResizeBlockParams {
                         block,
                         direction: direction.into(),
