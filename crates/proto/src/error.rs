@@ -35,13 +35,16 @@ pub enum ErrorCode {
     NotFound,
     /// -32004: the target matches more than one object.
     Ambiguous,
+    /// -32005: the window has no room for the split: a block would get
+    /// smaller than the minimum block size.
+    NoSpace,
     /// Any other code.
     Other(i32),
 }
 
 impl ErrorCode {
     /// Every named code, in table order.
-    pub const ALL: [ErrorCode; 10] = [
+    pub const ALL: [ErrorCode; 11] = [
         ErrorCode::ParseError,
         ErrorCode::InvalidRequest,
         ErrorCode::MethodNotFound,
@@ -52,6 +55,7 @@ impl ErrorCode {
         ErrorCode::PermissionDenied,
         ErrorCode::NotFound,
         ErrorCode::Ambiguous,
+        ErrorCode::NoSpace,
     ];
 
     pub const fn code(self) -> i32 {
@@ -66,6 +70,7 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => -32002,
             ErrorCode::NotFound => -32003,
             ErrorCode::Ambiguous => -32004,
+            ErrorCode::NoSpace => -32005,
             ErrorCode::Other(c) => c,
         }
     }
@@ -90,6 +95,7 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => "permission_denied",
             ErrorCode::NotFound => "not_found",
             ErrorCode::Ambiguous => "ambiguous",
+            ErrorCode::NoSpace => "no_space",
             ErrorCode::Other(_) => "other",
         }
     }
@@ -106,6 +112,7 @@ impl ErrorCode {
             ErrorCode::PermissionDenied => "Permission denied",
             ErrorCode::NotFound => "Not found",
             ErrorCode::Ambiguous => "Ambiguous target",
+            ErrorCode::NoSpace => "No space",
             ErrorCode::Other(_) => "Error",
         }
     }

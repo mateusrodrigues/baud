@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResizeBlockParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Target: the block to resize.",
+      "type": "string"
+    },
+    "delta": {
+      "description": "How far, as a fraction of the enclosing split's extent: 0.1 grows the\nblock by a tenth of it, a negative value shrinks it. The divider stops\nwhere a block would get smaller than the minimum.",
+      "type": "number",
+      "format": "double"
+    },
+    "direction": {
+      "description": "The side whose divider moves.",
+      "$ref": "#/$defs/Direction"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "direction",
+    "delta"
+  ],
+  "$defs": {
+    "Direction": {
+      "description": "A direction on screen, for splitting and resizing.",
+      "type": "string",
+      "enum": [
+        "left",
+        "right",
+        "up",
+        "down"
+      ]
+    }
+  }
+}

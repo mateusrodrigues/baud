@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResizeBlockResult",
+  "type": "object",
+  "properties": {
+    "ratio": {
+      "description": "The split's new ratio: its first (left or top) side's share.",
+      "type": "number",
+      "format": "double"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "ratio"
+  ]
+}

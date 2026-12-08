@@ -1,0 +1,298 @@
+//! `session.*`: sessions, windows and their layout of blocks.
+//!
+//! Objects are named on the wire by their ID's text form, `<kind>:<uuid>`
+//! (`session:0193…`). Params that pick an existing object take a *target*
+//! string instead, which the server resolves in this order: full ID (with or
+//! without the `<kind>:` prefix), label, 1-based position, then a suffix of
+//! the ID. No match is `not_found`; more than one at the first step that
+//! matches is `ambiguous`.
+//!
+//! Every method that makes a block starts a program in it: `command` if
+//! given (an argv array, looked up on `PATH` unless it holds a `/`), else
+//! the server's default, the user's login shell.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{Method, NoParams};
+
+/// A size in terminal cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CellSize {
+    #[schemars(range(max = u16::MAX))]
+    pub cols: u16,
+    #[schemars(range(max = u16::MAX))]
+    pub rows: u16,
+}
+
+/// A block's area in whole cells, from its window's top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CellArea {
+    #[schemars(range(max = u16::MAX))]
+    pub col: u16,
+    #[schemars(range(max = u16::MAX))]
+    pub row: u16,
+    #[schemars(range(max = u16::MAX))]
+    pub cols: u16,
+    #[schemars(range(max = u16::MAX))]
+    pub rows: u16,
+}
+
+/// A direction on screen, for splitting and resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// What a close removed. Closing a window's last block closes the window,
+/// and closing a session's last window closes the session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Closed {
+    /// Block IDs, innermost objects first.
+    pub blocks: Vec<String>,
+    pub windows: Vec<String>,
+    pub sessions: Vec<String>,
+}
+
+// ---- session.create ----
+
+/// `session.create`: a new session with one window holding one block.
+pub struct SessionCreate;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCreateParams {
+    /// The session's label: 1 to 64 ASCII letters, digits, `-`, `_` and
+    /// `.`, starting with a letter, digit or `_`, and not all digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The program to run in the first block, as an argv array. Default:
+    /// the user's login shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCreateResult {
+    pub session: String,
+    pub window: String,
+    pub block: String,
+}
+
+impl Method for SessionCreate {
+    const NAME: &'static str = "session.create";
+    const SUMMARY: &'static str = "Create a session with one window running a program";
+    type Params = SessionCreateParams;
+    type Result = SessionCreateResult;
+}
+
+// ---- session.list ----
+
+/// `session.list`: every session with its windows and blocks.
+pub struct SessionList;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionListResult {
+    /// Sessions in creation order.
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The window clients show for this session.
+    pub active_window: String,
+    /// Windows in tab order.
+    pub windows: Vec<WindowInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WindowInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The window's size, shared by every window of its session.
+    pub size: CellSize,
+    /// The block with input focus.
+    pub focused: String,
+    /// Blocks in reading order (top to bottom, left to right).
+    pub blocks: Vec<BlockInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Where the block sits in its window.
+    pub area: CellArea,
+    /// Whether a program runs in the block. Blocks restored after a server
+    /// restart are not running.
+    pub running: bool,
+}
+
+impl Method for SessionList {
+    const NAME: &'static str = "session.list";
+    const SUMMARY: &'static str = "List sessions with their windows and blocks";
+    type Params = NoParams;
+    type Result = SessionListResult;
+}
+
+// ---- session.close ----
+
+/// `session.close`: close a session, stopping every program in it.
+pub struct SessionClose;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCloseParams {
+    /// Target: the session to close.
+    pub session: String,
+}
+
+impl Method for SessionClose {
+    const NAME: &'static str = "session.close";
+    const SUMMARY: &'static str = "Close a session and stop its programs";
+    type Params = SessionCloseParams;
+    type Result = Closed;
+}
+
+// ---- session.new_window ----
+
+/// `session.new_window`: add a window (tab) with one block to a session,
+/// as its last tab, and make it the active window.
+pub struct NewWindow;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewWindowParams {
+    /// Target: the session to add the window to.
+    pub session: String,
+    /// The window's label (same rules as a session's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The program to run in the window's block. Default: the user's login
+    /// shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewWindowResult {
+    pub window: String,
+    pub block: String,
+}
+
+impl Method for NewWindow {
+    const NAME: &'static str = "session.new_window";
+    const SUMMARY: &'static str = "Add a window to a session, running a program";
+    type Params = NewWindowParams;
+    type Result = NewWindowResult;
+}
+
+// ---- session.new_split ----
+
+/// `session.new_split`: split a block and put a new block on one side. The
+/// new block gets its window's focus; the session's active window doesn't
+/// change.
+pub struct NewSplit;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSplitParams {
+    /// Target: the block to split.
+    pub block: String,
+    /// Which side of it the new block goes on.
+    pub direction: Direction,
+    /// The new block's label (same rules as a session's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The program to run in the new block. Default: the user's login
+    /// shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSplitResult {
+    pub block: String,
+}
+
+impl Method for NewSplit {
+    const NAME: &'static str = "session.new_split";
+    const SUMMARY: &'static str = "Split a block, running a program in the new half";
+    type Params = NewSplitParams;
+    type Result = NewSplitResult;
+}
+
+// ---- session.resize_block ----
+
+/// `session.resize_block`: grow (or shrink) a block towards one side by
+/// moving the nearest divider on that side.
+pub struct ResizeBlock;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeBlockParams {
+    /// Target: the block to resize.
+    pub block: String,
+    /// The side whose divider moves.
+    pub direction: Direction,
+    /// How far, as a fraction of the enclosing split's extent: 0.1 grows the
+    /// block by a tenth of it, a negative value shrinks it. The divider stops
+    /// where a block would get smaller than the minimum.
+    pub delta: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeBlockResult {
+    /// The split's new ratio: its first (left or top) side's share.
+    pub ratio: f64,
+}
+
+impl Method for ResizeBlock {
+    const NAME: &'static str = "session.resize_block";
+    const SUMMARY: &'static str = "Move the divider on one side of a block";
+    type Params = ResizeBlockParams;
+    type Result = ResizeBlockResult;
+}
+
+// ---- session.close_block ----
+
+/// `session.close_block`: close a block and stop its program. Its sibling
+/// takes its place; closing a window's last block closes the window.
+pub struct CloseBlock;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBlockParams {
+    /// Target: the block to close.
+    pub block: String,
+}
+
+impl Method for CloseBlock {
+    const NAME: &'static str = "session.close_block";
+    const SUMMARY: &'static str = "Close a block and stop its program";
+    type Params = CloseBlockParams;
+    type Result = Closed;
+}

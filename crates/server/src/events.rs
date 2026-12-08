@@ -1,9 +1,11 @@
 //! The event bus: typed events for every state change, fanned out to many
 //! subscribers.
 //!
-//! Producers (the code that changes the [model](crate::model), and later the
-//! pane threads through their VT hooks) call [`EventBus::publish`] with an
-//! [`Event`]. Consumers (the CLI's `events` verb, Lua hooks, connected
+//! Producers call [`EventBus::publish`] with an [`Event`]. In the server
+//! there is one: the [daemon](crate::daemon)'s main loop, which owns the
+//! [model](crate::model) and publishes both model changes and what pane
+//! threads report (titles, exits), so every event is published from one
+//! place, in the order its change was made. Consumers (the CLI's `events` verb, Lua hooks, connected
 //! clients) call [`EventBus::subscribe`] and read from their own
 //! [`Subscription`], optionally narrowed by a [`Filter`] on object IDs and
 //! event kinds.
@@ -15,6 +17,19 @@
 //! subscriber sees events in the same order, even when several threads
 //! publish at once. A subscriber with a filter sees gaps in the sequence for
 //! events it filtered out.
+//!
+//! # Pane events name their session and window
+//!
+//! Pane events ([`TitleChanged`](Event::TitleChanged),
+//! [`StatusChanged`](Event::StatusChanged), [`CwdChanged`](Event::CwdChanged),
+//! [`ProcessExited`](Event::ProcessExited)) carry the block's session and
+//! window *as of when they are published*, and [`Event::objects`] includes
+//! both. So a [`Filter::object`] on a session sees pane events from every
+//! block currently in that session, including blocks that moved in after
+//! the subscription was made, and stops seeing a block's events once it
+//! moves out. A pane thread doesn't know where its block is, so it reports
+//! a [`PaneChange`], and whoever owns the model turns it into an event with
+//! [`Event::pane`], which looks the block up.
 //!
 //! # Backpressure
 //!
@@ -48,7 +63,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    BlockId, ClientId, Label, NewSession, NewWindow, ObjectId, Removed, SessionId, WindowId,
+    BlockId, ClientId, Label, Model, NewSession, NewWindow, ObjectId, Removed, SessionId, Size,
+    WindowId,
 };
 
 /// Queue length of a subscription made with [`EventBus::subscribe`].
@@ -102,21 +118,53 @@ pub enum Event {
         object: ObjectId,
         label: Option<Label>,
     },
+    /// The window's size in cells changed: its session's size policy picked
+    /// another size, after a policy change, a client's size report, or a
+    /// client attaching or leaving. Every window of a session gets one.
+    ///
+    /// `size` is [`Window::size`](crate::model::Window::size). A window
+    /// smaller than its layout's minimum is laid out larger
+    /// ([`Window::effective_size`](crate::model::Window::effective_size));
+    /// that size also changes with splits and closes, which don't change
+    /// `size` and have their own events, so read it with the layout.
+    WindowResized {
+        session: SessionId,
+        window: WindowId,
+        size: Size,
+    },
 
-    // Pane state, reported by the block's terminal.
+    // Pane state, reported by the block's terminal. Each names the block's
+    // session and window as of the publish (see the module docs).
     /// The block's terminal title changed (OSC 0 or 2).
-    TitleChanged { block: BlockId, title: String },
+    TitleChanged {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+        title: String,
+    },
     /// The block's program status changed. A placeholder until the OSC 7501
     /// status table (#65) defines record-level events: this carries only the
     /// block's rolled-up state, `None` when it has no status records.
     StatusChanged {
+        session: SessionId,
+        window: WindowId,
         block: BlockId,
         state: Option<StatusState>,
     },
     /// The block's working directory changed (OSC 7, opt-in).
-    CwdChanged { block: BlockId, cwd: PathBuf },
+    CwdChanged {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+        cwd: PathBuf,
+    },
     /// The block's process exited.
-    ProcessExited { block: BlockId, exit: ExitInfo },
+    ProcessExited {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+        exit: ExitInfo,
+    },
 
     // Clients.
     /// A client connected.
@@ -149,6 +197,7 @@ pub enum EventKind {
     BlockClosed,
     BlockMoved,
     LabelChanged,
+    WindowResized,
     TitleChanged,
     StatusChanged,
     CwdChanged,
@@ -157,6 +206,21 @@ pub enum EventKind {
     ClientDisconnected,
     ClientAttached,
     ClientDetached,
+}
+
+/// A change a block's pane reports, before it is placed in a session and
+/// window. [`Event::pane`] turns it into an [`Event`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PaneChange {
+    /// See [`Event::TitleChanged`].
+    Title(String),
+    /// See [`Event::StatusChanged`].
+    Status(Option<StatusState>),
+    /// See [`Event::CwdChanged`].
+    Cwd(PathBuf),
+    /// See [`Event::ProcessExited`].
+    Exited(ExitInfo),
 }
 
 /// The OSC 7501 states a block can roll up to. `clear` is not a state: a
@@ -203,6 +267,7 @@ impl Event {
             Self::BlockClosed { .. } => EventKind::BlockClosed,
             Self::BlockMoved { .. } => EventKind::BlockMoved,
             Self::LabelChanged { .. } => EventKind::LabelChanged,
+            Self::WindowResized { .. } => EventKind::WindowResized,
             Self::TitleChanged { .. } => EventKind::TitleChanged,
             Self::StatusChanged { .. } => EventKind::StatusChanged,
             Self::CwdChanged { .. } => EventKind::CwdChanged,
@@ -215,49 +280,72 @@ impl Event {
     }
 
     /// The objects this event names, which [`Filter::object`] matches
-    /// against. Pane events name only their block.
+    /// against. Pane events name their block, its session and its window.
     pub fn objects(&self) -> impl Iterator<Item = ObjectId> {
-        let ids =
-            match *self {
-                Self::SessionCreated { session } | Self::SessionClosed { session } => {
-                    pad([session.into()])
-                }
-                Self::WindowCreated { session, window }
-                | Self::WindowClosed { session, window } => pad([session.into(), window.into()]),
-                Self::BlockCreated {
-                    session,
-                    window,
-                    block,
-                }
-                | Self::BlockClosed {
-                    session,
-                    window,
-                    block,
-                } => pad([session.into(), window.into(), block.into()]),
-                Self::BlockMoved {
-                    block,
-                    from_session,
-                    from_window,
-                    session,
-                    window,
-                } => pad([
-                    block.into(),
-                    from_session.into(),
-                    from_window.into(),
-                    session.into(),
-                    window.into(),
-                ]),
-                Self::LabelChanged { object, .. } => pad([object]),
-                Self::TitleChanged { block, .. }
-                | Self::StatusChanged { block, .. }
-                | Self::CwdChanged { block, .. }
-                | Self::ProcessExited { block, .. } => pad([block.into()]),
-                Self::ClientConnected { client } | Self::ClientDisconnected { client } => {
-                    pad([client.into()])
-                }
-                Self::ClientAttached { client, session }
-                | Self::ClientDetached { client, session } => pad([client.into(), session.into()]),
-            };
+        let ids = match *self {
+            Self::SessionCreated { session } | Self::SessionClosed { session } => {
+                pad([session.into()])
+            }
+            Self::WindowCreated { session, window }
+            | Self::WindowClosed { session, window }
+            | Self::WindowResized {
+                session, window, ..
+            } => pad([session.into(), window.into()]),
+            Self::BlockCreated {
+                session,
+                window,
+                block,
+            }
+            | Self::BlockClosed {
+                session,
+                window,
+                block,
+            } => pad([session.into(), window.into(), block.into()]),
+            Self::BlockMoved {
+                block,
+                from_session,
+                from_window,
+                session,
+                window,
+            } => pad([
+                block.into(),
+                from_session.into(),
+                from_window.into(),
+                session.into(),
+                window.into(),
+            ]),
+            Self::LabelChanged { object, .. } => pad([object]),
+            Self::TitleChanged {
+                session,
+                window,
+                block,
+                ..
+            }
+            | Self::StatusChanged {
+                session,
+                window,
+                block,
+                ..
+            }
+            | Self::CwdChanged {
+                session,
+                window,
+                block,
+                ..
+            }
+            | Self::ProcessExited {
+                session,
+                window,
+                block,
+                ..
+            } => pad([session.into(), window.into(), block.into()]),
+            Self::ClientConnected { client } | Self::ClientDisconnected { client } => {
+                pad([client.into()])
+            }
+            Self::ClientAttached { client, session } | Self::ClientDetached { client, session } => {
+                pad([client.into(), session.into()])
+            }
+        };
         ids.into_iter().flatten()
     }
 
@@ -294,6 +382,57 @@ impl Event {
                 block: new.block,
             },
         ]
+    }
+
+    /// The event for a change a block's pane reported, naming the block's
+    /// current session and window. `None` if the block no longer exists
+    /// (it closed while the change was on its way).
+    pub fn pane<H>(model: &Model<H>, block: BlockId, change: PaneChange) -> Option<Event> {
+        let window = model.block(block)?.window();
+        let session = model.window(window)?.session();
+        Some(match change {
+            PaneChange::Title(title) => Event::TitleChanged {
+                session,
+                window,
+                block,
+                title,
+            },
+            PaneChange::Status(state) => Event::StatusChanged {
+                session,
+                window,
+                block,
+                state,
+            },
+            PaneChange::Cwd(cwd) => Event::CwdChanged {
+                session,
+                window,
+                block,
+                cwd,
+            },
+            PaneChange::Exited(exit) => Event::ProcessExited {
+                session,
+                window,
+                block,
+                exit,
+            },
+        })
+    }
+
+    /// [`WindowResized`](Event::WindowResized) events for `windows`, as
+    /// [`Model::take_resized`] returns them, with each window's current
+    /// size. Windows that no longer exist are skipped.
+    pub fn windows_resized<H>(model: &Model<H>, windows: &[WindowId]) -> Vec<Event> {
+        windows
+            .iter()
+            .filter_map(|&id| {
+                let w = model.window(id)?;
+                Some(Event::WindowResized {
+                    session: w.session(),
+                    window: id,
+                    size: w.size(),
+                })
+            })
+            .collect()
     }
 
     /// Events for what a model close operation (or

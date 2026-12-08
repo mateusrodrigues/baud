@@ -1,9 +1,10 @@
 //! Control plane methods: each has a name, typed params and a typed result,
 //! and the JSON Schemas in `spec/schemas/methods/` are generated from them.
 //!
-//! Only placeholders so far: the version handshake and the two
-//! introspection calls behind `baud api list` and `baud api describe`. Their
-//! shapes are provisional; the spec tracks the open questions.
+//! So far: the version handshake, the two introspection calls behind
+//! `baud api list` and `baud api describe`, and the first object methods in
+//! [`session`] (sessions, windows and blocks). Their shapes are provisional
+//! until protocol version 1; the spec tracks the open questions.
 //!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
 
@@ -12,6 +13,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::version::{ProtocolVersion, VersionRange};
+
+pub mod session;
 
 /// A control plane method.
 pub trait Method {
@@ -168,6 +171,13 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<Hello>(),
         MethodInfo::of::<ApiList>(),
         MethodInfo::of::<ApiDescribe>(),
+        MethodInfo::of::<session::SessionCreate>(),
+        MethodInfo::of::<session::SessionList>(),
+        MethodInfo::of::<session::SessionClose>(),
+        MethodInfo::of::<session::NewWindow>(),
+        MethodInfo::of::<session::NewSplit>(),
+        MethodInfo::of::<session::ResizeBlock>(),
+        MethodInfo::of::<session::CloseBlock>(),
     ];
     v.sort_by_key(|m| m.name);
     v

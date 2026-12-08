@@ -6,12 +6,16 @@
 //! listeners. So far the PTY layer ([`pty`]), panes ([`pane`]: a PTY plus
 //! its terminal on a pane thread), the local listener ([`listener`]), the
 //! object model ([`model`]), its persistence across restarts ([`persist`])
-//! and the event bus ([`events`]) exist. The PTY layer, panes and the
-//! listener are Unix only for now.
+//! and the event bus ([`events`]) exist, and the main loop ([`daemon`])
+//! runs them together as a server that local clients drive over the
+//! control plane from `baud-proto`. The `baud-server` binary starts it.
+//! The PTY layer, panes, the listener and the daemon are Unix only for now.
 //!
 //! The terminal backend is `alacritty_terminal` by default; the `ghostty`
 //! feature switches to libghostty-vt (needs Zig, see `crates/vt`).
 
+#[cfg(unix)]
+pub mod daemon;
 pub mod events;
 #[cfg(unix)]
 pub mod listener;

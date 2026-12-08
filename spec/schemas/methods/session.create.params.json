@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionCreateParams",
+  "type": "object",
+  "properties": {
+    "command": {
+      "description": "The program to run in the first block, as an argv array. Default:\nthe user's login shell.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "label": {
+      "description": "The session's label: 1 to 64 ASCII letters, digits, `-`, `_` and\n`.`, starting with a letter, digit or `_`, and not all digits.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

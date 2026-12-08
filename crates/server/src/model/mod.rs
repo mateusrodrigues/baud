@@ -5,9 +5,10 @@
 //! - A [`Window`] is a tab within a session. It holds a [`Layout`] of blocks.
 //! - A [`Block`] is one pane in a window. Today a block is always a terminal;
 //!   its process is reached through a handle of type `H` that the runtime sets
-//!   with [`Model::set_terminal`]. The server's handle is a
-//!   [`Pane`](crate::pane::Pane) (PTY plus terminal on a pane thread), so it
-//!   runs a `Model<Pane>`; tests use simpler handles.
+//!   with [`Model::set_terminal`]. The server's handle wraps a
+//!   [`Pane`](crate::pane::Pane) (PTY plus terminal on a pane thread); see
+//!   [`daemon`](crate::daemon) for who owns the model. Tests use simpler
+//!   handles.
 //! - A [`Client`] is a program connected to the server. It may be attached to
 //!   one session.
 //!

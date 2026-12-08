@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NewWindowParams",
+  "type": "object",
+  "properties": {
+    "command": {
+      "description": "The program to run in the window's block. Default: the user's login\nshell.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "label": {
+      "description": "The window's label (same rules as a session's).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session": {
+      "description": "Target: the session to add the window to.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session"
+  ]
+}
