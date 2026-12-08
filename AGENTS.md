@@ -1,0 +1,138 @@
+# Baud
+
+Open-source (MIT) terminal and multiplexer. A server keeps terminals alive;
+native clients on Linux, macOS, Windows, iOS/iPadOS and Android pick them up.
+
+## Read the design docs first
+
+Before design or architecture work (protocol, server, client core, any UI),
+read the relevant docs. They live outside this repo: the written specs are
+tabs of the Google Doc "Baud specs" (the source of truth for them), and the
+designs are claude.ai artifacts:
+
+| Doc | Link | How to read it |
+|---|---|---|
+| Plan (scope, architecture, **Decisions**) | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.0 | Google Docs connector (`read_doc`) |
+| Monorepo memo | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.lupfkjfae6pq | Google Docs connector (`read_doc`) |
+| Server security model | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.mg89t5u7dssa | Google Docs connector (`read_doc`) |
+| OSC 7501/7577 note | https://docs.google.com/document/d/1qV1vjSMuMZ7NU20ThzbngR4ZD5KYaAwgY82zqBslXn8/edit?tab=t.y8vm2x2vw35k | Google Docs connector (`read_doc`) |
+| Design system | https://claude.ai/artifact/Tx29uLeMXMLfAVuuntBLkE | claude.ai artifacts connector (`list_files`, then `read_file`) |
+| Client designs | https://claude.ai/artifact/PhMyjGAEgLF3JoFfLqWDp9 | claude.ai artifacts connector (`list_files`, then `read_file`) |
+
+- The plan's **Decisions** section is the source of truth for decisions. If
+  code or an issue disagrees with it, flag the conflict instead of picking one.
+  When a decision changes, the plan's Decisions section is updated too, and
+  so are the sections of the plan and the other design docs that describe
+  the old choice, so no doc keeps arguing for an option that was dropped.
+- If the connectors aren't available, look in `.claude-docs/` for local copies
+  (gitignored; may be stale). If neither works, say so rather than guess.
+- This repo is public. Don't copy private plan content into code, commits,
+  issues or PRs beyond what the change needs.
+
+## Fixed constraints
+
+- Implement OSC 7501 and OSC 7577 to spec.
+- No network listener without key authentication.
+- Resume trust rules are default-deny.
+- Never resume a session as root.
+
+Settled direction: Rust server and shared client core on libghostty-vt; native
+UI shell per platform (SwiftUI, Compose, GTK4/libadwaita, WinUI 3); Linux ships
+first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
+
+## Repo layout
+
+Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
+Push relay and distro packaging live in separate repos.
+
+- `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
+  panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
+  local Unix socket listener (`listener`), the object model (`model`), its
+  persistence across restarts (`persist`), the event bus (`events`), and the
+  main loop that runs them as one daemon and serves the control plane on
+  the socket (`daemon`; one thread owns the model, others send it
+  messages). The `baud-server` binary (`src/main.rs`) starts it and stops
+  on SIGTERM or SIGINT. Feature `ghostty` switches it to libghostty-vt.
+- `crates/client-core` (`baud-client-core`): client logic shared by every shell.
+- `crates/proto` (`baud-proto`): wire protocol types. So far the control
+  plane: the JSON-RPC envelope, error codes, methods (the handshake,
+  introspection and the first `session.*` methods), versions and the JSON
+  Schemas generated from them (spec in `spec/protocol.md`).
+- `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
+- `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
+  shells.
+- `crates/cli` (`baud-cli`): the `baud` binary.
+- `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
+  jitter, loss, bandwidth cap per direction; no root needed) plus the
+  `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+- `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
+  libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
+  fallback (default). See its README.
+- `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
+  `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
+
+`client-core`, `auth`, `ffi` and `cli` are still stubs.
+
+Outside the crates:
+
+- `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
+- `design/`: design tokens and terminal themes, generated per platform.
+- `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
+- `packaging/`: build recipes only.
+- `spikes/`: throwaway prototypes that answer a question with tests, each its
+  own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
+  QUIC and WebSocket). See each one's README.
+
+## Commands
+
+```sh
+cargo fmt --all --check
+cargo clippy -p baud-netsim --all-targets -- -D warnings
+cargo test -p baud-netsim
+
+# Sync protocol CI gate (LAN and 3G, about 1-2 min)
+cargo run --release -p baud-netsim --example sync_bench -- --gate
+# Full suite (~15 min); update crates/netsim/results.md if numbers change
+cargo run --release -p baud-netsim --example sync_bench
+# Subset
+cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
+```
+
+```sh
+# xtask: build | test | fmt [--check] | lint | ci, per target
+# (server, core, netsim, all; default all). `ci netsim` runs the four above.
+cargo xtask ci netsim
+
+# Run a server in the foreground (Ctrl-C stops it); --help for options
+cargo run -p baud-server
+
+# libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
+cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
+cargo test -p baud-vt --features ghostty
+cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
+cargo test -p baud-server --features ghostty
+```
+
+CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
+to `main`. A `changes` job diffs the PR against its base and runs only the
+jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
+`cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
+on `crates/vt/**`, `crates/server/**` and `crates/proto/**`) and `xtask` (clippy and tests for
+xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
+ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
+four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
+`cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
+server's paths. The libghostty-vt bindings can't build for FreeBSD yet, so
+the server must keep building with baud-vt's default (alacritty) backend
+there. netsim runs on Linux only.
+
+A target's paths are its crates, the workspace crates they depend on, and the
+shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
+`crates/xtask/`, the workflow). When a crate gains a path dependency on
+another workspace crate, update the patterns in the `changes` job. A push to
+`main` runs everything. Run the matching `cargo xtask ci <target>` before
+pushing.
+
+The `ci-ok` job is the one to make a required check in branch protection: it
+always runs, fails if any other job failed or was cancelled, and passes when
+they succeeded or were skipped. Add every new job to its `needs`.
