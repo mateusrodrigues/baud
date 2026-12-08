@@ -22,6 +22,7 @@ mod unix {
     use std::path::PathBuf;
     use std::process::ExitCode;
 
+    use baud_proto::local;
     use baud_server::daemon::{Daemon, DaemonConfig};
     use baud_server::listener::DEFAULT_NAME;
     use baud_server::persist::paths;
@@ -116,9 +117,7 @@ Options:
         let runtime_dir = match args.runtime_dir {
             Some(dir) => dir,
             // Relative or empty values are ignored, as the XDG spec asks.
-            None => std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .filter(|d| d.is_absolute())
+            None => local::runtime_dir_from_env()
                 .ok_or("XDG_RUNTIME_DIR is not set; pass --runtime-dir")?,
         };
         let state_dir = match args.state_dir {

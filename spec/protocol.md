@@ -53,6 +53,16 @@ flow control may rely on per-pane transport streams (see
 - **TODO**: mapping onto WebSocket messages (one frame per message, or a byte
   stream). (#25)
 
+### Local socket
+
+A server named `NAME` (default `default`) listens on
+`$XDG_RUNTIME_DIR/baud/NAME.sock`; both the server and local clients take
+another runtime directory as an option. The `baud` directory has mode 0700
+and the socket 0600. Each side checks the other's uid from the kernel's
+peer credentials and refuses a peer running as another user. Names are 1
+to 64 ASCII letters, digits, `-`, `_` and `.`, not starting with a dot.
+`baud_proto::local` builds the path for both sides.
+
 ### Local socket framing
 
 Provisional, until #25 decides the framing for single-stream transports.

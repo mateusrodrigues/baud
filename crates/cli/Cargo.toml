@@ -10,3 +10,20 @@ publish = false
 [[bin]]
 name = "baud"
 path = "src/main.rs"
+
+[dependencies]
+baud-proto = { path = "../proto" }
+clap = { version = "4.6.10", features = ["derive"] }
+serde = "1.0.229"
+serde_json = "1.0.154"
+
+# Checking that the server on the other end of the socket runs as this user:
+# SO_PEERCRED on Linux, getpeereid on macOS and the BSDs.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["net", "process"] }
+
+# The end-to-end tests start a daemon in the test process and run the
+# `baud` binary against it.
+[target.'cfg(unix)'.dev-dependencies]
+baud-server = { path = "../server" }
