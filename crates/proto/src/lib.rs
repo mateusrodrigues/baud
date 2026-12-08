@@ -1,14 +1,15 @@
 //! The wire protocol between Baud's server and its clients.
 //!
 //! The written specification lives in `spec/` (start at `spec/protocol.md`).
-//! So far this crate holds the control plane: the JSON-RPC 2.0 envelope
+//! This crate holds the control plane: the JSON-RPC 2.0 envelope
 //! ([`jsonrpc`]), its error codes ([`error`]), the methods and their typed
-//! params and results ([`methods`]), protocol versions ([`version`]), the JSON Schemas generated from
-//! all of these ([`schema`]) and where a local client finds the server's
-//! socket ([`local`]). The data plane's
-//! binary frames come later (issue #25).
+//! params and results ([`methods`]), protocol versions ([`version`]), the
+//! JSON Schemas generated from all of these ([`schema`]) and where a local
+//! client finds the server's socket ([`local`]). The data plane's binary
+//! frames are in [`frame`].
 
 pub mod error;
+pub mod frame;
 pub mod jsonrpc;
 pub mod local;
 pub mod methods;

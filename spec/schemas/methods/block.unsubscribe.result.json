@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UnsubscribeResult",
+  "description": "No fields: no output frame for the handle follows the response.",
+  "type": "object",
+  "additionalProperties": false
+}

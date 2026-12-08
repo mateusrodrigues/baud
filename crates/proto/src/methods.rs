@@ -2,8 +2,9 @@
 //! and the JSON Schemas in `spec/schemas/methods/` are generated from them.
 //!
 //! So far: the version handshake, the two introspection calls behind
-//! `baud api list` and `baud api describe`, and the first object methods in
-//! [`session`] (sessions, windows and blocks). Their shapes are provisional
+//! `baud api list` and `baud api describe`, the first object methods in
+//! [`session`] (sessions, windows and blocks), and streaming a block's output
+//! over the data plane ([`block`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::version::{ProtocolVersion, VersionRange};
 
+pub mod block;
 pub mod session;
 
 /// A control plane method.
@@ -52,6 +54,30 @@ pub struct HelloParams {
     /// The protocol versions the client speaks.
     pub protocol: VersionRange,
     pub client: Software,
+    /// How messages are framed after the handshake. Default: `lines`.
+    #[serde(default, skip_serializing_if = "Framing::is_lines")]
+    pub framing: Framing,
+}
+
+/// How a single-stream connection frames its messages once the handshake
+/// succeeds. The handshake itself is always one line (see
+/// `spec/protocol.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Framing {
+    /// One JSON-RPC message per line, and no data plane.
+    #[default]
+    Lines,
+    /// Data plane frames in both directions, the control plane in `control`
+    /// frames ([`crate::frame`]). Both sides switch right after the
+    /// handshake's response line.
+    Frames,
+}
+
+impl Framing {
+    pub fn is_lines(&self) -> bool {
+        *self == Framing::Lines
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -171,6 +197,8 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<Hello>(),
         MethodInfo::of::<ApiList>(),
         MethodInfo::of::<ApiDescribe>(),
+        MethodInfo::of::<block::Subscribe>(),
+        MethodInfo::of::<block::Unsubscribe>(),
         MethodInfo::of::<session::SessionCreate>(),
         MethodInfo::of::<session::SessionList>(),
         MethodInfo::of::<session::SessionClose>(),
