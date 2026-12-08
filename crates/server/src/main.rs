@@ -128,16 +128,19 @@ Options:
         if !runtime_dir.is_absolute() || !state_dir.is_absolute() {
             return Err("--runtime-dir and --state-dir must be absolute paths".into());
         }
-        let config = DaemonConfig::named(&args.name, runtime_dir, &state_dir)?;
+        let mut config = DaemonConfig::named(&args.name, runtime_dir, &state_dir)?;
+        config.stop_on_signals = true;
+        let server_dir = config.state_dir.clone();
         let daemon = Daemon::start(config)?;
-        daemon.stop_on_signals()?;
         let r = daemon.recovery();
         if r.created {
-            eprintln!("baud-server: new state in {}", state_dir.display());
+            eprintln!("baud-server: new state in {}", server_dir.display());
         } else {
             eprintln!(
-                "baud-server: restored state (generation {}, {} journal records)",
-                r.generation, r.records_replayed
+                "baud-server: restored state from {} (generation {}, {} journal records)",
+                server_dir.display(),
+                r.generation,
+                r.records_replayed
             );
         }
         eprintln!(

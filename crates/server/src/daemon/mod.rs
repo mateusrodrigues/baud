@@ -4,7 +4,7 @@
 //!
 //! [`Daemon::start`] binds the local socket, opens the state directory and
 //! recovers the model; [`Daemon::run`] serves until [`ShutdownHandle::shutdown`]
-//! is called or, after [`Daemon::stop_on_signals`], SIGTERM or SIGINT
+//! is called or, with [`DaemonConfig::stop_on_signals`], SIGTERM or SIGINT
 //! arrives. The `baud-server` binary is a thin wrapper around this.
 //!
 //! # Ownership and threads
@@ -115,6 +115,14 @@ pub struct DaemonConfig {
     /// The default size policy for sessions that don't set their own.
     pub size_policy: SizePolicy,
     pub persist: persist::Options,
+    /// Make SIGTERM and SIGINT shut the server down cleanly. The handlers
+    /// go in before anything else [`Daemon::start`] does, so a signal that
+    /// comes while the socket is bound or the journal replayed still ends in
+    /// a clean shutdown (as soon as [`Daemon::run`] starts). They only write
+    /// a byte to the main loop's wake-up socket, and are removed when the
+    /// daemon is done. Off by default: a process has one set of signal
+    /// handlers, so only the program that owns the process should ask.
+    pub stop_on_signals: bool,
 }
 
 impl DaemonConfig {
@@ -127,6 +135,7 @@ impl DaemonConfig {
             pane: PaneConfig::default(),
             size_policy: SizePolicy::default(),
             persist: persist::Options::default(),
+            stop_on_signals: false,
         }
     }
 
@@ -138,6 +147,12 @@ impl DaemonConfig {
         runtime_dir: impl Into<PathBuf>,
         state_dir: &Path,
     ) -> Result<Self, StartError> {
+        // The state directory allows a leading dot; the socket name doesn't.
+        if name.starts_with('.') {
+            return Err(StartError::Config(format!(
+                "invalid server name {name:?}: it can't start with a dot"
+            )));
+        }
         let server_dir = persist::paths::server_dir(state_dir, name)
             .map_err(|e| StartError::Config(e.to_string()))?;
         let listener = ListenerConfig::new(runtime_dir).name(name);
@@ -194,6 +209,7 @@ pub struct Daemon {
     bus: EventBus,
     recovery: Recovery,
     wake: Wake,
+    _signals: Signals,
 }
 
 impl fmt::Debug for Daemon {
@@ -211,6 +227,12 @@ impl Daemon {
     /// the same name fails with [`BindError::AlreadyRunning`] before it
     /// touches the state directory.
     pub fn start(config: DaemonConfig) -> Result<Self, StartError> {
+        let wake = Wake::new()?;
+        let signals = if config.stop_on_signals {
+            Signals::register(&wake)?
+        } else {
+            Signals::default()
+        };
         let listener = Listener::bind(&config.listener).map_err(StartError::Bind)?;
         // Polled by the acceptor; accepting must never block once polled.
         listener.set_nonblocking(true)?;
@@ -227,7 +249,8 @@ impl Daemon {
             tx,
             bus,
             recovery,
-            wake: Wake::new()?,
+            wake,
+            _signals: signals,
         })
     }
 
@@ -253,17 +276,6 @@ impl Daemon {
         }
     }
 
-    /// Makes SIGTERM and SIGINT shut the server down cleanly. The handler
-    /// only writes a byte to the main loop's wake-up socket. Stays in force
-    /// for the life of the process.
-    pub fn stop_on_signals(&self) -> io::Result<()> {
-        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
-            let write = self.wake.write.try_clone()?;
-            signal_hook::low_level::pipe::register(signal, write)?;
-        }
-        Ok(())
-    }
-
     /// Serves clients until shut down, then cleans up as the
     /// [module docs](self#shutdown) describe.
     pub fn run(self) -> Result<(), StartError> {
@@ -275,6 +287,7 @@ impl Daemon {
             bus: _,
             recovery: _,
             wake,
+            _signals,
         } = self;
         let conns = Connections::default();
         let acceptor = {
@@ -333,6 +346,32 @@ impl Wake {
             read,
             write: Arc::new(write),
         })
+    }
+}
+
+/// Signal handlers that write to the wake-up socket, removed on drop.
+#[derive(Default)]
+struct Signals(Vec<signal_hook::SigId>);
+
+impl Signals {
+    fn register(wake: &Wake) -> io::Result<Self> {
+        let mut signals = Self::default();
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            let write = wake.write.try_clone()?;
+            // On failure, `signals` unregisters what went in already.
+            signals
+                .0
+                .push(signal_hook::low_level::pipe::register(signal, write)?);
+        }
+        Ok(signals)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
     }
 }
 
@@ -403,6 +442,16 @@ fn accept_loop(
     tx: &Sender<Msg>,
     conns: &Connections,
 ) -> Listener {
+    /// Tells the main loop to shut down however this thread ends: the main
+    /// loop's channel never disconnects (it holds a sender itself), so a
+    /// panic here must not leave it waiting.
+    struct NotifyShutdown<'a>(&'a Sender<Msg>);
+    impl Drop for NotifyShutdown<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.send(Msg::Shutdown);
+        }
+    }
+    let _shutdown = NotifyShutdown(tx);
     loop {
         let mut fds = [
             PollFd::new(&listener, PollFlags::IN),
@@ -448,7 +497,6 @@ fn accept_loop(
             }
         }
     }
-    let _ = tx.send(Msg::Shutdown);
     listener
 }
 

@@ -125,7 +125,9 @@ fn filters_by_object() {
     let seqs =
         |s: &Subscription| -> Vec<u64> { drain(s).into_iter().map(|d| event(d).seq).collect() };
     assert_eq!(seqs(&by_block), [1]);
-    // Pane events name only their block, so a session filter misses them.
+    // The titles name `PLACE`'s session and window, not `one`'s, so the
+    // session filter misses them; the tests at the end cover pane events
+    // placed in their block's real session.
     assert_eq!(seqs(&by_session), [3, 4]);
     assert_eq!(seqs(&by_either), [1, 2]);
 }

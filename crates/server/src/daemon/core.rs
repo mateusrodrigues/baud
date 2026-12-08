@@ -15,8 +15,8 @@ use serde_json::Value;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
 use crate::model::{
-    BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, Model,
-    ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
+    BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
+    Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
 };
 use crate::pane::{Pane, PaneConfig, PaneEvent};
 use crate::persist::Store;
@@ -184,10 +184,12 @@ impl Core {
         let cmd = self.command_for(p.command)?;
         // What create_session will give the window, which its only block
         // fills.
+        // Laid out at least MIN_BLOCK, however small the window.
         let size = match self.model.default_size_policy() {
             SizePolicy::Fixed(size) => size,
             _ => DEFAULT_WINDOW_SIZE,
-        };
+        }
+        .max(MIN_BLOCK);
         let live = self.spawn(&cmd, size)?;
         let new = self.model.create_session(label);
         self.adopt(new.block, live);
@@ -212,7 +214,12 @@ impl Core {
             .session(session)
             .expect("resolved")
             .active_window();
-        let size = self.model.window(active).expect("exists").size();
+        let size = self
+            .model
+            .window(active)
+            .expect("exists")
+            .size()
+            .max(MIN_BLOCK);
         let live = self.spawn(&cmd, size)?;
         let new = match self.model.create_window(session, label) {
             Ok(new) => new,

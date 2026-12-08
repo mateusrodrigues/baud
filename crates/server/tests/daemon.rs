@@ -226,6 +226,23 @@ fn drain(sub: &Subscription) -> Vec<Event> {
         .collect()
 }
 
+/// Starts a server again after stopping one in this process. Other tests
+/// spawn programs, and a child holds a copy of every open file until it
+/// execs, so the stopped server's lock may stay held for a moment.
+fn restart(config: DaemonConfig) -> Daemon {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match Daemon::start(config.clone()) {
+            Err(StartError::Bind(BindError::AlreadyRunning { .. }))
+                if Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            r => return r.unwrap(),
+        }
+    }
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + TIMEOUT;
     while !done() {
@@ -640,7 +657,7 @@ fn restart_recovers_the_layout_without_processes() {
     // Stopping removed the socket.
     assert!(!dirs.socket().exists());
 
-    let daemon = Daemon::start(dirs.config()).unwrap();
+    let daemon = restart(dirs.config());
     assert!(!daemon.recovery().created);
     let server = {
         let shutdown = daemon.shutdown_handle();
@@ -773,4 +790,135 @@ fn wait_with_timeout(child: &mut std::process::Child) -> std::process::ExitStatu
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A block whose program writes its terminal's size (`rows cols`, from
+/// `stty size`) to a file every 50 ms, so a test can see the PTY's real size.
+fn size_reporter(file: &Path) -> Value {
+    let f = file.display();
+    let script =
+        format!("while :; do stty size > '{f}.tmp' && mv '{f}.tmp' '{f}'; sleep 0.05; done");
+    json!(["sh", "-c", script])
+}
+
+/// Waits until `file` says the terminal is `cols` x `rows`.
+fn wait_for_size(file: &Path, cols: u16, rows: u16) {
+    let want = format!("{rows} {cols}");
+    let mut last = String::new();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(file) {
+            last = s.trim().to_owned();
+            if last == want {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} reports {last:?}, not {want:?}",
+            file.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn layout_changes_resize_the_programs_terminals() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let (left, right) = (dirs.root.join("left"), dirs.root.join("right"));
+
+    let s: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": size_reporter(&left)})))
+            .unwrap();
+    wait_for_size(&left, 80, 24);
+
+    // A split starts the new program at its half and shrinks the old one.
+    let new = c.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right", "command": size_reporter(&right)}),
+    );
+    wait_for_size(&right, 40, 24);
+    wait_for_size(&left, 40, 24);
+
+    // Moving the divider resizes both.
+    c.ok(
+        "session.resize_block",
+        json!({"block": s.block, "direction": "right", "delta": -0.25}),
+    );
+    wait_for_size(&left, 20, 24);
+    wait_for_size(&right, 60, 24);
+
+    // Closing one gives the other the whole window back.
+    c.ok("session.close_block", json!({"block": new["block"]}));
+    wait_for_size(&left, 80, 24);
+}
+
+#[test]
+fn a_window_smaller_than_a_block_still_runs_one() {
+    let dirs = Dirs::new();
+    let mut config = dirs.config();
+    config.size_policy = SizePolicy::Fixed(Size::new(0, 0));
+    let _server = Server::start(config);
+    let mut c = Client::hello(&dirs.socket());
+    let s: SessionCreateResult = serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    c.ok("session.new_window", json!({"session": s.session}));
+    let list = c.list();
+    for w in &list.sessions[0].windows {
+        let b = &w.blocks[0];
+        // Laid out at the minimum block size, 2x1.
+        assert_eq!((b.area.cols, b.area.rows, b.running), (2, 1, true), "{w:?}");
+    }
+}
+
+#[test]
+fn overlong_lines_and_bad_utf8_are_parse_errors() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+
+    let mut c = Client::hello(&dirs.socket());
+    c.writer.write_all(b"{\"jsonrpc\": \"2.0\xff\"}\n").unwrap();
+    let r = c.read().unwrap();
+    assert_eq!(r["error"]["code"], json!(code(ErrorCode::ParseError)));
+    assert_eq!(r["id"], Value::Null);
+    // The connection survives that.
+    c.ok("session.list", json!({}));
+
+    // One byte over the limit: answered, then closed. The server may close
+    // before reading everything, so a failed write is fine.
+    let mut c = Client::hello(&dirs.socket());
+    let line = vec![b' '; (1 << 20) + 1];
+    let _ = c.writer.write_all(&line);
+    let r = c.read().unwrap();
+    assert_eq!(r["error"]["code"], json!(code(ErrorCode::ParseError)));
+    assert_eq!(r["id"], Value::Null);
+    assert_eq!(c.read(), None);
+
+    // Exactly at the limit is fine (blank, so ignored).
+    let mut c = Client::hello(&dirs.socket());
+    let mut line = vec![b' '; 1 << 20];
+    line.push(b'\n');
+    c.writer.write_all(&line).unwrap();
+    c.ok("session.list", json!({}));
+}
+
+#[test]
+fn server_names_are_checked() {
+    let dirs = Dirs::new();
+    for name in [".hidden", "", "a/b", ".."] {
+        match DaemonConfig::named(name, dirs.runtime(), &dirs.state()) {
+            Err(StartError::Config(_)) => {}
+            other => panic!("{name:?}: expected a config error, got {other:?}"),
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
+        .args(["--name", ".hidden", "--runtime-dir"])
+        .arg(dirs.runtime())
+        .arg("--state-dir")
+        .arg(dirs.state())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid server name"));
 }
