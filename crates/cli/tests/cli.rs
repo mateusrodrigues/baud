@@ -1,0 +1,504 @@
+//! The `baud` binary end to end: a daemon on a scratch runtime and state
+//! directory, in this process, and the CLI run against it as a script
+//! would, checking `--json` output and exit codes. Blocks run `cat`, so
+//! these need a Unix system with it on `PATH`.
+
+#![cfg(unix)]
+
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+
+use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::pty::PtyCommand;
+use serde_json::{Value, json};
+
+// ---- Scratch directories and a server ----
+
+/// A runtime directory and a state directory, removed on drop.
+struct Dirs {
+    root: PathBuf,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "baud-cli-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        b.create(&root).unwrap();
+        b.create(root.join("run")).unwrap();
+        // The listener works on the resolved path (macOS's temp dir sits
+        // behind a symlink).
+        Self {
+            root: std::fs::canonicalize(root).unwrap(),
+        }
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A daemon named `name` running on its own thread, stopped on drop.
+struct Server {
+    shutdown: ShutdownHandle,
+    thread: Option<JoinHandle<Result<(), StartError>>>,
+}
+
+impl Server {
+    fn start(dirs: &Dirs, name: &str) -> Self {
+        let mut config = DaemonConfig::named(name, dirs.runtime(), &dirs.state()).unwrap();
+        config.command = PtyCommand::new("cat");
+        let daemon = Daemon::start(config).unwrap();
+        let shutdown = daemon.shutdown_handle();
+        let thread = Some(thread::spawn(move || daemon.run()));
+        Self { shutdown, thread }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap().unwrap();
+        }
+    }
+}
+
+// ---- Running the CLI ----
+
+/// What a run of `baud` gave.
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn from(out: Output) -> Self {
+        Run {
+            code: out
+                .status
+                .code()
+                .expect("baud exited, not killed by a signal"),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+
+    /// The single line of JSON a `--json` success prints.
+    fn json(&self) -> Value {
+        assert_eq!(self.code, 0, "baud failed: {}", self.stderr);
+        assert!(self.stderr.is_empty(), "stderr: {}", self.stderr);
+        assert_eq!(self.stdout.lines().count(), 1, "{}", self.stdout);
+        serde_json::from_str(&self.stdout).unwrap()
+    }
+
+    /// The error a `--json` failure prints on stderr, checked against the
+    /// exit code. Nothing goes to stdout.
+    fn json_error(&self, code: i32) -> Value {
+        assert_eq!(
+            self.code, code,
+            "stdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
+        assert!(self.stdout.is_empty(), "stdout: {}", self.stdout);
+        assert_eq!(self.stderr.lines().count(), 1, "{}", self.stderr);
+        let v: Value = serde_json::from_str(&self.stderr).unwrap();
+        assert!(v["error"]["message"].is_string(), "{v}");
+        v["error"].clone()
+    }
+}
+
+fn baud() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_baud"));
+    // Never reach the real server of whoever runs the tests.
+    c.env_remove("XDG_RUNTIME_DIR");
+    c.stdin(Stdio::null());
+    c
+}
+
+/// Runs `baud --runtime-dir <dirs' runtime dir> args...`.
+fn run(dirs: &Dirs, args: &[&str]) -> Run {
+    Run::from(
+        baud()
+            .arg("--runtime-dir")
+            .arg(dirs.runtime())
+            .args(args)
+            .output()
+            .unwrap(),
+    )
+}
+
+/// Runs with `--json` and returns the result.
+fn ok(dirs: &Dirs, args: &[&str]) -> Value {
+    let mut all = vec!["--json"];
+    all.extend_from_slice(args);
+    run(dirs, &all).json()
+}
+
+/// Runs with `--json`, expects exit status `code`, and returns the error.
+fn fails(dirs: &Dirs, code: i32, args: &[&str]) -> Value {
+    let mut all = vec!["--json"];
+    all.extend_from_slice(args);
+    run(dirs, &all).json_error(code)
+}
+
+fn str_of(v: &Value) -> &str {
+    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+}
+
+// ---- api ----
+
+#[test]
+fn api_list_and_describe() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+
+    let list = ok(&dirs, &["api", "list"]);
+    let names: Vec<&str> = list["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| str_of(&m["name"]))
+        .collect();
+    for m in ["api.list", "api.describe", "session.create", "session.list"] {
+        assert!(names.contains(&m), "{m} missing from {names:?}");
+    }
+
+    let human = run(&dirs, &["api", "list"]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.contains("session.create  "),
+        "{}",
+        human.stdout
+    );
+
+    // --json is the whole description, schemas and all, as the server has
+    // it in baud-proto.
+    let d = ok(&dirs, &["api", "describe", "session.create"]);
+    let want = baud_proto::methods::find("session.create")
+        .unwrap()
+        .describe();
+    assert_eq!(d, serde_json::to_value(want).unwrap());
+
+    let human = run(&dirs, &["api", "describe", "session.create"]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(human.stdout.contains("label?"), "{}", human.stdout);
+
+    // The server says invalid_params for a method it doesn't know.
+    let e = fails(&dirs, 2, &["api", "describe", "no.such_method"]);
+    assert_eq!(e["name"], "invalid_params");
+    assert_eq!(e["code"], -32602);
+}
+
+#[test]
+fn api_call() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+
+    // No params, params as an argument, and params from stdin.
+    assert_eq!(
+        ok(&dirs, &["api", "call", "session.list"]),
+        json!({"sessions": []})
+    );
+    let created = ok(
+        &dirs,
+        &["api", "call", "session.create", r#"{"label": "a"}"#],
+    );
+    let session = str_of(&created["session"]);
+    assert!(session.starts_with("session:"), "{created}");
+
+    let mut child = baud()
+        .args(["--json", "--runtime-dir"])
+        .arg(dirs.runtime())
+        .args(["api", "call", "session.close", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session": "a"}"#)
+        .unwrap();
+    let closed = Run::from(child.wait_with_output().unwrap()).json();
+    assert_eq!(closed["sessions"], json!([session]));
+
+    // Bad params, caught here or by the server, and unknown methods are
+    // usage errors.
+    let e = fails(&dirs, 2, &["api", "call", "session.list", "{"]);
+    assert_eq!(e["name"], "usage");
+    let e = fails(&dirs, 2, &["api", "call", "session.list", "[]"]);
+    assert_eq!(e["name"], "usage");
+    let e = fails(&dirs, 2, &["api", "call", "session.list", r#"{"x": 1}"#]);
+    assert_eq!(e["name"], "invalid_params");
+    let e = fails(&dirs, 2, &["api", "call", "no.such_method"]);
+    assert_eq!(e["name"], "method_not_found");
+    assert_eq!(e["code"], -32601);
+
+    // A target that matches nothing.
+    let e = fails(
+        &dirs,
+        3,
+        &["api", "call", "session.close", r#"{"session": "nope"}"#],
+    );
+    assert_eq!(e["name"], "not_found");
+}
+
+// ---- session ----
+
+#[test]
+fn session_verbs() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+
+    let human = run(&dirs, &["session", "list"]);
+    assert_eq!((human.code, human.stdout.as_str()), (0, "No sessions.\n"));
+
+    // create, with a label and a program.
+    let c = ok(
+        &dirs,
+        &["session", "create", "--label", "work", "--", "cat"],
+    );
+    let (session, window, first) = (
+        str_of(&c["session"]).to_owned(),
+        str_of(&c["window"]).to_owned(),
+        str_of(&c["block"]).to_owned(),
+    );
+
+    // new-window by label, new-split by ID suffix.
+    let w = ok(&dirs, &["session", "new-window", "work", "-l", "logs"]);
+    let window2 = str_of(&w["window"]).to_owned();
+    let suffix = &first[first.len() - 12..];
+    let s = ok(
+        &dirs,
+        &[
+            "session",
+            "new-split",
+            suffix,
+            "--direction",
+            "right",
+            "--",
+            "cat",
+        ],
+    );
+    let split = str_of(&s["block"]).to_owned();
+
+    // resize-block: grow the new right half to the left.
+    let r = ok(
+        &dirs,
+        &[
+            "session",
+            "resize-block",
+            &split,
+            "-d",
+            "left",
+            "--delta",
+            "0.1",
+        ],
+    );
+    let ratio = r["ratio"].as_f64().unwrap();
+    assert!((ratio - 0.4).abs() < 1e-9, "{r}");
+
+    // list, in both forms.
+    let list = ok(&dirs, &["session", "list"]);
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{list}");
+    let s0 = &sessions[0];
+    assert_eq!(
+        (s0["id"].as_str(), s0["label"].as_str()),
+        (Some(&*session), Some("work"))
+    );
+    assert_eq!(s0["active_window"], json!(window2));
+    let windows = s0["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["id"], json!(window));
+    let blocks: Vec<&str> = windows[0]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| str_of(&b["id"]))
+        .collect();
+    assert_eq!(blocks, [first.as_str(), split.as_str()]);
+
+    let human = run(&dirs, &["session", "ls"]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.starts_with(&format!("{session} (work)\n")),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human
+            .stdout
+            .contains(&format!("{window2} (logs)  80x24  active"))
+    );
+
+    // close-block, then close the session.
+    let closed = ok(&dirs, &["session", "close-block", &split]);
+    assert_eq!(
+        closed,
+        json!({"blocks": [split], "windows": [], "sessions": []})
+    );
+    let human = run(&dirs, &["session", "close", "work"]);
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.ends_with(&format!("closed {session}\n")),
+        "{}",
+        human.stdout
+    );
+    assert_eq!(ok(&dirs, &["session", "list"]), json!({"sessions": []}));
+}
+
+#[test]
+fn session_errors_and_exit_codes() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+
+    // 3: no such target, or more than one.
+    let e = fails(&dirs, 3, &["session", "close", "nope"]);
+    assert_eq!(
+        (e["name"].as_str(), e["code"].as_i64()),
+        (Some("not_found"), Some(-32003))
+    );
+    for _ in 0..2 {
+        ok(&dirs, &["session", "create", "--label", "twin"]);
+    }
+    let e = fails(&dirs, 3, &["session", "close", "twin"]);
+    assert_eq!(e["name"], "ambiguous");
+
+    // Without --json, the error is one line of text on stderr.
+    let human = run(&dirs, &["session", "close-block", "nope"]);
+    assert_eq!(human.code, 3);
+    assert!(human.stdout.is_empty());
+    assert!(human.stderr.starts_with("baud: ") && human.stderr.ends_with("(not_found)\n"));
+
+    // 2: a label the server refuses.
+    let e = fails(&dirs, 2, &["session", "create", "--label", "123"]);
+    assert_eq!(e["name"], "invalid_params");
+
+    // 1: the server can't do it. Halving the 80-column block keeps the
+    // new half focused and named by position; it ends with no_space.
+    let c = ok(&dirs, &["session", "create", "--label", "narrow"]);
+    let mut block = str_of(&c["block"]).to_owned();
+    let error = loop {
+        let r = run(
+            &dirs,
+            &["--json", "session", "new-split", &block, "-d", "right"],
+        );
+        if r.code != 0 {
+            break r.json_error(1);
+        }
+        block = str_of(&r.json()["block"]).to_owned();
+    };
+    assert_eq!(error["name"], "no_space");
+
+    // 1: a program that can't start.
+    let e = fails(
+        &dirs,
+        1,
+        &["session", "create", "--", "/nonexistent/baud-test-program"],
+    );
+    assert_eq!(e["name"], "internal_error");
+}
+
+// ---- Finding the server ----
+
+#[test]
+fn unreachable_server() {
+    let dirs = Dirs::new();
+
+    // Nothing listening.
+    let e = fails(&dirs, 4, &["session", "list"]);
+    assert_eq!(e["name"], "unreachable");
+    assert!(e.get("code").is_none(), "{e}");
+    let human = run(&dirs, &["api", "list"]);
+    assert_eq!(human.code, 4);
+    assert!(
+        human.stderr.contains("no server is listening"),
+        "{}",
+        human.stderr
+    );
+
+    // No runtime directory to look in.
+    let r = Run::from(baud().args(["--json", "api", "list"]).output().unwrap());
+    let e = r.json_error(4);
+    assert!(str_of(&e["message"]).contains("XDG_RUNTIME_DIR"), "{e}");
+
+    // A server under another name isn't the default one.
+    let _other = Server::start(&dirs, "other");
+    fails(&dirs, 4, &["api", "list"]);
+    ok(&dirs, &["--server", "other", "api", "list"]);
+}
+
+#[test]
+fn runtime_dir_from_the_environment() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+    let r = Run::from(
+        baud()
+            .env("XDG_RUNTIME_DIR", dirs.runtime())
+            .args(["--json", "session", "list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(r.json(), json!({"sessions": []}));
+}
+
+#[test]
+fn usage_errors() {
+    let dirs = Dirs::new();
+
+    // Caught by the argument parser: 2, as JSON when --json is anywhere
+    // before `--`.
+    let e = fails(&dirs, 2, &["session", "bogus"]);
+    assert_eq!(e["name"], "usage");
+    let r = run(&dirs, &["session", "bogus", "--json"]);
+    assert_eq!(r.json_error(2)["name"], "usage");
+    let r = run(&dirs, &["session", "new-split", "1"]);
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("--direction"), "{}", r.stderr);
+    let r = run(&dirs, &[]);
+    assert_eq!(r.code, 2);
+
+    // Caught before connecting (no server runs here, which would be 4).
+    let e = fails(&dirs, 2, &["--server", "../x", "api", "list"]);
+    assert!(str_of(&e["message"]).contains("server name"), "{e}");
+    let r = Run::from(
+        baud()
+            .args(["--json", "--runtime-dir", "relative", "api", "list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(r.json_error(2)["name"], "usage");
+
+    // Help and version succeed.
+    for args in [&["--help"][..], &["session", "--help"], &["--version"]] {
+        let r = Run::from(baud().args(args).output().unwrap());
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+        assert!(!r.stdout.is_empty());
+    }
+    let r = Run::from(baud().arg("--help").output().unwrap());
+    assert!(r.stdout.contains("Exit status:"), "{}", r.stdout);
+}

@@ -14,8 +14,7 @@ use rustix::io::Errno;
 
 use super::BindError;
 
-/// Name of the directory created inside `$XDG_RUNTIME_DIR`.
-pub const DIR_NAME: &str = "baud";
+use baud_proto::local::DIR_NAME;
 
 /// The server's private runtime directory, held open.
 #[derive(Debug)]

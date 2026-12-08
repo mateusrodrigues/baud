@@ -168,8 +168,11 @@ code `baud-proto` defines.
 
 - **TODO**: whether `data` carries the name, so clients can show it without a
   code table. (#24)
-- **TODO**: how the CLI's exit codes map from these (for example `not_found`
-  and `ambiguous` to "target not found or ambiguous").
+The `baud` CLI turns these into its exit status: `not_found` and
+`ambiguous` exit 3 (target not found or ambiguous), `invalid_params` and
+`method_not_found` exit 2 (bad usage), and every other code exits 1
+(failed). `--json` prints the error's name, message, code and data. See
+`crates/cli/README.md` for the whole exit status table.
 
 ## Schemas
 

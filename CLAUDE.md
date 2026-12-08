@@ -56,12 +56,16 @@ Push relay and distro packaging live in separate repos.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
 - `crates/proto` (`baud-proto`): wire protocol types. So far the control
   plane: the JSON-RPC envelope, error codes, methods (the handshake,
-  introspection and the first `session.*` methods), versions and the JSON
-  Schemas generated from them (spec in `spec/protocol.md`).
+  introspection and the first `session.*` methods), versions, the JSON
+  Schemas generated from them (spec in `spec/protocol.md`), and the local
+  socket's path (`local`), which server and clients share.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
-- `crates/cli` (`baud-cli`): the `baud` binary.
+- `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
+  control plane: `api list|describe|call` and the `session` verbs, with
+  `--json` and the exit status contract (see its README). Its tests run
+  the binary against a daemon started in the test process.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed) plus the
   `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
@@ -71,7 +75,7 @@ Push relay and distro packaging live in separate repos.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-`client-core`, `auth`, `ffi` and `cli` are still stubs.
+`client-core`, `auth` and `ffi` are still stubs.
 
 Outside the crates:
 
@@ -105,6 +109,8 @@ cargo xtask ci netsim
 
 # Run a server in the foreground (Ctrl-C stops it); --help for options
 cargo run -p baud-server
+# Drive it with the CLI (--help lists verbs and exit codes)
+cargo run -p baud-cli -- session list
 
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings

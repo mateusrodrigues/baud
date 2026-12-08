@@ -49,9 +49,10 @@ jobs:
         # depends on baud-vt and baud-proto, so `server` matches crates/vt/
         # and crates/proto/ too, and the ghostty jobs (which also build
         # baud-server's ghostty feature) match crates/server/ and
-        # crates/proto/. When a crate gains a path dependency on
-        # another workspace crate, add that crate's directory to the
-        # dependent target's pattern.
+        # crates/proto/. baud-cli depends on baud-proto, and its tests on
+        # baud-server, all inside `server`'s pattern. When a crate gains a
+        # path dependency on another workspace crate, add that crate's
+        # directory to the dependent target's pattern.
         #
         # baud-proto's tests read the checked-in schemas and error table in
         # spec/, so a spec-only change runs `server` (which tests baud-proto;

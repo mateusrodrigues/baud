@@ -55,17 +55,18 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use baud_proto::local;
 use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::net::{self as rnet, AddressFamily, SocketAddrUnix, SocketType};
 
+pub use baud_proto::local::DIR_NAME;
 pub use error::BindError;
 pub use peer::PeerCredentials;
-pub use runtime_dir::DIR_NAME;
 use runtime_dir::{RuntimeDir, file_type, mode_bits};
 
 /// The default server name: the socket is `default.sock`.
-pub const DEFAULT_NAME: &str = "default";
+pub const DEFAULT_NAME: &str = local::DEFAULT_SERVER;
 
 /// Longest socket path `sockaddr_un` holds, including the trailing NUL.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -93,14 +94,13 @@ impl ListenerConfig {
     /// A listener under `$XDG_RUNTIME_DIR`. Fails if it is unset, empty or
     /// relative (the spec says to ignore a relative value).
     pub fn from_env() -> Result<Self, BindError> {
-        Self::from_runtime_dir_var(std::env::var_os("XDG_RUNTIME_DIR"))
+        Self::from_runtime_dir_var(std::env::var_os(local::RUNTIME_DIR_VAR))
     }
 
     fn from_runtime_dir_var(value: Option<OsString>) -> Result<Self, BindError> {
-        match value.map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => Ok(Self::new(dir)),
-            _ => Err(BindError::NoRuntimeDir),
-        }
+        local::runtime_dir_from(value)
+            .map(Self::new)
+            .ok_or(BindError::NoRuntimeDir)
     }
 
     /// Names the server, so several can run side by side: the socket is
@@ -126,9 +126,7 @@ impl ListenerConfig {
 
     /// Where the socket will be: `<runtime dir>/baud/<name>.sock`.
     pub fn socket_path(&self) -> PathBuf {
-        self.runtime_dir
-            .join(DIR_NAME)
-            .join(format!("{}.sock", self.name))
+        local::socket_path(&self.runtime_dir, &self.name)
     }
 }
 
