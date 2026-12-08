@@ -97,6 +97,31 @@ fn printf_output_is_read_back() {
 }
 
 #[test]
+fn output_of_programs_that_exit_at_once_is_not_lost() {
+    // On FreeBSD, a session leader that exits while anything else holds its
+    // terminal open gets the terminal revoked, which discards the output not
+    // yet read. Many short programs spawned from several threads at once
+    // would hit that if the server, or a child another thread forks, ever
+    // held the slave when the program exits.
+    let workers: Vec<_> = (0..8)
+        .map(|worker| {
+            thread::spawn(move || {
+                for i in 0..25 {
+                    let text = format!("{worker}-{i}");
+                    let (mut pty, output) =
+                        Pty::spawn(PtyCommand::new("printf").args(["%s", &text])).unwrap();
+                    assert_eq!(read_to_eof(&output), text.as_bytes());
+                    assert!(pty.wait().unwrap().success());
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn input_reaches_the_child() {
     let (mut pty, output) = Pty::spawn(&PtyCommand::new("cat")).unwrap();
     pty.write_all(b"ping\n").unwrap();

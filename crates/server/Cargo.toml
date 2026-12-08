@@ -20,11 +20,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 
+# libc: signal dispositions and getpwuid_r for the PTY layer, and getpeereid
+# for the local listener's peer check on macOS and the BSDs.
 [target.'cfg(unix)'.dependencies]
-portable-pty = "0.9.0"
-rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
-
-# getpeereid for the local listener's peer check on macOS and the BSDs.
-[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
 libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "pty", "stdio", "termios"] }
 
