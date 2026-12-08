@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
@@ -106,20 +107,28 @@ fn serve_frames(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>, stream
     let outbox = Outbox::new();
     conn.out = Out::Frames(Arc::clone(&outbox));
     thread::scope(|scope| {
-        /// Stops the writer if the reader panics, so the scope doesn't wait
-        /// on it forever. Otherwise the reader stops it below.
-        struct CloseOnPanic<'a>(&'a Outbox);
-        impl Drop for CloseOnPanic<'_> {
+        /// Stops the writer however the reader ends, a panic included, so
+        /// the scope never waits on it forever: closing the outbox wakes a
+        /// writer waiting for frames, and shutting the socket down fails a
+        /// write the kernel is blocking on.
+        struct Stop<'a>(&'a Outbox, &'a UnixStream);
+        impl Drop for Stop<'_> {
             fn drop(&mut self) {
-                if thread::panicking() {
-                    self.0.close();
-                }
+                self.0.close();
+                let _ = self.1.shutdown(Shutdown::Both);
             }
         }
-        let _guard = CloseOnPanic(&outbox);
+        let stop = Stop(&outbox, stream);
+        let (done_tx, done) = mpsc::sync_channel::<()>(1);
         let writer = thread::Builder::new()
             .name("baud-conn-out".into())
-            .spawn_scoped(scope, || write_frames(&outbox, stream));
+            .spawn_scoped(scope, {
+                let outbox = &*outbox;
+                move || {
+                    write_frames(outbox, stream);
+                    drop(done_tx);
+                }
+            });
         if let Err(e) = writer {
             log(format_args!("cannot start a connection's writer: {e}"));
             return;
@@ -138,23 +147,25 @@ fn serve_frames(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>, stream
             }
         };
         conn.unsubscribe_all(&outbox);
-        if clean {
-            outbox.close();
-        } else {
+        if !clean {
             // Let the error response out before the connection closes, but
             // don't wait long on a client that doesn't read.
-            let _ = stream.set_write_timeout(Some(DRAIN_TIMEOUT));
             outbox.drain();
+            let _ = done.recv_timeout(DRAIN_TIMEOUT);
         }
+        drop(stop);
     });
 }
 
 /// The writer thread: sends frames until the outbox closes or the socket
-/// fails.
+/// fails. A failed write ends the connection: shutting the socket down ends
+/// the reader too, so it doesn't go on handling calls whose replies can't be
+/// sent.
 fn write_frames(outbox: &Outbox, mut stream: &UnixStream) {
     while let Some(frame) = outbox.next() {
         if stream.write_all(&frame).is_err() {
             outbox.close();
+            let _ = stream.shutdown(Shutdown::Both);
             return;
         }
     }
@@ -187,12 +198,12 @@ struct Conn<'a> {
     /// Set once the handshake succeeds.
     client: Option<ClientId>,
     out: Out<'a>,
-    /// Subscriptions by handle, until `block.unsubscribe`. A handle whose
-    /// block closed stays here, its input failing quietly.
+    /// Subscriptions by handle, until `block.unsubscribe` or the block
+    /// closes (pruned when next looked at: see `prune_closed`).
     subs: HashMap<PaneHandle, Sub>,
     /// The next handle to give out. Handles below it were given out (some
     /// may be retired); handles from it on never were.
-    next_handle: u32,
+    next_handle: u64,
     /// A pane whose output may flow once the reply being handled is queued.
     start_after_reply: Option<PaneHandle>,
 }
@@ -349,12 +360,16 @@ impl Conn<'_> {
 
     fn subscribe(&mut self, p: proto_block::SubscribeParams) -> CallResult {
         let outbox = self.outbox(proto_block::Subscribe::NAME)?;
-        let pane = PaneHandle::new(self.next_handle).ok_or_else(|| {
-            ErrorObject::new(
-                ErrorCode::InternalError,
-                "this connection has used up its pane handles",
-            )
-        })?;
+        self.prune_closed();
+        let pane = u32::try_from(self.next_handle)
+            .ok()
+            .and_then(PaneHandle::new)
+            .ok_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::InternalError,
+                    "this connection has used up its pane handles",
+                )
+            })?;
         // Room for the pane's output before the tap can send any; it stays
         // held back until the response is queued.
         outbox.add_pane(pane);
@@ -412,18 +427,28 @@ impl Conn<'_> {
 
     fn unsubscribe(&mut self, p: proto_block::UnsubscribeParams) -> CallResult {
         let outbox = self.outbox(proto_block::Unsubscribe::NAME)?;
+        self.prune_closed();
         let sub = PaneHandle::new(p.pane).and_then(|pane| Some((pane, self.subs.remove(&pane)?)));
         let Some((pane, sub)) = sub else {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("no subscription has pane handle {}", p.pane),
-            ));
+            let message = match PaneHandle::new(p.pane) {
+                Some(pane) if self.given_out(pane) => {
+                    format!("pane handle {pane} is retired (unsubscribed, or its block closed)")
+                }
+                _ => format!("no subscription has pane handle {}", p.pane),
+            };
+            return Err(ErrorObject::new(ErrorCode::InvalidParams, message));
         };
         // Output the writer already took goes out before this response;
         // nothing for the handle comes after it.
         sub.tap.unsubscribe(&outbox, pane);
         outbox.remove_pane(pane);
         to_value(proto_block::UnsubscribeResult {})
+    }
+
+    /// Forgets subscriptions whose block closed: their handles are retired
+    /// (the server sends, or has sent, a closed frame for each).
+    fn prune_closed(&mut self) {
+        self.subs.retain(|_, sub| !sub.tap.is_closed());
     }
 
     fn unsubscribe_all(&mut self, outbox: &Outbox) {
@@ -448,10 +473,13 @@ impl Conn<'_> {
     /// handle that was, but has no subscription now, is late (the handle was
     /// retired), not wrong.
     fn given_out(&self, pane: PaneHandle) -> bool {
-        pane.get() < self.next_handle
+        u64::from(pane.get()) < self.next_handle
     }
 
     fn input(&mut self, pane: PaneHandle, offset: u64, data: Vec<u8>) -> Step {
+        if self.subs.get(&pane).is_some_and(|sub| sub.tap.is_closed()) {
+            self.subs.remove(&pane);
+        }
         let Some(sub) = self.subs.get_mut(&pane) else {
             if self.given_out(pane) {
                 return Step::Continue;
@@ -531,8 +559,14 @@ impl Conn<'_> {
                     log(format_args!("cannot send a response: {e}"));
                     io::Error::other(e)
                 })?;
-                outbox.push_control(frame);
-                Ok(())
+                if outbox.push_control(frame) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the connection is closing",
+                    ))
+                }
             }
         }
     }

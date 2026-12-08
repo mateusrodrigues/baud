@@ -66,8 +66,9 @@ Because decoding is strict, every valid frame has exactly one encoding.
 - **Pane handles.** A frame names a pane by a per-connection *handle*, a
   nonzero u32 the server gives out when the client subscribes to the pane
   (`block.subscribe`, see [control-plane.md](control-plane.md)), not by its
-  16-byte block id. A handle stays valid until a `closed` frame for it, or the
-  response to `block.unsubscribe`; it is never reused on the same connection.
+  16-byte block id. A handle stays valid until its block closes (the server
+  then sends a `closed` frame for it) or the response to `block.unsubscribe`;
+  it is never reused on the same connection.
   Frames for a retired handle that were already in flight (acks, input) are
   ignored; frames for a handle the server never gave out are a protocol error.
 - **Output offsets.** An output frame's `seq` is the pane's byte offset of its

@@ -117,6 +117,11 @@ impl Tap {
             .retain(|(o, p)| !(std::ptr::eq(o.as_ptr(), outbox) && *p == pane));
     }
 
+    /// Whether the pane's block closed.
+    pub(super) fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
     /// The pane's block closed: tells every subscriber where its stream
     /// ended, and forwards nothing more.
     pub(super) fn close(&self) {
@@ -279,15 +284,17 @@ impl Outbox {
         lock(&self.state)
     }
 
-    /// Queues an encoded control frame.
-    pub(super) fn push_control(&self, frame: Vec<u8>) {
+    /// Queues an encoded control frame. Returns false, queueing nothing,
+    /// once the outbox is closing.
+    pub(super) fn push_control(&self, frame: Vec<u8>) -> bool {
         let mut state = self.lock();
         if state.closed || state.draining {
-            return;
+            return false;
         }
         state.control.push_back(frame);
         drop(state);
         self.ready.notify_one();
+        true
     }
 
     /// Makes room for `pane`'s output, held back until
@@ -311,6 +318,9 @@ impl Outbox {
 
     fn push_output(&self, pane: PaneHandle, offset: u64, data: &Arc<[u8]>) {
         let mut state = self.lock();
+        if state.closed || state.draining {
+            return;
+        }
         let Some(p) = state.panes.get_mut(&pane) else {
             return;
         };
@@ -552,7 +562,7 @@ mod tests {
         started(&outbox, &tap2, 2);
         tap1.output(vec![1; MAX_OUTPUT_FRAME * 2]);
         tap2.output(vec![2; 3]);
-        outbox.push_control(Frame::Control("{}".into()).to_bytes().unwrap());
+        assert!(outbox.push_control(Frame::Control("{}".into()).to_bytes().unwrap()));
         assert_eq!(try_next(&outbox), Some(Frame::Control("{}".into())));
         assert_eq!(try_next(&outbox).unwrap().pane(), Some(pane(1)));
         assert_eq!(try_next(&outbox), Some(output(2, 0, &[2; 3])));
@@ -665,7 +675,7 @@ mod tests {
         let outbox = Outbox::new();
         started(&outbox, &tap, 1);
         tap.output(b"out".to_vec());
-        outbox.push_control(Frame::Control("{}".into()).to_bytes().unwrap());
+        assert!(outbox.push_control(Frame::Control("{}".into()).to_bytes().unwrap()));
         outbox.drain();
         assert!(outbox.next().is_some());
         assert_eq!(outbox.next(), None);

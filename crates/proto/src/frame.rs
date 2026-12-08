@@ -365,6 +365,8 @@ impl Header {
     /// Builds the frame from this header and its payload, checking the
     /// payload.
     pub fn with_payload(self, payload: Vec<u8>) -> Result<Frame, FrameError> {
+        // The fields are public: this header may not come from `parse`.
+        self.check()?;
         if payload.len() != self.len as usize {
             return Err(FrameError::PayloadLength {
                 ty: self.ty,

@@ -1094,7 +1094,12 @@ fn typed_input_comes_back_as_acked_output_frames() {
             offset: end
         })
     );
-    // Late input and acks for a retired handle are ignored.
+    // Its handle is retired: unsubscribing it is an error, and late input
+    // and acks for it are ignored.
+    assert_eq!(
+        c.err("block.unsubscribe", json!({"pane": pane.get()})),
+        code(ErrorCode::InvalidParams)
+    );
     c.send(&input(pane, 12, b"late\n"));
     c.send(&Frame::Ack {
         pane,
@@ -1250,5 +1255,33 @@ impl FrameClient {
         let list: SessionListResult =
             serde_json::from_value(self.ok("session.list", json!({}))).unwrap();
         list.sessions.len()
+    }
+}
+
+/// A client that stops reading while its pane floods leaves the writer
+/// thread blocked in a write. Ending the connection must not wait on it.
+#[test]
+fn a_client_that_stops_reading_doesnt_hold_its_connection_open() {
+    let dirs = Dirs::new();
+    let server = Server::start(dirs.config());
+    let events = server.events.subscribe(Filter::all());
+    for bad in [false, true] {
+        let mut c = FrameClient::hello(&dirs.socket());
+        let new: SessionCreateResult =
+            serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
+        c.subscribe(&new.block);
+        // Don't read: the socket's buffers fill and the writer blocks.
+        thread::sleep(Duration::from_millis(300));
+        if bad {
+            // A protocol error the server can't deliver: it gives up after
+            // its drain timeout.
+            c.send_raw(&[0xff; 18]);
+        } else {
+            // The client is done sending.
+            c.writer.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        wait_for(&events, "client disconnected", |e| {
+            matches!(e, Event::ClientDisconnected { .. })
+        });
     }
 }

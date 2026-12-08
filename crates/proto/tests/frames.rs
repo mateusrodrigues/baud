@@ -272,6 +272,24 @@ fn encode_refuses_what_decode_would_reject() {
 }
 
 #[test]
+fn with_payload_checks_a_hand_made_header() {
+    let header = |ty, pane, seq, len| Header { ty, pane, seq, len };
+    let cases = [
+        (header(FrameType::Output, None, 0, 1), vec![b'x']),
+        (header(FrameType::Ack, Some(pane(1)), 0, 0), vec![]),
+        (header(FrameType::Control, None, 0, 0), vec![]),
+        (
+            header(FrameType::Control, Some(pane(1)), 0, 2),
+            b"{}".to_vec(),
+        ),
+        (header(FrameType::Control, None, 7, 2), b"{}".to_vec()),
+    ];
+    for (h, payload) in cases {
+        assert!(h.with_payload(payload).is_err(), "{h:?}");
+    }
+}
+
+#[test]
 fn senders() {
     assert_eq!(FrameType::Control.sender(), Sender::Both);
     assert_eq!(FrameType::Output.sender(), Sender::Server);

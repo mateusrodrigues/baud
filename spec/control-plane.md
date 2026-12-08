@@ -150,7 +150,10 @@ frames in the handshake; on a line-framed connection they fail with
 the block's ID, a pane handle for data plane frames and the output offset the
 stream starts at. Subscribing twice to one block on one connection is
 `invalid_params`, as is a block with no running program (restored, not yet
-resumed). See [data-plane.md](data-plane.md#subscribing) for what follows on
+resumed). Unsubscribing a handle that is retired, because it was already
+unsubscribed or its block closed, is `invalid_params`; a block that closed
+still gets its `closed` frame. See
+[data-plane.md](data-plane.md#subscribing) for what follows on
 the data plane. They are provisional: attach (#26) adds the snapshot and
 scrollback.
 
