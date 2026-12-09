@@ -5,16 +5,27 @@ use crate::metrics::Metrics;
 use crate::proto::*;
 use bytes::Bytes;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub const PANES: usize = 2;
-/// Bytes of "screen" a snapshot carries (stands in for a serialized
-/// libghostty-vt screen; ~200x50 cells with attributes, compressed).
-pub const SNAP_BYTES: usize = 8 * 1024;
+/// Bytes of "screen" a snapshot carries (stands in for a snapshot-on-lag:
+/// the VT bytes of a screen without scrollback). 16 KB, the budget set in
+/// issue #33, unless `--snap-kb` says otherwise; measured sizes are in
+/// `crates/vt/README.md`.
+static SNAP_BYTES: AtomicUsize = AtomicUsize::new(16 * 1024);
+
+pub fn set_snap_bytes(n: usize) {
+    SNAP_BYTES.store(n, Ordering::Relaxed);
+}
+
+pub fn snap_bytes() -> usize {
+    SNAP_BYTES.load(Ordering::Relaxed)
+}
+
 /// Output coalescing interval (about one frame at 60 Hz).
 pub const FRAME: Duration = Duration::from_millis(16);
 
@@ -114,7 +125,7 @@ impl Server {
             .map(|_| Pane {
                 flooding: false,
                 offset: 0,
-                screen: VecDeque::with_capacity(SNAP_BYTES),
+                screen: VecDeque::with_capacity(snap_bytes()),
                 subs: vec![],
             })
             .collect();
@@ -132,9 +143,10 @@ impl Server {
     fn emit(p: &mut Pane, id: u8, data: Bytes) {
         let off = p.offset;
         p.offset += data.len() as u64;
-        let tail = &data[data.len().saturating_sub(SNAP_BYTES)..];
+        let snap = snap_bytes();
+        let tail = &data[data.len().saturating_sub(snap)..];
         p.screen.extend(tail.iter().copied());
-        let excess = p.screen.len().saturating_sub(SNAP_BYTES);
+        let excess = p.screen.len().saturating_sub(snap);
         p.screen.drain(..excess);
         for s in &p.subs {
             s.push(id, off, data.clone());
@@ -288,7 +300,7 @@ impl Server {
         let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
         let mut rtt = Duration::from_millis(100);
         loop {
-            sub.set_limit((2 * cap as usize).max(4 * SNAP_BYTES));
+            sub.set_limit((2 * cap as usize).max(4 * snap_bytes()));
             sub.wait_nonempty().await;
             // Coalesce: at most one send per frame interval.
             let since = last_send.elapsed();
@@ -319,7 +331,7 @@ impl Server {
                     }
                     limited = false;
                     last_adjust = Instant::now();
-                    sub.set_limit((2 * cap as usize).max(4 * SNAP_BYTES));
+                    sub.set_limit((2 * cap as usize).max(4 * snap_bytes()));
                 }
                 let inflight = wire_sent.saturating_sub(flow.acked.load(Ordering::Relaxed));
                 if inflight < cap {
@@ -335,7 +347,7 @@ impl Server {
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
-            let lag_limit = (2 * cap as usize).max(4 * SNAP_BYTES);
+            let lag_limit = (2 * cap as usize).max(4 * snap_bytes());
             let (queued, ovf) = sub.peek();
             let mut snap = ovf || queued > lag_limit;
             let mut data = None;

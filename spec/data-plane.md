@@ -288,6 +288,15 @@ carry no title or OSC 7501/7577 sequences; the control plane reports those.
 (default 1,000). Lines it leaves out, numbered `0..scrollback - lines` from
 the oldest the server keeps, can be read later with `block.scrollback`.
 
+- Size budget (#33): 16 KB per snapshot, at most 32 KB, so that
+  recovery from snapshot-on-lag (#28) stays fast on slow links. A
+  snapshot-on-lag carries the screen only (`scrollback` 0), which for real
+  programs measured is at most about 16 KB without compression. An attach
+  with the default 1,000 lines is 55-207 KB, over the budget; whether to
+  lower the default, size it to the link or compress snapshot frames is
+  open (#154). Measurements in
+  [crates/vt/README.md](../crates/vt/README.md#snapshot-sizes-issue-33).
+
 ### Scrollback on demand
 
 A client fetches scrollback the snapshot left out with `block.scrollback`,

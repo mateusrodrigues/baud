@@ -28,12 +28,14 @@ compares four designs while one pane floods 10 MB/s:
 It measures keypress-to-echo latency in a quiet pane, Ctrl-C-to-prompt time in
 the flooding pane, and a fast and a slow client sharing one server. The pane is
 a byte generator standing in for a PTY and terminal state; the snapshot is its
-last 8 KB.
+last 16 KB, the snapshot budget (`--snap-kb` to change it; measured
+sizes in `crates/vt/README.md`).
 
 ```sh
 cargo run --release --example sync_bench                 # full suite, ~15 min
 cargo run --release --example sync_bench -- --gate       # CI gate, ~1 min
 cargo run --release --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
+cargo run --release --example sync_bench -- --gate --snap-kb 32   # another snapshot size
 ```
 
 The gate runs the `baud` design and fails if, on 3G, typing under flood is more

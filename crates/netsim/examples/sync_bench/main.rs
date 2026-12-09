@@ -446,6 +446,10 @@ async fn main() -> Result<()> {
         .iter()
         .position(|a| a == "--scenario")
         .map(|i| args[i + 1].clone());
+    if let Some(i) = args.iter().position(|a| a == "--snap-kb") {
+        let kb: usize = args[i + 1].parse().expect("--snap-kb takes a number of KB");
+        server::set_snap_bytes(kb * 1024);
+    }
     let flood_rate = flood_mb * 1e6;
     let certs = certs();
     if args.iter().any(|a| a == "--gate") {
@@ -478,8 +482,9 @@ async fn main() -> Result<()> {
         .collect();
     let want = |s: &str| scen.as_deref().is_none_or(|x| x.split(',').any(|y| y == s));
     println!(
-        "flood rate {flood_mb} MB/s, {KEYS} keys at {} ms intervals\n",
-        KEY_GAP.as_millis()
+        "flood rate {flood_mb} MB/s, {KEYS} keys at {} ms intervals, {} KB snapshots\n",
+        KEY_GAP.as_millis(),
+        server::snap_bytes() / 1024
     );
 
     if want("typing") {
