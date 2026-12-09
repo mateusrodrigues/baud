@@ -7,7 +7,8 @@
 //! can't be shared between threads, so the terminal never leaves that
 //! thread: the [`Pane`] handle talks to it through a channel, and everything
 //! that reads the screen ([`Pane::snapshot`], [`Pane::scrollback`],
-//! [`Pane::inspect`]) is a request the pane thread answers.
+//! [`Pane::inspect`], and a [`PaneReader`]'s reads) is a request the pane
+//! thread answers.
 //!
 //! ```text
 //!  PTY reader thread ──output──▶ pane thread ──▶ terminal.feed()
@@ -26,15 +27,14 @@
 //!   fed to the terminal. That count is the pane's *output offset*: byte `n`
 //!   of the program's output (from 0, as read from the PTY, before the
 //!   terminal parses it) is at offset `n`. A read tagged with offset `n`
-//!   ([`PaneSnapshot`], [`PaneScrollback`]) reflects output bytes `0..n`,
-//!   all of them, and none after. Attach builds on this: send a snapshot
-//!   taken at `n`, then the output from offset `n` on, and the client's
-//!   terminal sees every byte once. Offsets only grow; resizes, reads and
-//!   input don't change them. An offset can fall inside an escape sequence
-//!   or a UTF-8 character (it is wherever a PTY read ended), and a snapshot
-//!   doesn't carry the parser's state there, so a client that applies a
-//!   snapshot and then parses from its offset can misread those first
-//!   bytes; attach has to deal with that.
+//!   ([`PaneSnapshot`], [`PaneScrollback`], [`PaneReplay`]) reflects output
+//!   bytes `0..n`, all of them, and none after. Attach builds on this: send
+//!   a replay taken at `n`, then the output from offset `n` on, and the
+//!   client's terminal sees every byte once. Offsets only grow; resizes,
+//!   reads and input don't change them. An offset can fall inside an escape
+//!   sequence or a UTF-8 character (it is wherever a PTY read ended); a
+//!   replay ends with the bytes of that unfinished sequence, so the client's
+//!   parser is in the same state when the output from `n` arrives.
 //! - **Input**: [`Pane::write`] queues bytes for a separate input thread, as
 //!   do the engine's own replies to queries. Queueing never blocks, so a
 //!   program that stops reading input while it floods output (or the
@@ -53,7 +53,9 @@
 //! - **Output tap**: [`Pane::spawn_with_output`] also takes an
 //!   [`OutputSink`] that receives every chunk of output, on the pane thread,
 //!   in order, right after the terminal has been fed it. The data plane
-//!   forwards output to clients from there.
+//!   forwards output to clients from there, and
+//!   [`PaneReader::at_offset`] runs a job between two chunks, so it can
+//!   read the terminal and start forwarding at the same offset.
 //!
 //! The pane outlives its program: after [`PaneEvent::Exited`] the screen can
 //! still be read until the [`Pane`] is dropped. Dropping it kills the program
@@ -71,10 +73,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use baud_vt::{DefaultTerminal, OscTerminator, Row, Size, Snapshot, Terminal};
+use baud_vt::{DefaultTerminal, OscTerminator, Replay, Row, Size, Snapshot, Terminal};
 
 use crate::pty::{ExitStatus, Pty, PtyCommand, PtyInput, PtyInputCanceller, PtyOutput, PtySize};
 
@@ -111,6 +113,12 @@ const REPLY_ALLOWANCE: usize = 64 * 1024;
 /// right after it closes the PTY, but may not be reapable yet when EOF
 /// arrives.
 const EOF_POLL_START: Duration = Duration::from_millis(1);
+
+/// The most output the pane thread feeds its terminal at once. Between two
+/// slices it runs the jobs that came meanwhile, so a flood of output (up to
+/// the PTY's whole buffer, slow to feed in a debug build of an engine) never
+/// keeps a snapshot or an attach waiting for long.
+const FEED_SLICE: usize = 4 * 1024;
 
 /// Options for a new pane. The initial size comes from the [`PtyCommand`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +197,33 @@ pub struct PaneScrollback {
     pub rows: Vec<Row>,
 }
 
+/// A pane's terminal state as VT bytes ([`Terminal::replay`]) and the
+/// output offset it was taken at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneReplay {
+    /// The output offset, as for [`PaneSnapshot::offset`]. The replay ends
+    /// with the parser's unfinished sequence, if any, so the output from
+    /// this offset on parses the same way after it as in the pane.
+    pub offset: u64,
+    pub replay: Replay,
+}
+
+/// Lines of a pane's scrollback as VT bytes ([`Terminal::scrollback_vt`])
+/// and the output offset they were read at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneScrollbackVt {
+    /// The output offset, as for [`PaneScrollback::offset`].
+    pub offset: u64,
+    /// Lines of scrollback the pane held at that offset.
+    pub scrollback_len: usize,
+    /// The number of the first line read: the start of the requested range,
+    /// or `scrollback_len` if that was past the end.
+    pub start: usize,
+    /// How many lines `vt` holds.
+    pub lines: usize,
+    pub vt: Vec<u8>,
+}
+
 /// Receives a pane's [`PaneEvent`]s on the pane thread. It must not block
 /// for long (output stops while it runs) and must not call the pane's own
 /// methods (they would wait for the thread it is running on, so they fail
@@ -221,10 +256,39 @@ enum Msg {
 /// thread has stopped (it panicked) and with [`io::ErrorKind::Deadlock`] if
 /// called from the pane's own event sink.
 pub struct Pane {
-    requests: Sender<Msg>,
+    jobs: Jobs,
     input: Arc<InputQueue>,
     thread: Option<JoinHandle<()>>,
     pid: u32,
+}
+
+/// Sends jobs to a pane thread and waits for their results.
+#[derive(Clone)]
+struct Jobs {
+    requests: Sender<Msg>,
+    /// The pane thread, which must never wait for itself.
+    thread: ThreadId,
+}
+
+impl Jobs {
+    fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut PaneState) -> R + Send + 'static,
+    ) -> io::Result<R> {
+        if self.thread == thread::current().id() {
+            return Err(io::Error::new(
+                io::ErrorKind::Deadlock,
+                "a pane can't wait for itself (called from its event sink)",
+            ));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move |state| {
+            let _ = tx.send(f(state));
+        });
+        let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "the pane thread has stopped");
+        self.requests.send(Msg::Run(job)).map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())
+    }
 }
 
 impl Pane {
@@ -303,7 +367,10 @@ impl Pane {
 
         std::mem::forget(input_guard);
         Ok(Pane {
-            requests,
+            jobs: Jobs {
+                requests,
+                thread: thread.thread().id(),
+            },
             input,
             thread: Some(thread),
             pid,
@@ -393,6 +460,13 @@ impl Pane {
         self.call(move |s| f(&s.terminal))
     }
 
+    /// A handle that reads the terminal like this one, for threads that don't
+    /// hold the pane. It doesn't keep the pane alive: once the pane is
+    /// dropped, its reads fail with [`io::ErrorKind::BrokenPipe`].
+    pub fn reader(&self) -> PaneReader {
+        PaneReader(self.jobs.clone())
+    }
+
     /// Kills the program (SIGHUP, then SIGKILL after about 200 ms, see
     /// [`Pty::kill`]) and returns its exit status. Does nothing but return
     /// the status if it has already exited. The exit is reported to the
@@ -405,25 +479,61 @@ impl Pane {
         &self,
         f: impl FnOnce(&mut PaneState) -> R + Send + 'static,
     ) -> io::Result<R> {
-        if self.on_pane_thread() {
-            return Err(io::Error::new(
-                io::ErrorKind::Deadlock,
-                "a pane can't wait for itself (called from its event sink)",
-            ));
-        }
-        let (tx, rx) = mpsc::sync_channel(1);
-        let job: Job = Box::new(move |state| {
-            let _ = tx.send(f(state));
-        });
-        let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "the pane thread has stopped");
-        self.requests.send(Msg::Run(job)).map_err(|_| stopped())?;
-        rx.recv().map_err(|_| stopped())
+        self.jobs.call(f)
+    }
+}
+
+/// Reads a pane's terminal from any thread; see [`Pane::reader`]. Cheap to
+/// clone. Its methods fail as the [`Pane`]'s do.
+#[derive(Clone)]
+pub struct PaneReader(Jobs);
+
+impl PaneReader {
+    /// The terminal's state as VT bytes, with up to `scrollback` lines of
+    /// scrollback ([`Terminal::replay`]), as of every byte the pane has fed
+    /// so far, and the output offset that is.
+    pub fn replay(&self, scrollback: usize) -> io::Result<PaneReplay> {
+        self.0.call(move |s| PaneReplay {
+            offset: s.fed,
+            replay: s.terminal.replay(scrollback),
+        })
     }
 
-    fn on_pane_thread(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|t| t.thread().id() == thread::current().id())
+    /// The scrollback lines in `range` as VT bytes
+    /// ([`Terminal::scrollback_vt`]), as of every byte the pane has fed so
+    /// far, and the output offset that is. Lines are numbered as for
+    /// [`Pane::scrollback`].
+    pub fn scrollback_vt(&self, range: Range<usize>) -> io::Result<PaneScrollbackVt> {
+        self.0.call(move |s| {
+            let scrollback_len = s.terminal.scrollback_len();
+            let start = range.start.min(scrollback_len);
+            let end = range.end.clamp(start, scrollback_len);
+            PaneScrollbackVt {
+                offset: s.fed,
+                scrollback_len,
+                start,
+                lines: end - start,
+                vt: s.terminal.scrollback_vt(start..end),
+            }
+        })
+    }
+
+    /// Runs `f` on the pane thread between two chunks of output, with the
+    /// output offset and the terminal as of that offset, and returns its
+    /// result. Output after the offset reaches the pane's output sink only
+    /// once `f` returns, so `f` can read the terminal and start forwarding
+    /// output at the same offset. Like [`Pane::inspect`], `f` must be quick.
+    pub fn at_offset<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(u64, &dyn Terminal) -> R + Send + 'static,
+    ) -> io::Result<R> {
+        self.0.call(move |s| f(s.fed, &s.terminal))
+    }
+}
+
+impl fmt::Debug for PaneReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaneReader").finish_non_exhaustive()
     }
 }
 
@@ -456,7 +566,7 @@ impl Drop for Pane {
     fn drop(&mut self) {
         // Queued input is discarded: the program is about to be killed.
         self.input.close();
-        let _ = self.requests.send(Msg::Shutdown);
+        let _ = self.jobs.requests.send(Msg::Shutdown);
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
@@ -662,15 +772,30 @@ impl PaneState {
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
+        // Output is buffered that no wakeup will report: feed it a slice at
+        // a time, between messages.
+        let mut backlog = false;
         loop {
-            let msg = match self.wait_limit() {
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(limit) => rx.recv_timeout(limit),
+            let msg = if backlog {
+                match rx.try_recv() {
+                    Ok(msg) => Ok(msg),
+                    Err(TryRecvError::Empty) => {
+                        backlog = self.feed_slice();
+                        self.check_exit();
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                }
+            } else {
+                match self.wait_limit() {
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(limit) => rx.recv_timeout(limit),
+                }
             };
             match msg {
                 Ok(Msg::Output) => {
                     self.pending.store(false, Ordering::Release);
-                    self.feed_available();
+                    backlog = self.feed_slice();
                 }
                 Ok(Msg::Run(job)) => job(&mut self),
                 Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
@@ -695,10 +820,15 @@ impl PaneState {
         }
     }
 
-    /// Feeds whatever output is buffered to the terminal. Returns whether
-    /// there was any.
-    fn feed_available(&mut self) -> bool {
-        match self.output.try_recv() {
+    /// Feeds whatever output is buffered to the terminal.
+    fn feed_available(&mut self) {
+        while self.feed_slice() {}
+    }
+
+    /// Feeds up to [`FEED_SLICE`] bytes of buffered output to the terminal.
+    /// Returns whether there was any.
+    fn feed_slice(&mut self) -> bool {
+        match self.output.try_recv_max(FEED_SLICE) {
             Ok(bytes) => {
                 self.last_output = Instant::now();
                 self.terminal.feed(&bytes);

@@ -57,10 +57,11 @@ Push relay and distro packaging live in separate repos.
 - `crates/client-core` (`baud-client-core`): client logic shared by every shell.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the first `session.*` methods and `block.subscribe`), versions, the JSON
-  Schemas generated from them (spec in `spec/protocol.md`), and the local
-  socket's path (`local`), which server and clients share. The data plane's
-  binary frames (`frame`, spec in `spec/data-plane.md`).
+  the first `session.*` methods and the `block.*` attach methods), versions,
+  the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
+  local socket's path (`local`), which server and clients share. The data
+  plane's binary frames, snapshot header included (`frame`, spec in
+  `spec/data-plane.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.

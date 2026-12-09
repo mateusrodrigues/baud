@@ -211,8 +211,24 @@ impl PtyOutput {
 
     /// Returns whatever output is buffered without blocking.
     pub fn try_recv(&self) -> Result<Vec<u8>, TryRecvError> {
+        self.try_recv_max(usize::MAX)
+    }
+
+    /// Like [`try_recv`](Self::try_recv), but takes at most `max` bytes (not
+    /// 0), oldest first, and leaves the rest buffered. No new notification
+    /// comes for what is left: take it with further calls.
+    pub fn try_recv_max(&self, max: usize) -> Result<Vec<u8>, TryRecvError> {
+        assert!(max > 0, "max must not be 0");
         let mut state = self.shared.lock();
-        match self.take(&mut state) {
+        let bytes = if state.buf.len() > max {
+            let rest = state.buf.split_off(max);
+            let bytes = std::mem::replace(&mut state.buf, rest);
+            self.shared.writable.notify_all();
+            Some(bytes)
+        } else {
+            self.take(&mut state)
+        };
+        match bytes {
             Some(bytes) => Ok(bytes),
             None if state.eof => Err(TryRecvError::Disconnected),
             None => Err(TryRecvError::Empty),

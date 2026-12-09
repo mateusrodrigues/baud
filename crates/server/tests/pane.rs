@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use baud_server::model::Model;
 use baud_server::pane::{INPUT_QUEUE_LIMIT, Pane, PaneConfig, PaneEvent};
 use baud_server::pty::{ExitStatus, PtyCommand, PtySize};
-use baud_vt::{OscTerminator, Size, Snapshot};
+use baud_vt::{Config, DefaultTerminal, OscTerminator, Size, Snapshot, Terminal};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -163,6 +163,78 @@ fn scrollback_reads_carry_the_output_offset() {
     );
     let read = pane.scrollback(30..40).unwrap();
     assert_eq!((read.offset, read.start, read.rows.len()), (offset, 10, 0));
+}
+
+#[test]
+fn readers_replay_the_terminal_with_its_offset() {
+    let config = PaneConfig {
+        scrollback_lines: 10,
+    };
+    let script =
+        r#"stty -opost; i=0; while [ $i -lt 50 ]; do printf 'l%d\r\n' $i; i=$((i + 1)); done"#;
+    let (pane, events) = spawn_with(sh(script).size(PtySize::new(10, 3)), config);
+    assert!(wait_exit(&events).success());
+    let offset = 10 * 4 + 40 * 5;
+    let reader = pane.reader();
+
+    let r = reader.replay(4).unwrap();
+    assert_eq!(r.offset, offset);
+    assert_eq!(
+        (
+            r.replay.size,
+            r.replay.scrollback_lines,
+            r.replay.scrollback_len
+        ),
+        (Size::new(10, 3), 4, 10)
+    );
+    let mut t = DefaultTerminal::new(Config {
+        size: Size::new(10, 3),
+        ..Config::default()
+    });
+    t.feed(&r.replay.bytes);
+    assert_eq!(lines(&t.snapshot()), ["l48", "l49", ""]);
+    let kept: Vec<_> = t.scrollback(0..4).iter().map(|r| r.text()).collect();
+    assert_eq!(kept, ["l44", "l45", "l46", "l47"]);
+
+    let read = reader.scrollback_vt(8..20).unwrap();
+    assert_eq!(
+        (read.offset, read.scrollback_len, read.start, read.lines),
+        (offset, 10, 8, 2)
+    );
+    let mut t = DefaultTerminal::new(Config {
+        size: Size::new(10, 3),
+        ..Config::default()
+    });
+    t.feed(&read.vt);
+    assert_eq!(lines(&t.snapshot()), ["l46", "l47", ""]);
+}
+
+#[test]
+fn at_offset_runs_between_chunks_of_output() {
+    let sunk = Arc::new(Mutex::new(0u64));
+    let pane = {
+        let sunk = Arc::clone(&sunk);
+        Pane::spawn_with_output(
+            &sh("head -c 2000000 /dev/zero | tr '\\0' x; read _"),
+            PaneConfig::default(),
+            |_| {},
+            move |chunk| *sunk.lock().unwrap() += chunk.len() as u64,
+        )
+        .unwrap()
+    };
+    let reader = pane.reader();
+    // While the output streams, every job sees the terminal fed exactly
+    // what the output sink has been given.
+    let mut seen = Vec::new();
+    while seen.last().is_none_or(|&o| o < 2_000_000) {
+        let sunk = Arc::clone(&sunk);
+        let (offset, given) = reader
+            .at_offset(move |offset, _| (offset, *sunk.lock().unwrap()))
+            .unwrap();
+        assert_eq!(offset, given);
+        seen.push(offset);
+    }
+    assert!(seen.len() > 1);
 }
 
 #[test]

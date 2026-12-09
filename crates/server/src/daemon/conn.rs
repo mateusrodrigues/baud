@@ -9,8 +9,9 @@
 //! [`Outbox`] holds (control replies, then pane output).
 //!
 //! The connection thread answers `server.hello`, `api.list` and
-//! `api.describe` itself, handles subscriptions, input and acks with the
-//! help of the main loop, and sends every other call to the main loop.
+//! `api.describe` itself, handles subscriptions, scrollback reads, input
+//! and acks with the help of the main loop (which only finds the pane), and
+//! sends every other call to the main loop.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -21,15 +22,15 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
-use baud_proto::frame::{self, Frame, PaneHandle, ReadError};
+use baud_proto::frame::{self, Frame, PaneHandle, ReadError, SnapshotHeader};
 use baud_proto::methods::{
     self, ApiDescribe, ApiList, Framing, Hello, Method, block as proto_block, session as proto,
 };
 use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 
-use super::core::{Call, CallResult, Msg, Subscribed};
-use super::data::{Outbox, Tap};
+use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
+use super::data::{AttachError, Attached, Outbox, Tap};
 use super::{SERVER_NAME, log};
 use crate::model::{BlockId, ClientId, Label};
 use crate::pane::PaneInput;
@@ -312,6 +313,9 @@ impl Conn<'_> {
             proto_block::Unsubscribe::NAME => {
                 self.unsubscribe(req.params::<proto_block::Unsubscribe>()?)
             }
+            proto_block::Scrollback::NAME => {
+                self.scrollback(req.params::<proto_block::Scrollback>()?)
+            }
             proto::SessionCreate::NAME => {
                 self.call(Call::SessionCreate(req.params::<proto::SessionCreate>()?))
             }
@@ -358,9 +362,30 @@ impl Conn<'_> {
         }
     }
 
+    /// Asks the main loop for a running block's pane.
+    fn lookup(&self, target: String) -> Result<PaneAccess, ErrorObject> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Lookup { target, reply })
+            .map_err(|_| shutting_down())?;
+        answer.recv().map_err(|_| shutting_down())?
+    }
+
     fn subscribe(&mut self, p: proto_block::SubscribeParams) -> CallResult {
         let outbox = self.outbox(proto_block::Subscribe::NAME)?;
         self.prune_closed();
+        let PaneAccess {
+            block,
+            tap,
+            input,
+            reader,
+        } = self.lookup(p.block)?;
+        if self.subs.values().any(|s| s.block == block) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!("this connection already streams {block}"),
+            ));
+        }
         let pane = u32::try_from(self.next_handle)
             .ok()
             .and_then(PaneHandle::new)
@@ -370,43 +395,40 @@ impl Conn<'_> {
                     "this connection has used up its pane handles",
                 )
             })?;
-        // Room for the pane's output before the tap can send any; it stays
-        // held back until the response is queued.
+        // Room for the pane's snapshot and output before the tap can send
+        // any; it stays held back until the response is queued.
         outbox.add_pane(pane);
-        let (reply, answer) = mpsc::sync_channel(1);
-        let msg = Msg::Subscribe {
-            target: p.block,
-            outbox: Arc::clone(&outbox),
-            pane,
-            reply,
+        let lines = p
+            .scrollback
+            .unwrap_or(proto_block::DEFAULT_SNAPSHOT_SCROLLBACK) as usize;
+        let resume = p.resume;
+        // On the pane thread, so the snapshot and the output after it meet
+        // at one offset.
+        let attached = {
+            let (tap, outbox) = (Arc::clone(&tap), Arc::clone(&outbox));
+            reader.at_offset(move |_, term| {
+                tap.attach(&outbox, pane, resume, || snapshot(term, lines))
+            })
         };
-        let subscribed = self
-            .tx
-            .send(msg)
-            .map_err(|_| shutting_down())
-            .and_then(|()| answer.recv().map_err(|_| shutting_down())?);
-        let Subscribed {
-            block,
-            offset,
-            tap,
-            input,
-        } = match subscribed {
-            Ok(s) => s,
-            Err(e) => {
+        let attached = match attached {
+            Ok(Ok(a)) => a,
+            failed => {
                 // The client never learns this handle, so it can be given
                 // out again.
                 outbox.remove_pane(pane);
-                return Err(e);
+                return Err(match failed {
+                    Ok(Err(AttachError::Ahead { offset })) => ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "can't resume {block} from {}: its output is at {offset}",
+                            resume.unwrap_or_default()
+                        ),
+                    ),
+                    _ => not_running(block),
+                });
             }
         };
-        if self.subs.values().any(|s| s.block == block) {
-            tap.unsubscribe(&outbox, pane);
-            outbox.remove_pane(pane);
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("this connection already streams {block}"),
-            ));
-        }
+        let Attached { offset, snapshot } = attached;
         self.next_handle += 1;
         self.subs.insert(
             pane,
@@ -422,6 +444,33 @@ impl Conn<'_> {
             block: block.to_string(),
             pane: pane.get(),
             offset,
+            snapshot,
+        })
+    }
+
+    fn scrollback(&self, p: proto_block::ScrollbackParams) -> CallResult {
+        if p.count > proto_block::MAX_SCROLLBACK_READ {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "count is {}, more than {}",
+                    p.count,
+                    proto_block::MAX_SCROLLBACK_READ
+                ),
+            ));
+        }
+        let PaneAccess { block, reader, .. } = self.lookup(p.block)?;
+        let start = p.start as usize;
+        let read = reader
+            .scrollback_vt(start..start.saturating_add(p.count as usize))
+            .map_err(|_| not_running(block))?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        to_value(proto_block::ScrollbackResult {
+            offset: read.offset,
+            scrollback: count(read.scrollback_len),
+            start: count(read.start),
+            lines: count(read.lines),
+            vt: String::from_utf8_lossy(&read.vt).into_owned(),
         })
     }
 
@@ -462,10 +511,11 @@ impl Conn<'_> {
             Frame::Control(text) => self.message(&text),
             Frame::Input { pane, offset, data } => self.input(pane, offset, data),
             Frame::Ack { pane, acked, seq } => self.ack(pane, acked, seq),
-            Frame::Output { .. } | Frame::Closed { .. } => self.protocol_error(
-                ErrorCode::InvalidRequest,
-                format!("{} frames come from the server", frame.frame_type()),
-            ),
+            Frame::Output { .. } | Frame::Snapshot { .. } | Frame::Closed { .. } => self
+                .protocol_error(
+                    ErrorCode::InvalidRequest,
+                    format!("{} frames come from the server", frame.frame_type()),
+                ),
         }
     }
 
@@ -570,6 +620,22 @@ impl Conn<'_> {
             }
         }
     }
+}
+
+/// A snapshot's data: its header, then the terminal as VT bytes with up to
+/// `lines` lines of scrollback.
+fn snapshot(term: &dyn baud_vt::Terminal, lines: usize) -> Vec<u8> {
+    let replay = term.replay(lines);
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let header = SnapshotHeader {
+        cols: replay.size.cols,
+        rows: replay.size.rows,
+        lines: count(replay.scrollback_lines),
+        scrollback: count(replay.scrollback_len),
+    };
+    let mut data = header.to_bytes().to_vec();
+    data.extend_from_slice(&replay.bytes);
+    data
 }
 
 fn to_value<T: serde::Serialize>(value: T) -> CallResult {
