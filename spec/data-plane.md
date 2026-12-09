@@ -288,7 +288,7 @@ carry no title or OSC 7501/7577 sequences; the control plane reports those.
 (default 1,000). Lines it leaves out, numbered `0..scrollback - lines` from
 the oldest the server keeps, can be read later with `block.scrollback`.
 
-- **Proposed** size budget (#33): 16 KB per snapshot, at most 32 KB, so that
+- Size budget (#33): 16 KB per snapshot, at most 32 KB, so that
   recovery from snapshot-on-lag (#28) stays fast on slow links. A
   snapshot-on-lag carries the screen only (`scrollback` 0), which for real
   programs measured is at most about 16 KB without compression. An attach

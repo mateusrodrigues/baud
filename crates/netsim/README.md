@@ -28,7 +28,7 @@ compares four designs while one pane floods 10 MB/s:
 It measures keypress-to-echo latency in a quiet pane, Ctrl-C-to-prompt time in
 the flooding pane, and a fast and a slow client sharing one server. The pane is
 a byte generator standing in for a PTY and terminal state; the snapshot is its
-last 16 KB, the proposed snapshot budget (`--snap-kb` to change it; measured
+last 16 KB, the snapshot budget (`--snap-kb` to change it; measured
 sizes in `crates/vt/README.md`).
 
 ```sh
