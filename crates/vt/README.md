@@ -337,7 +337,7 @@ The budget (decided 2026-12-09; the plan's Decisions record it):
    first screen. Either lower the default, or let a client on a slow link
    ask for less and fetch the rest with `block.scrollback`, or compress
    snapshot frames (1,000 real lines compress to 9-19 KB). That choice is
-   still open; it belongs with the transport and client work.
+   still open (#154).
 4. **Known exception: a truecolor colour per cell** (image previews drawn
    with half blocks, `chafa`, `timg`) is 73-665 KB raw for the screen alone
    and still 19-163 KB compressed, so recovery from lag on 3G takes seconds

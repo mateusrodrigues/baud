@@ -294,7 +294,7 @@ the oldest the server keeps, can be read later with `block.scrollback`.
   programs measured is at most about 16 KB without compression. An attach
   with the default 1,000 lines is 55-207 KB, over the budget; whether to
   lower the default, size it to the link or compress snapshot frames is
-  open. Measurements in
+  open (#154). Measurements in
   [crates/vt/README.md](../crates/vt/README.md#snapshot-sizes-issue-33).
 
 ### Scrollback on demand
