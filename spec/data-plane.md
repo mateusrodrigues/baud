@@ -1,7 +1,8 @@
 # Data plane
 
-Status: **draft**. Frames, acks and attach are settled for protocol
-version 0; flow control is still open. See [protocol.md](protocol.md) for
+Status: **draft**. Frames, acks, attach and the send window are settled for
+protocol version 0; output coalescing (#29) and snapshot-on-lag (#28) are
+still open. See [protocol.md](protocol.md) for
 transports and the handshake.
 
 The data plane carries terminal I/O as binary frames: output from server to
@@ -168,9 +169,13 @@ Acks are app-level, the same on every transport: the server times each frame
 from the moment it writes the frame to the transport to the moment its ack
 arrives, and that write-to-ack time is the RTT flow control uses (rule 1).
 The server tracks, per connection and pane, the frames and bytes in flight and
-the latest and minimum RTT; #27 builds the window on them.
+the latest and minimum RTT, and builds the pane's window on them (rule 2).
 
-- **TODO**: ack frequency and delayed acks. (#27)
+A client acks output as soon as it has handed it to its terminal: at least
+the last frame of each pane it read, every time it reads from the transport.
+It MUST NOT hold acks back to batch them on a timer. The write-to-ack time is
+the window's clock, so a delayed ack reads as a queue in the network and
+shrinks the window.
 
 ## Flow control
 
@@ -196,8 +201,34 @@ The per-pane window is delay-based, not sized from an estimated delivery rate
 - It shrinks by 1/4 when the RTT rises more than about 50 ms above its
   minimum.
 
-**TODO**: initial window, minimum and maximum window, how the minimum RTT ages
-out. (#27)
+In detail (the server's choices; a client sees only their effect):
+
+- **Bytes.** The window counts wire bytes, frame headers included, of every
+  output frame and snapshot sent on the pane's stream and not yet acked.
+  Each connection has its own window per pane.
+- **Bounds.** It starts at 32 KiB, shrinks to no less than 16 KiB and grows
+  to no more than 4 MiB.
+- **Sending.** A pane sends an output frame only while its bytes in flight
+  are under its window, and cuts the frame to the room left, but not below
+  4 KiB of output: a frame can go up to 4 KiB past the window. Panes whose
+  window is full wait for an ack; the others go on. Control frames and
+  `closed` frames don't wait for any window.
+- **Snapshots.** A snapshot waits until the window has room, then goes out
+  whole, even past the window: it is acked only once its last frame is in.
+- **The limit.** The window is the limit when the pane has more ready to
+  send (output queued, or a snapshot) than the window has room for. A pane
+  whose program writes less than its window allows keeps the window it has.
+- **RTT.** The RTT is the latest write-to-ack time, or the age of the oldest
+  unacked frame if that is longer: a frame out for long shows a queue
+  before its ack comes back.
+- **Minimum RTT.** The smallest RTT of the last two minute-long periods that
+  had acks, so that after the path gets slower (a laptop moving from Wi-Fi
+  to a phone's hotspot) the old minimum ages out within two minutes.
+- **Adjusting.** The window changes at most once per RTT, and at most once
+  per 16 ms; an ack that changes nothing doesn't count. An ack's RTT can
+  shrink it once, when the ack arrives. Between acks, only an unacked
+  frame's age can shrink it. Growing needs an ack, since only an ack shows
+  that output got through.
 
 ### 3. Send right away after input
 

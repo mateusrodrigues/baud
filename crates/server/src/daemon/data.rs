@@ -28,12 +28,16 @@
 //! - Acks come back through the connection thread ([`Outbox::ack`]), which
 //!   times them against when each frame was taken for writing.
 //!
-//! What flow control needs later: [`Flow`] tracks, per connection and pane,
-//! the frames and bytes in flight and the ack RTTs; the ack-driven window
-//! (#27) decides from it whether [`Outbox::next`] may send a pane's next
-//! frame. The backlog cap ([`BACKLOG_LIMIT`]) is where snapshot-on-lag (#28)
-//! hooks in; for now, past the cap the backlog is dropped and the client sees
-//! a gap in the output offsets.
+//! - Flow control ([`Flow`], one per connection and pane): each frame taken
+//!   for writing is in flight until its ack, and the write-to-ack time is the
+//!   RTT. A pane sends only while its bytes in flight are under its window,
+//!   which grows while it is the limit and the RTT stays near its minimum,
+//!   and shrinks when the RTT shows a queue (`spec/data-plane.md`, flow
+//!   control rules 1 and 2). An ack that opens a window wakes the writer.
+//!
+//! The backlog cap ([`BACKLOG_LIMIT`]) is where snapshot-on-lag (#28) hooks
+//! in; for now, past the cap the backlog is dropped and the client sees a
+//! gap in the output offsets.
 //!
 //! Lock order: a tap's lock, then an outbox's. Nothing takes them the other
 //! way round.
@@ -52,6 +56,35 @@ pub(super) const RETAINED_OUTPUT: usize = 256 * 1024;
 /// The most output one frame carries. Keeps a frame of one pane from holding
 /// up another pane's for long on a single-stream transport.
 pub(super) const MAX_OUTPUT_FRAME: usize = 64 * 1024;
+
+/// A pane's send window on a new subscription, in wire bytes (headers
+/// included).
+pub(super) const INITIAL_WINDOW: u64 = 32 * 1024;
+
+/// The smallest a window shrinks to.
+pub(super) const MIN_WINDOW: u64 = 16 * 1024;
+
+/// The largest a window grows to: 4 MiB per RTT is more than any terminal
+/// needs, and #28 caps the backlog at about two windows.
+pub(super) const MAX_WINDOW: u64 = 4 << 20;
+
+/// How far the RTT may rise above its minimum before the window shrinks:
+/// the standing queue a pane may keep in the network.
+pub(super) const QUEUE_TARGET: Duration = Duration::from_millis(50);
+
+/// The window changes at most once per RTT, and never more often than this
+/// (about one frame), however short the RTT.
+const MIN_ADJUST_INTERVAL: Duration = Duration::from_millis(16);
+
+/// The minimum RTT is the smallest of the last two periods of this length
+/// that had acks, so it follows a path that got slower (a laptop going from
+/// Wi-Fi to a phone's hotspot) within two of them.
+const MIN_RTT_PERIOD: Duration = Duration::from_secs(60);
+
+/// The least output a window-limited frame is cut to, so a nearly full
+/// window doesn't send a stream of tiny frames. A frame can go past the
+/// window by this much.
+const MIN_FRAME: usize = 4 * 1024;
 
 /// The most output a connection queues for one pane before dropping it.
 /// Snapshot-on-lag (#28) replaces this cap with about two windows.
@@ -303,14 +336,26 @@ impl Chunk {
     }
 }
 
-/// Frames sent on one pane's stream and not acked yet, and what the acks
-/// said. The ack-driven window (#27) is built on this.
-#[derive(Debug, Default)]
+/// One pane's flow control on one connection: the frames sent and not acked
+/// yet, the RTTs their acks measured, and the send window built on them
+/// (`spec/data-plane.md`, rules 1 and 2). Every method takes the time, so
+/// tests can drive it.
+#[derive(Debug)]
 pub(super) struct Flow {
     in_flight: VecDeque<InFlight>,
     in_flight_bytes: u64,
+    /// The latest write-to-ack time.
     rtt: Option<Duration>,
-    min_rtt: Option<Duration>,
+    min_rtt: MinRtt,
+    /// Wire bytes that may be in flight.
+    window: u64,
+    /// The window doubles per RTT until the RTT first shows a queue.
+    slow_start: bool,
+    /// The window held output back since the last adjustment, so it may
+    /// grow. A pane that sends all it has with room to spare is limited by
+    /// its program, and its window stays.
+    limited: bool,
+    last_adjust: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -321,13 +366,60 @@ struct InFlight {
     sent_at: Instant,
 }
 
+/// The minimum RTT over the last two [`MIN_RTT_PERIOD`]s that had acks.
+#[derive(Debug, Default)]
+struct MinRtt {
+    /// The current period's minimum, and when the period started.
+    current: Option<(Instant, Duration)>,
+    /// The minimum of the last period before it that had acks.
+    previous: Option<Duration>,
+}
+
+impl MinRtt {
+    fn sample(&mut self, now: Instant, rtt: Duration) {
+        match &mut self.current {
+            Some((start, min)) if now.saturating_duration_since(*start) < MIN_RTT_PERIOD => {
+                *min = (*min).min(rtt);
+            }
+            current => {
+                if let Some((_, min)) = *current {
+                    self.previous = Some(min);
+                }
+                *current = Some((now, rtt));
+            }
+        }
+    }
+
+    fn get(&self) -> Option<Duration> {
+        match (self.current.map(|c| c.1), self.previous) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self {
+            in_flight: VecDeque::new(),
+            in_flight_bytes: 0,
+            rtt: None,
+            min_rtt: MinRtt::default(),
+            window: INITIAL_WINDOW,
+            slow_start: true,
+            limited: false,
+            last_adjust: None,
+        }
+    }
+}
+
 impl Flow {
-    fn sent(&mut self, ty: FrameType, seq: u64, wire_len: usize) {
+    fn sent(&mut self, ty: FrameType, seq: u64, wire_len: usize, now: Instant) {
         self.in_flight.push_back(InFlight {
             ty,
             seq,
             wire_len,
-            sent_at: Instant::now(),
+            sent_at: now,
         });
         self.in_flight_bytes += wire_len as u64;
     }
@@ -335,7 +427,7 @@ impl Flow {
     /// An ack for the oldest unacked frame of type `ty` with `seq`, which
     /// also acks every frame before it. Returns that frame's write-to-ack
     /// time, or `None` if no unacked frame matches.
-    fn ack(&mut self, ty: FrameType, seq: u64) -> Option<Duration> {
+    fn ack(&mut self, ty: FrameType, seq: u64, now: Instant) -> Option<Duration> {
         let at = self
             .in_flight
             .iter()
@@ -345,18 +437,72 @@ impl Flow {
             self.in_flight_bytes -= f.wire_len as u64;
             acked = Some(f.sent_at);
         }
-        let rtt = acked.expect("drained at least one").elapsed();
+        let rtt = now.saturating_duration_since(acked.expect("drained at least one"));
         self.rtt = Some(rtt);
-        self.min_rtt = Some(self.min_rtt.map_or(rtt, |m| m.min(rtt)));
+        self.min_rtt.sample(now, rtt);
+        self.adjust(now, true);
         Some(rtt)
+    }
+
+    /// Wire bytes the window has room for now; 0 when the pane must wait
+    /// for an ack.
+    fn room(&mut self, now: Instant) -> u64 {
+        self.adjust(now, false);
+        self.window.saturating_sub(self.in_flight_bytes)
+    }
+
+    /// Notes that `wanted` wire bytes are ready to send: if they don't fit
+    /// in the room the window has, the window is the limit.
+    fn want(&mut self, wanted: u64) {
+        if self.in_flight_bytes + wanted >= self.window {
+            self.limited = true;
+        }
+    }
+
+    /// Changes the window at most once per RTT: shrinks it by a quarter if
+    /// the RTT is more than [`QUEUE_TARGET`] above its minimum, else grows it
+    /// if it was the limit, doubling in slow start and by an eighth after.
+    ///
+    /// Only an ack (`acked`) grows it: without one, nothing shows the output
+    /// got through. Without one, only an unacked frame's age shrinks it: the
+    /// latest ack's RTT already had its say when that ack came.
+    fn adjust(&mut self, now: Instant, acked: bool) {
+        let (Some(last_rtt), Some(min_rtt)) = (self.rtt, self.min_rtt.get()) else {
+            return;
+        };
+        // An old unacked frame shows a queue before its ack comes back.
+        let unacked_age = self
+            .in_flight
+            .front()
+            .map(|f| now.saturating_duration_since(f.sent_at));
+        let rtt = unacked_age.map_or(last_rtt, |age| last_rtt.max(age));
+        if let Some(last) = self.last_adjust
+            && now.saturating_duration_since(last) < rtt.max(MIN_ADJUST_INTERVAL)
+        {
+            return;
+        }
+        let queue = if acked { Some(rtt) } else { unacked_age };
+        if queue.is_some_and(|rtt| rtt > min_rtt + QUEUE_TARGET) {
+            self.window = (self.window - self.window / 4).max(MIN_WINDOW);
+            self.slow_start = false;
+        } else if acked && self.limited {
+            let grow = if self.slow_start {
+                self.window
+            } else {
+                self.window / 8
+            };
+            self.window = (self.window + grow).min(MAX_WINDOW);
+        } else {
+            // Nothing changed, so the next RTT's evidence isn't held back.
+            return;
+        }
+        self.limited = false;
+        self.last_adjust = Some(now);
     }
 }
 
-/// What the ack-driven window (#27) reads; only tests do so far.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the ack-driven window (#27) will read these")
-)]
+/// What only tests read.
+#[cfg(test)]
 impl Flow {
     /// Frames sent and not acked.
     pub(super) fn frames_in_flight(&self) -> usize {
@@ -373,9 +519,14 @@ impl Flow {
         self.rtt
     }
 
-    /// The smallest write-to-ack time so far.
+    /// The minimum RTT the window compares against.
     pub(super) fn min_rtt(&self) -> Option<Duration> {
-        self.min_rtt
+        self.min_rtt.get()
+    }
+
+    /// The send window, in wire bytes.
+    pub(super) fn window(&self) -> u64 {
+        self.window
     }
 }
 
@@ -511,9 +662,10 @@ impl Outbox {
         }
     }
 
-    /// Checks an ack from the client. An ack for a handle this outbox no
-    /// longer has (unsubscribed, or its stream closed) is ignored: it was
-    /// in flight. Returns the acked frame's write-to-ack time, if any.
+    /// Checks an ack from the client, and wakes the writer: the ack may have
+    /// opened the pane's window. An ack for a handle this outbox no longer
+    /// has (unsubscribed, or its stream closed) is ignored: it was in
+    /// flight. Returns the acked frame's write-to-ack time, if any.
     pub(super) fn ack(
         &self,
         pane: PaneHandle,
@@ -524,7 +676,10 @@ impl Outbox {
         let Some(p) = state.panes.get_mut(&pane) else {
             return Ok(None);
         };
-        p.flow.ack(ty, seq).map(Some).ok_or(UnexpectedAck)
+        let rtt = p.flow.ack(ty, seq, Instant::now()).ok_or(UnexpectedAck)?;
+        drop(state);
+        self.ready.notify_one();
+        Ok(Some(rtt))
     }
 
     /// Whether [`close`](Self::close) was called, or the writer stopped.
@@ -555,8 +710,10 @@ impl Outbox {
 }
 
 impl OutState {
-    /// The next pane frame to send, taking turns between panes.
+    /// The next pane frame to send, taking turns between panes and skipping
+    /// those whose window is full.
     fn next_pane_frame(&mut self) -> Option<Vec<u8>> {
+        let now = Instant::now();
         let turn = PaneHandle::new(self.turn.max(1)).expect("not 0");
         let order: Vec<PaneHandle> = self
             .panes
@@ -567,15 +724,28 @@ impl OutState {
             .collect();
         for pane in order {
             let p = self.panes.get_mut(&pane).expect("listed");
-            if p.snapshot.is_some() {
+            if let Some(snap) = &p.snapshot {
+                // A snapshot waits for room, then goes out whole: it is
+                // acked only once its last frame is in.
+                if snap.sent == 0 {
+                    // room() first: it may shrink the window want() checks.
+                    let room = p.flow.room(now);
+                    p.flow.want((snap.data.len() + HEADER_LEN) as u64);
+                    if room == 0 {
+                        continue;
+                    }
+                }
                 self.turn = pane.get().wrapping_add(1);
-                return Some(snapshot_frame(pane, p));
+                return Some(snapshot_frame(pane, p, now));
             }
             if !p.chunks.is_empty() {
-                // The ack-driven window (#27) decides here whether the pane
-                // may send now, from p.flow.
+                let room = p.flow.room(now);
+                p.flow.want((p.queued + HEADER_LEN) as u64);
+                if room == 0 {
+                    continue;
+                }
                 self.turn = pane.get().wrapping_add(1);
-                return Some(output_frame(pane, p));
+                return Some(output_frame(pane, p, room, now));
             }
             if let Some(offset) = p.closed_at {
                 self.panes.remove(&pane);
@@ -591,7 +761,7 @@ impl OutState {
 /// Takes the next frame of `p`'s snapshot, up to [`MAX_OUTPUT_FRAME`] bytes
 /// of it. The snapshot is in flight (one entry, acked once) from its last
 /// frame on.
-fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
+fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut, now: Instant) -> Vec<u8> {
     let snap = p.snapshot.as_mut().expect("has a snapshot");
     let rest = &snap.data[snap.sent..];
     let take = rest.len().min(MAX_OUTPUT_FRAME);
@@ -611,14 +781,21 @@ fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
     if !more {
         let (offset, wire_len) = (snap.offset, snap.wire_len);
         p.snapshot = None;
-        p.flow.sent(FrameType::Snapshot, offset, wire_len);
+        p.flow.sent(FrameType::Snapshot, offset, wire_len, now);
     }
     frame
 }
 
-/// Takes up to [`MAX_OUTPUT_FRAME`] bytes of contiguous output from the front
-/// of `p` and encodes them as one output frame, recording it as in flight.
-fn output_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
+/// Takes contiguous output from the front of `p` and encodes it as one output
+/// frame, recording it as in flight. The frame carries up to
+/// [`MAX_OUTPUT_FRAME`] bytes, and no more than fits in `room` (wire bytes
+/// the window has room for), but at least [`MIN_FRAME`] if there is that
+/// much.
+fn output_frame(pane: PaneHandle, p: &mut PaneOut, room: u64, now: Instant) -> Vec<u8> {
+    let fits = usize::try_from(room)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(HEADER_LEN);
+    let limit = fits.clamp(MIN_FRAME, MAX_OUTPUT_FRAME);
     let offset = p.chunks.front().expect("not empty").next_offset();
     let mut payload = Vec::new();
     while let Some(chunk) = p.chunks.front_mut() {
@@ -626,14 +803,13 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
         if chunk.next_offset() != offset + payload.len() as u64 {
             break;
         }
-        let room = MAX_OUTPUT_FRAME - payload.len();
-        let take = chunk.rest().len().min(room);
+        let take = chunk.rest().len().min(limit - payload.len());
         payload.extend_from_slice(&chunk.rest()[..take]);
         chunk.sent += take;
         if chunk.rest().is_empty() {
             p.chunks.pop_front();
         }
-        if payload.len() == MAX_OUTPUT_FRAME {
+        if payload.len() == limit {
             break;
         }
     }
@@ -648,7 +824,7 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
     let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
     frame.extend_from_slice(&header.to_bytes());
     frame.extend_from_slice(&payload);
-    p.flow.sent(FrameType::Output, offset, frame.len());
+    p.flow.sent(FrameType::Output, offset, frame.len(), now);
     frame
 }
 
@@ -667,6 +843,12 @@ mod tests {
         let offset = tap.subscribe(outbox, pane(n)).unwrap();
         outbox.start_pane(pane(n));
         offset
+    }
+
+    /// Lets `pane(n)` have as much in flight as a window ever allows, for
+    /// tests about something else.
+    fn widen(outbox: &Outbox, n: u32) {
+        outbox.lock().panes.get_mut(&pane(n)).unwrap().flow.window = MAX_WINDOW;
     }
 
     /// The next frame, if one is ready without waiting.
@@ -707,6 +889,7 @@ mod tests {
         let tap = Tap::new();
         let outbox = Outbox::new();
         started(&outbox, &tap, 1);
+        widen(&outbox, 1);
         tap.output(b"ab".to_vec());
         tap.output(b"cd".to_vec());
         assert_eq!(try_next(&outbox), Some(output(1, 0, b"abcd")));
@@ -728,6 +911,7 @@ mod tests {
         let outbox = Outbox::new();
         started(&outbox, &tap1, 1);
         started(&outbox, &tap2, 2);
+        widen(&outbox, 1);
         tap1.output(vec![1; MAX_OUTPUT_FRAME * 2]);
         tap2.output(vec![2; 3]);
         assert!(outbox.push_control(Frame::Control("{}".into()).to_bytes().unwrap()));
@@ -878,6 +1062,9 @@ mod tests {
             }
         );
         tap.output(b"after".to_vec());
+        // The snapshot is larger than the window, but once it starts it goes
+        // out whole.
+        assert!(data.len() as u64 > INITIAL_WINDOW);
         let mut parts = Vec::new();
         for _ in 0..3 {
             match try_next(&outbox) {
@@ -896,16 +1083,18 @@ mod tests {
             parts.iter().flat_map(|p| p.1.clone()).collect::<Vec<_>>(),
             data
         );
-        assert_eq!(try_next(&outbox), Some(output(1, 6, b"after")));
-        // The snapshot is one frame in flight, then the output.
+        // It is one frame in flight, which fills the window: the output
+        // waits for its ack.
         assert_eq!(
             outbox.with_pane(pane(1), |flow, _| flow.frames_in_flight()),
-            Some(2)
+            Some(1)
         );
+        assert_eq!(try_next(&outbox), None);
         assert!(matches!(
             outbox.ack(pane(1), FrameType::Snapshot, 6),
             Ok(Some(_))
         ));
+        assert_eq!(try_next(&outbox), Some(output(1, 6, b"after")));
         assert_eq!(
             outbox.with_pane(pane(1), |flow, _| flow.frames_in_flight()),
             Some(1)
@@ -981,5 +1170,243 @@ mod tests {
             try_next(&outbox),
             Some(Frame::Output { offset, data, .. }) if offset == oldest && data[0] == 4
         ));
+    }
+
+    // ---- The window ----
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Sends `n` wire bytes as one output frame at `at`; returns its seq.
+    fn send(flow: &mut Flow, n: u64, at: Instant) -> u64 {
+        let seq = flow
+            .in_flight
+            .back()
+            .map_or(0, |f| f.seq + f.wire_len as u64);
+        flow.sent(FrameType::Output, seq, n as usize, at);
+        seq
+    }
+
+    /// Fills `flow`'s window at `at` with output that wants more room, and
+    /// acks it all at `at + rtt`.
+    fn round(flow: &mut Flow, at: Instant, rtt: Duration) {
+        flow.want(u64::MAX / 2);
+        let room = flow.room(at);
+        let seq = send(flow, room, at);
+        assert!(flow.ack(FrameType::Output, seq, at + rtt).is_some());
+    }
+
+    #[test]
+    fn the_window_doubles_per_rtt_while_it_is_the_limit() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        assert_eq!(flow.room(t), INITIAL_WINDOW);
+        let mut windows = vec![];
+        for i in 0..4 {
+            round(&mut flow, t + i * 20 * MS, 20 * MS);
+            windows.push(flow.window() / 1024);
+        }
+        assert_eq!(windows, [64, 128, 256, 512]);
+        assert_eq!(flow.min_rtt(), Some(20 * MS));
+    }
+
+    #[test]
+    fn the_window_grows_only_on_acks() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, MS);
+        let window = flow.window();
+        flow.want(u64::MAX / 2);
+        let room = flow.room(t + 2 * MS);
+        send(&mut flow, room, t + 2 * MS);
+        // The pane is limited and the frame is out 30 ms, under the 50 ms a
+        // queue may take, but without an ack the window stays.
+        for ms in [20, 30] {
+            flow.want(u64::MAX / 2);
+            assert_eq!(flow.room(t + ms * MS), 0);
+        }
+        assert_eq!(flow.window(), window);
+    }
+
+    #[test]
+    fn a_slow_ack_shrinks_the_window_once_not_again_without_new_evidence() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        round(&mut flow, t + 20 * MS, 200 * MS);
+        let window = flow.window();
+        // Long after, with nothing in flight (an idle pane), and then with a
+        // young frame out: the old 200 ms sample shrinks nothing more.
+        assert!(flow.room(t + 2000 * MS) > 0);
+        let seq = send(&mut flow, 100, t + 2000 * MS);
+        assert!(flow.room(t + 2030 * MS) > 0);
+        assert_eq!(flow.window(), window);
+        flow.ack(FrameType::Output, seq, t + 2040 * MS);
+        assert_eq!(flow.window(), window);
+    }
+
+    #[test]
+    fn an_ack_that_changes_nothing_doesnt_hold_back_the_next() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        let window = flow.window();
+        // Two frames, the window not the limit; the first ack changes nothing.
+        let first = send(&mut flow, 100, t + 100 * MS);
+        let second = send(&mut flow, 100, t + 101 * MS);
+        flow.ack(FrameType::Output, first, t + 120 * MS);
+        assert_eq!(flow.window(), window);
+        // The second's ack, within an RTT of the first, shows a queue: 79 ms,
+        // over 50 ms above the 20 ms minimum.
+        flow.ack(FrameType::Output, second, t + 180 * MS);
+        assert_eq!(flow.window(), window * 3 / 4);
+    }
+
+    #[test]
+    fn a_window_the_program_leaves_unused_stays() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        for i in 0..4 {
+            let at = t + i * 20 * MS;
+            // An echo: a few bytes, far under the window.
+            flow.want(30);
+            assert!(flow.room(at) > 30);
+            let seq = send(&mut flow, 30, at);
+            flow.ack(FrameType::Output, seq, at + 10 * MS);
+        }
+        assert_eq!(flow.window(), INITIAL_WINDOW);
+    }
+
+    #[test]
+    fn a_queue_shrinks_the_window_then_it_grows_an_eighth_per_rtt() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        round(&mut flow, t + 20 * MS, 20 * MS);
+        assert_eq!(flow.window(), 4 * INITIAL_WINDOW);
+        // 51 ms above the minimum: a quarter off, and slow start is over.
+        round(&mut flow, t + 40 * MS, 71 * MS);
+        assert_eq!(flow.window(), 3 * INITIAL_WINDOW);
+        // Up to 50 ms above is near enough: it grows, by an eighth.
+        flow.want(u64::MAX / 2);
+        let room = flow.room(t + 120 * MS);
+        let first = send(&mut flow, room / 2, t + 120 * MS);
+        let second = send(&mut flow, room / 2, t + 130 * MS);
+        assert!(flow.ack(FrameType::Output, first, t + 190 * MS).is_some());
+        assert_eq!(flow.window(), 3 * INITIAL_WINDOW * 9 / 8);
+        // Not more than once per RTT (70 ms now): another ack 10 ms on, with
+        // the window still the limit, leaves it.
+        flow.want(u64::MAX / 2);
+        assert!(flow.ack(FrameType::Output, second, t + 200 * MS).is_some());
+        assert_eq!(flow.window(), 3 * INITIAL_WINDOW * 9 / 8);
+    }
+
+    #[test]
+    fn the_window_stays_between_its_bounds() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 10 * MS);
+        for i in 1..20 {
+            round(&mut flow, t + i * 500 * MS, 200 * MS);
+        }
+        assert_eq!(flow.window(), MIN_WINDOW);
+
+        let mut flow = Flow::default();
+        for i in 0..20 {
+            round(&mut flow, t + i * 20 * MS, 20 * MS);
+        }
+        assert_eq!(flow.window(), MAX_WINDOW);
+    }
+
+    #[test]
+    fn a_frame_unacked_for_long_shrinks_the_window_before_its_ack() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        flow.want(u64::MAX / 2);
+        let room = flow.room(t + 40 * MS);
+        let window = flow.window();
+        send(&mut flow, room, t + 40 * MS);
+        // No ack yet, but the frame has been out 80 ms: a queue.
+        assert_eq!(flow.room(t + 120 * MS), 0);
+        assert_eq!(flow.window(), window * 3 / 4);
+    }
+
+    #[test]
+    fn the_minimum_rtt_follows_a_slower_path() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 5 * MS);
+        // The path got slower: 300 ms from now on.
+        let mut at = t + 10 * MS;
+        let mut periods = 0;
+        while flow.min_rtt() == Some(5 * MS) {
+            round(&mut flow, at, 300 * MS);
+            at += 10 * MIN_RTT_PERIOD / 9;
+            periods += 1;
+        }
+        assert_eq!(flow.min_rtt(), Some(300 * MS));
+        assert!(periods <= 3, "{periods}");
+        // The window grows again on the slower path.
+        let window = flow.window();
+        round(&mut flow, at, 300 * MS);
+        assert!(flow.window() > window);
+    }
+
+    #[test]
+    fn a_full_window_holds_a_pane_until_an_ack_and_others_go_on() {
+        let tap1 = Tap::new();
+        let tap2 = Tap::new();
+        let outbox = Outbox::new();
+        started(&outbox, &tap1, 1);
+        started(&outbox, &tap2, 2);
+        tap1.output(vec![1; 3 * MAX_OUTPUT_FRAME]);
+        // The first frame is cut to the window.
+        let Some(Frame::Output { offset, data, .. }) = try_next(&outbox) else {
+            panic!()
+        };
+        assert_eq!(data.len() as u64, INITIAL_WINDOW - HEADER_LEN as u64);
+        // Pane 1 waits; pane 2 doesn't.
+        tap2.output(b"echo".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(2, 0, b"echo")));
+        assert_eq!(try_next(&outbox), None);
+
+        // An ack opens the window and wakes a writer waiting in next().
+        let writer = {
+            let outbox = Arc::clone(&outbox);
+            std::thread::spawn(move || outbox.next())
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!writer.is_finished(), "the window is full");
+        assert!(outbox.ack(pane(1), FrameType::Output, offset).is_ok());
+        let next = writer.join().unwrap().unwrap();
+        let (frame, _) = decode(&next).unwrap().unwrap();
+        let Frame::Output {
+            offset: at,
+            data: more,
+            ..
+        } = frame
+        else {
+            panic!("{frame:?}")
+        };
+        assert_eq!(at, offset + data.len() as u64);
+        // The window was the limit, so it grew.
+        assert!(more.len() > data.len(), "{} bytes", more.len());
+    }
+
+    #[test]
+    fn a_nearly_full_window_still_sends_a_useful_frame() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        let first = INITIAL_WINDOW as usize - HEADER_LEN - 100;
+        tap.output(vec![0; first]);
+        assert!(try_next(&outbox).is_some());
+        // 100 bytes of room, but the frame carries MIN_FRAME.
+        tap.output(vec![0; MAX_OUTPUT_FRAME]);
+        let Some(Frame::Output { data, .. }) = try_next(&outbox) else {
+            panic!()
+        };
+        assert_eq!(data.len(), MIN_FRAME);
+        assert_eq!(try_next(&outbox), None);
     }
 }
