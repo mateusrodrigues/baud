@@ -98,6 +98,15 @@ directory. `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides the Zig optimize mode
 (debug profiles default to `Debug`, release to `ReleaseFast`), and
 `LIBGHOSTTY_VT_SYS_CPU` the CPU model.
 
+**Test with `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe`**, as CI does. A
+`Debug` libghostty-vt takes about 1.7 ms per line of plain output, whatever
+the scrollback size: feeding 131,072 lines of `y` (one 256 KiB PTY buffer)
+takes about 3.5 minutes. `ReleaseSafe` does it in about 13 ms and keeps
+Zig's safety checks. Under `Debug`, server tests that run `yes` in a pane
+take minutes or time out, because stopping a pane waits for the feed in
+progress (#136). The first `ReleaseSafe` build of libghostty-vt is slower
+(about 4.5 minutes on 4 threads).
+
 Build time on an 8-thread x86_64 Linux machine (cold, including the clone):
 
 | Build | Wall time |
@@ -138,12 +147,18 @@ What needs more than Zig:
   needs the Windows SDK and MSVC headers, so build on Windows (or use the GNU
   ABI).
 - **The bindings' `build.rs` maps only some Rust targets to Zig targets**
-  (Linux gnu/musl, macOS, Windows, Android, wasm). Cross builds to
-  `aarch64-apple-ios*` or `*-freebsd` panic in `build.rs`, even on a macOS
-  host for iOS. Fix upstream (a few lines), or build libghostty-vt ourselves
-  and point the bindings at it.
-- A native FreeBSD build needs Zig on FreeBSD (Zig ships FreeBSD binaries);
-  not tried.
+  (Linux gnu/musl, macOS, Windows, Android, wasm), and only uses that map
+  when cross-compiling: a native build lets Zig detect the host. Cross
+  builds to `*-freebsd` panic in `build.rs` with "unsupported Rust target";
+  adding `x86_64-unknown-freebsd => x86_64-freebsd` and
+  `aarch64-unknown-freebsd => aarch64-freebsd` to the map fixes them (tried:
+  `cargo build -p baud-vt --features ghostty --target
+  x86_64-unknown-freebsd` on Linux then builds). iOS goes through
+  ghostty's xcframework instead and needs a macOS host.
+- **FreeBSD builds natively** with Zig's official FreeBSD binaries (FreeBSD's
+  own `lang/zig` port can lag behind 0.17.x) and git, which the bindings'
+  `build.rs` uses to clone ghostty. The `freebsd` CI job builds and tests
+  the server and this crate this way on FreeBSD 15.1, x86_64.
 
 ## Does libghostty-vt expose a hook for custom OSC?
 
@@ -235,7 +250,8 @@ snapshots.
 - **Third-party bindings.** `libghostty-rs` is not part of ghostty; we pin an
   unreleased revision. If it stalls, maintaining our own thin `-sys` over the
   stable C ABI is feasible (bindgen over `ghostty/vt.h`).
-- **Target gaps in the bindings' `build.rs`** (iOS, FreeBSD); see above.
+- **Target gap in the bindings' `build.rs`**: cross builds to FreeBSD
+  (native ones work); see above.
 - **Not thread-safe.** One terminal per thread. The server needs a per-pane
   thread or a local executor.
 - **Panics in effect callbacks abort.** Any native-hook code must not panic.
