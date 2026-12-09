@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,8 @@ struct Server {
     shutdown: ShutdownHandle,
     events: EventBus,
     thread: Option<JoinHandle<Result<(), StartError>>>,
+    /// Dropped after the server stops (fields drop after `drop` runs).
+    _watchdog: Watchdog,
 }
 
 impl Server {
@@ -102,6 +105,7 @@ impl Server {
             shutdown,
             events,
             thread: Some(thread),
+            _watchdog: Watchdog::start(),
         }
     }
 
@@ -118,6 +122,67 @@ impl Drop for Server {
             let _ = t.join();
         }
     }
+}
+
+/// How long a test may run with its server, its stop included.
+const WATCHDOG: Duration = Duration::from_secs(120);
+
+/// Fails a test that hangs, instead of leaving CI to time the job out with
+/// nothing to show: if it isn't dropped within [`WATCHDOG`], it prints every
+/// thread's stack (with `sample` on macOS, `gdb` elsewhere, where they can
+/// attach) and aborts the test binary.
+struct Watchdog {
+    /// Dropping it tells the watchdog thread the test is done.
+    _done: mpsc::Sender<()>,
+}
+
+impl Watchdog {
+    fn start() -> Self {
+        let test = thread::current().name().unwrap_or("a test").to_owned();
+        let (done, wait) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(WATCHDOG) {
+                dump_stacks_and_abort(&test);
+            }
+        });
+        Self { _done: done }
+    }
+}
+
+fn dump_stacks_and_abort(test: &str) -> ! {
+    // Straight to stderr: the test harness captures `eprintln!`, and the
+    // abort below would lose what it captured.
+    let mut err = std::io::stderr();
+    let _ = writeln!(
+        err,
+        "{test} still running after {WATCHDOG:?}; thread stacks:"
+    );
+    let pid = std::process::id().to_string();
+    let out = if cfg!(target_os = "macos") {
+        let file = std::env::temp_dir().join(format!("baud-hang-{pid}.txt"));
+        Command::new("sample")
+            .args([pid.as_str(), "1", "-file"])
+            .arg(&file)
+            .output()
+            .and_then(|o| {
+                let _ = err.write_all(&o.stderr);
+                std::fs::read(&file)
+            })
+    } else {
+        Command::new("gdb")
+            .args(["-p", &pid, "-batch", "-ex", "thread apply all bt"])
+            .output()
+            .map(|o| [o.stdout, o.stderr].concat())
+    };
+    match out {
+        Ok(text) => {
+            let _ = err.write_all(&text);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "(can't get them: {e})");
+        }
+    }
+    std::process::abort()
 }
 
 // ---- A client ----
@@ -669,6 +734,7 @@ fn restart_recovers_the_layout_without_processes() {
             shutdown,
             events,
             thread: Some(thread::spawn(move || daemon.run())),
+            _watchdog: Watchdog::start(),
         }
     };
     let mut c = Client::hello(&dirs.socket());
