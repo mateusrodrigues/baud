@@ -9,15 +9,25 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 bytes = "1"
+serde_json = "1"
 quinn = "0.11"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["full"] }
 
+# server_gate runs the real server, which builds only on Unix.
+[target.'cfg(unix)'.dev-dependencies]
+baud-proto = { path = "../proto" }
+baud-server = { path = "../server" }
+
 [[example]]
 name = "sync_bench"
 path = "examples/sync_bench/main.rs"
+
+[[example]]
+name = "server_gate"
+path = "examples/server_gate/main.rs"

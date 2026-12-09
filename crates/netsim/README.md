@@ -13,6 +13,20 @@ let proxy = baud_netsim::spawn_proxy(server_addr, profile, seed).await?;
 
 Built-in profiles: `lan`, `wifi`, `lte`, `3g`, `lossy` (see `profiles()`).
 
+For a server that speaks one ordered byte stream (Baud's local socket; later
+the SSH bridge and WebSocket), `stream::spawn_stream_proxy` does the same on
+a Unix socket. It carries the bytes as TCP would over the link: segments
+paced at the link's rate, then delayed. A lost segment can't vanish from a
+stream: it arrives a retransmission later (one round trip, at least 200 ms),
+and everything behind it waits. A full bottleneck buffer stops the proxy
+reading, so the sender's writes block. It doesn't model TCP's congestion
+window.
+
+```rust
+let proxy = baud_netsim::spawn_stream_proxy(&proxy_path, &server_socket, profile, seed).await?;
+// connect the client to proxy.path instead of the server's socket
+```
+
 ## sync_bench
 
 `examples/sync_bench` is a QUIC (quinn) prototype of the wire protocol that
@@ -53,3 +67,35 @@ than 50 ms at p50.
 
 `results.md` has the numbers from the last full run. Each cell is one run with
 one seed; treat differences under about 30 ms as noise.
+
+## server_gate
+
+`examples/server_gate` is the CI gate for the real server's sync behaviour:
+it starts `baud-server` in the process, puts each client behind
+`spawn_stream_proxy` on the `lan` or `3g` profile, and speaks the data plane
+over the local socket, acking every frame as it reads it. A shell pane prints
+a prompt, then floods 10 MB/s of text until Ctrl-C (`--flood-mb` to change
+it); an echo pane runs `cat` in raw mode, so each key typed comes back as one
+byte. It takes about a minute and a half, and fails if:
+
+- on 3G, typing echo under flood is more than 150 ms slower than idle at p50
+  (`sync_bench` allows 100 ms: see below);
+- on 3G, Ctrl-C during the flood takes over 1 s to show the prompt at p50, or
+  2 s at worst;
+- a LAN client next to a 3G client, both following the flooding pane, sees
+  echo p99 over 10 ms;
+- in any of those, the server holds more than 1 MB of backlog for a client
+  (output and snapshots queued and not yet written,
+  `baud_server::daemon::DataStats`).
+
+```sh
+cargo run --release -p baud-netsim --example server_gate
+```
+
+It runs only on Unix, as the server does. On a single stream, a lost segment
+of flood output also holds up the echo behind it, which QUIC's separate
+streams avoid: compare its numbers with `sync_bench`'s knowing that. Under
+flood on 3G, echo runs 70–95 ms slower than idle at p50 here, against about
+50 ms with the link's loss turned off (as `sync_bench` measures on QUIC), so
+the typing limit is 150 ms rather than 100. A server whose window never
+shrinks fails it by seconds.

@@ -3,6 +3,8 @@
 //! cap and a drop-tail bottleneck queue, independently in each direction.
 //! Runs in user space, so it works in CI without root or `tc netem`.
 //!
+//! [`stream`] does the same for a byte stream on a Unix socket.
+//!
 //! `examples/sync_bench` uses it to compare sync-protocol designs; run
 //! `cargo run --release --example sync_bench -- --gate` for the CI gate.
 
@@ -13,6 +15,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+#[cfg(unix)]
+pub mod stream;
+#[cfg(unix)]
+pub use stream::{StreamProxy, spawn_stream_proxy};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Link {

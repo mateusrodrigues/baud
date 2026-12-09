@@ -26,7 +26,8 @@ Commands:
 Targets (default: all):
   server  baud-server, baud-proto, baud-auth, baud-cli
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
-  netsim  baud-netsim; ci adds the sync protocol gate (sync_bench --gate)
+  netsim  baud-netsim; ci adds the sync gates: the protocol prototype's
+          (sync_bench --gate) and the real server's (server_gate)
   all     the whole workspace; ci adds every target's gates
 
 Options:
@@ -100,7 +101,7 @@ impl Target {
     fn gates(self) -> &'static [Gate] {
         match self {
             Target::Server | Target::Core => &[],
-            Target::Netsim | Target::All => &[SYNC_GATE],
+            Target::Netsim | Target::All => &[SYNC_GATE, SERVER_SYNC_GATE],
         }
     }
 }
@@ -124,6 +125,19 @@ const SYNC_GATE: Gate = Gate {
         "sync_bench",
         "--",
         "--gate",
+    ],
+};
+
+const SERVER_SYNC_GATE: Gate = Gate {
+    name: "server sync gate (baud-server over simulated LAN and 3G)",
+    package: "baud-netsim",
+    args: &[
+        "run",
+        "--release",
+        "-p",
+        "baud-netsim",
+        "--example",
+        "server_gate",
     ],
 };
 

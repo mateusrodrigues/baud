@@ -119,6 +119,7 @@ use crate::persist::{self, PersistError, Recovery, Store};
 use crate::pty::PtyCommand;
 
 use self::core::{Core, Msg};
+pub use self::data::DataStats;
 
 /// The name the server gives in the handshake.
 pub const SERVER_NAME: &str = "baud-server";
@@ -233,6 +234,7 @@ pub struct Daemon {
     tx: Sender<Msg>,
     bus: EventBus,
     recovery: Recovery,
+    stats: Arc<DataStats>,
     wake: Wake,
     _signals: Signals,
 }
@@ -274,6 +276,7 @@ impl Daemon {
             tx,
             bus,
             recovery,
+            stats: Arc::default(),
             wake,
             _signals: signals,
         })
@@ -294,6 +297,11 @@ impl Daemon {
         self.bus.clone()
     }
 
+    /// What the data plane has cost so far, as it runs.
+    pub fn data_stats(&self) -> Arc<DataStats> {
+        Arc::clone(&self.stats)
+    }
+
     /// A handle that stops [`run`](Self::run) from any thread.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle {
@@ -311,10 +319,14 @@ impl Daemon {
             tx,
             bus: _,
             recovery: _,
+            stats,
             wake,
             _signals,
         } = self;
-        let conns = Connections::default();
+        let conns = Connections {
+            stats,
+            ..Connections::default()
+        };
         let acceptor = {
             let conns = conns.clone();
             thread::Builder::new()
@@ -405,6 +417,7 @@ impl Drop for Signals {
 #[derive(Clone, Default)]
 struct Connections {
     inner: Arc<Mutex<ConnState>>,
+    stats: Arc<DataStats>,
 }
 
 #[derive(Default)]
@@ -432,7 +445,7 @@ impl Connections {
         let thread = thread::Builder::new()
             .name(format!("baud-conn-{id}"))
             .spawn(move || {
-                conn::serve(stream, &tx);
+                conn::serve(stream, &tx, &this.stats);
                 // Forget it unless shutdown has taken it to join.
                 this.lock().open.remove(&id);
             })?;
