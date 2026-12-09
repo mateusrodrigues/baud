@@ -31,6 +31,15 @@ mod ghostty;
 
 pub use osc::{DEFAULT_MAX_OSC_LEN, MAX_PENDING, Osc, OscTap, OscTerminator};
 
+/// Replay bytes that wrap a line ending in the spacer a wide character that
+/// didn't fit leaves, from that line's last column, when the next line
+/// doesn't start with a wide character: print one (the terminal puts the
+/// spacer there and wraps), then erase the line it went to, which is written
+/// next. Not with ECH: erasing just the character takes the spacer away
+/// too in libghostty-vt.
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+const WIDE_WRAP: &[u8] = "\u{4e2d}\r\x1b[K".as_bytes();
+
 #[cfg(feature = "alacritty")]
 pub use alacritty::AlacrittyTerminal;
 #[cfg(feature = "ghostty")]

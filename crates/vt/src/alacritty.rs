@@ -16,7 +16,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, T
 
 use crate::{
     Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
-    clamp_range, clamp_size,
+    WIDE_WRAP, clamp_range, clamp_size,
 };
 
 /// Turns off synchronized updates (mode 2026) in the parser. With them on,
@@ -127,6 +127,10 @@ impl AlacrittyTerminal {
         // The previous line was written to its last column and wraps, so the
         // replaying terminal has a pending wrap.
         let mut pending_wrap = false;
+        // The previous line wraps and ends in the spacer a wide character
+        // that didn't fit leaves, which isn't written: the replaying
+        // terminal's cursor is on that last column, with no wrap pending.
+        let mut spacer_wrap = false;
         for i in range {
             let line = &self.term.grid()[self.line(i)];
             let last = &line[Column(cols - 1)];
@@ -148,8 +152,15 @@ impl AlacrittyTerminal {
                 // take the wrap: it is what an erased cell holds.
                 pen.reset(out);
                 out.push(b' ');
+            } else if spacer_wrap && !line[Column(0)].flags.contains(Flags::WIDE_CHAR) {
+                // Only a wide character puts the spacer back and wraps, and
+                // this line doesn't start with one (it was erased or written
+                // over): print one, then erase it.
+                pen.reset(out);
+                out.extend_from_slice(WIDE_WRAP);
             }
-            pending_wrap = wrapped && !last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+            spacer_wrap = wrapped && last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+            pending_wrap = wrapped && !spacer_wrap;
             for x in 0..len {
                 let cell = &line[Column(x)];
                 // The terminal places a wide character's spacers itself: the

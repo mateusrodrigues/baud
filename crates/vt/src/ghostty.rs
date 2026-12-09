@@ -18,7 +18,7 @@ use libghostty_vt::selection::Selection;
 
 use crate::{
     Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
-    clamp_range, clamp_size,
+    WIDE_WRAP, clamp_range, clamp_size,
 };
 
 type Engine = libghostty_vt::Terminal<'static>;
@@ -113,24 +113,46 @@ impl GhosttyTerminal {
     /// So the rows are formatted in parts that end at such a wrapped row,
     /// joined by a space that takes the wrap, a CR back to the start of the
     /// next row, and an erase of the space (an erased cell isn't a space to
-    /// libghostty-vt); the next part then writes that row.
+    /// libghostty-vt); the next part then writes that row. A row that wraps
+    /// with the spacer a wide character that didn't fit leaves has no wrap
+    /// pending (the spacer isn't written): unless the next row starts with a
+    /// wide character, which puts the spacer back, it ends a part too, and a
+    /// wide character printed and erased takes its wrap.
     fn format_rows(&self, first: u32, last: u32, extras: Extras) -> Vec<u8> {
         let screen = |y: u32| Point::Screen(Coordinate { x: 0, y });
         let mut buf = Vec::new();
         let cols = self.size().cols;
-        let splits: Vec<u32> = (first..last)
-            .filter(|&y| {
+        let wide = |x: u16, y: u32| {
+            self.term
+                .grid_ref(Point::Screen(Coordinate { x, y }))
+                .and_then(|r| r.cell())
+                .and_then(|c| c.wide())
+                .ok()
+        };
+        // Each split: the last row of a part, and what takes the wrap after
+        // it.
+        let splits: Vec<(u32, &[u8])> = (first..last)
+            .filter_map(|y| {
                 let wraps = self
                     .term
                     .grid_ref(screen(y))
                     .and_then(|r| r.row())
                     .and_then(|r| r.is_wrapped())
                     .unwrap_or(false);
-                wraps
-                    && (0..cols).all(|x| {
+                if !wraps {
+                    return None;
+                }
+                if wide(cols - 1, y) == Some(CellWide::SpacerHead) {
+                    // The formatter leaves the spacer out, so no wrap is
+                    // pending: only a wide character takes it.
+                    return (wide(0, y + 1) != Some(CellWide::Wide)).then_some((y, WIDE_WRAP));
+                }
+                (0..cols)
+                    .all(|x| {
                         let at = Point::Screen(Coordinate { x, y: y + 1 });
                         self.cell_at(at, &mut buf).text.is_empty()
                     })
+                    .then_some((y, b" \r\x1b[X".as_slice()))
             })
             .collect();
         let whole = self.format(screen(first), screen(last), extras, false);
@@ -139,14 +161,17 @@ impl GhosttyTerminal {
         }
         let mut rows = Vec::new();
         let mut from = first;
-        for &y in splits.iter().chain([&last]) {
+        let mut join: &[u8] = b"";
+        for &(y, next) in splits.iter().chain([&(last, b"".as_slice())]) {
             if from > first {
-                // Default style and no link, so the erased cell has
+                // Default style and no link, so the erased cells have
                 // neither.
-                rows.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\ \r\x1b[X");
+                rows.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\");
+                rows.extend_from_slice(join);
             }
             rows.extend(self.format(screen(from), screen(y), Extras::NONE, false));
             from = y + 1;
+            join = next;
         }
         if extras == Extras::NONE {
             return rows;

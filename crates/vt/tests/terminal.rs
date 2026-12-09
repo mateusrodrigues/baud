@@ -33,6 +33,10 @@ fn names(range: Range<usize>) -> Vec<String> {
     range.map(|i| format!("l{i}")).collect()
 }
 
+fn wraps(rows: &[Row]) -> Vec<bool> {
+    rows.iter().map(|r| r.wrapped).collect()
+}
+
 fn texts(rows: &[Row]) -> Vec<String> {
     rows.iter().map(Row::text).collect()
 }
@@ -360,6 +364,40 @@ fn replay_keeps_a_wrapped_line_before_a_blank_one<T: Terminal>() {
     assert_eq!(v.snapshot().rows[..len].to_vec(), t.scrollback(0..len));
 }
 
+fn replay_keeps_a_wide_wrap_before_a_blank_line<T: Terminal>() {
+    // "中" doesn't fit after "abcd": row 0 ends in a spacer and wraps, and
+    // "中" goes to row 1, which is then erased or written over. Written over,
+    // libghostty-vt turns the spacer into an erased cell, which its replay
+    // can only write as a space: there only text and wraps must match.
+    for (input, row1) in [("abcd中\r\x1b[2K", ""), ("abcd中\rxyz", "xyz")] {
+        let mut t: T = term(5, 4);
+        t.feed(format!("{input}\r\n\r\nxy").as_bytes());
+        let want = texts(&t.snapshot().rows);
+        assert_eq!(want, ["abcd", row1, "", "xy"], "{input:?}");
+        let mut u: T = term(5, 4);
+        u.feed(&t.replay(0).bytes);
+        let (st, su) = (t.snapshot(), u.snapshot());
+        assert_eq!(texts(&su.rows), want, "{input:?}");
+        assert_eq!(wraps(&su.rows), wraps(&st.rows), "{input:?}");
+        assert_eq!(su.cursor, st.cursor, "{input:?}");
+        let exact = row1.is_empty() || !std::any::type_name::<T>().contains("Ghostty");
+        if exact {
+            assert_same(&t, &u, 0);
+        }
+        // The same in scrollback.
+        t.feed(b"\r\n1\r\n2\r\n3\r\n4");
+        let len = t.scrollback_len();
+        let mut v: T = term(5, 10);
+        v.feed(&t.scrollback_vt(0..len));
+        let (got, want) = (&v.snapshot().rows[..len], t.scrollback(0..len));
+        assert_eq!(texts(got), texts(&want), "{input:?}");
+        assert_eq!(wraps(got), wraps(&want), "{input:?}");
+        if exact {
+            assert_eq!(got, want, "{input:?}");
+        }
+    }
+}
+
 fn scrollback_vt_rebuilds_lines<T: Terminal>() {
     let mut t: T = term(10, 2);
     t.feed(b"\x1b[1mbold\x1b[0m\r\n\x1b[41mred bg    \x1b[0m\r\n");
@@ -457,6 +495,10 @@ macro_rules! suite {
             #[test]
             fn replay_keeps_a_wrapped_line_before_a_blank_one() {
                 super::replay_keeps_a_wrapped_line_before_a_blank_one::<$backend>();
+            }
+            #[test]
+            fn replay_keeps_a_wide_wrap_before_a_blank_line() {
+                super::replay_keeps_a_wide_wrap_before_a_blank_line::<$backend>();
             }
             #[test]
             fn scrollback_vt_rebuilds_lines() {
