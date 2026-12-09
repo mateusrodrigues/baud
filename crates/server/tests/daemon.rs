@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use baud_proto::frame::{self, Frame, FrameType, PaneHandle};
-use baud_proto::methods::block::SubscribeResult;
+use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
+use baud_proto::methods::block::{ScrollbackResult, SubscribeResult};
 use baud_proto::methods::session::{Closed, SessionCreateResult, SessionListResult};
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
@@ -24,6 +24,7 @@ use baud_server::listener::{BindError, ListenerConfig, connect};
 use baud_server::model::{Model, Size, SizePolicy};
 use baud_server::persist::{self, JOURNAL_FILE, Store};
 use baud_server::pty::PtyCommand;
+use baud_vt::{Config as VtConfig, DefaultTerminal, Size as VtSize, Terminal};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1001,11 +1002,55 @@ impl FrameClient {
             .unwrap_or_else(|| panic!("{method} should fail: {r}"))
     }
 
+    /// Subscribes to `block` and reads its snapshot; returns the handle and
+    /// the offset its output starts at.
     fn subscribe(&mut self, block: &str) -> (PaneHandle, u64) {
-        let r: SubscribeResult =
-            serde_json::from_value(self.ok("block.subscribe", json!({"block": block}))).unwrap();
-        assert_eq!(r.block, block);
+        let (r, snapshot) = self.attach(json!({"block": block}));
+        assert!(
+            snapshot.is_some(),
+            "a fresh subscription starts with a snapshot"
+        );
         (PaneHandle::new(r.pane).unwrap(), r.offset)
+    }
+
+    /// Calls `block.subscribe` with `params`, then reads the snapshot if
+    /// one comes, joining its frames and acking it.
+    fn attach(&mut self, params: Value) -> (SubscribeResult, Option<Vec<u8>>) {
+        let r: SubscribeResult =
+            serde_json::from_value(self.ok("block.subscribe", params.clone())).unwrap();
+        assert_eq!(json!(r.block), params["block"]);
+        if !r.snapshot {
+            return (r, None);
+        }
+        let pane = PaneHandle::new(r.pane).unwrap();
+        let mut data = Vec::new();
+        loop {
+            match self.read() {
+                Some(Frame::Snapshot {
+                    pane: p,
+                    offset,
+                    more,
+                    data: part,
+                }) if p == pane => {
+                    assert_eq!(offset, r.offset, "a snapshot's seq is its offset");
+                    assert!(part.len() <= 64 * 1024, "a frame of {} bytes", part.len());
+                    data.extend_from_slice(&part);
+                    if !more {
+                        break;
+                    }
+                }
+                Some(other @ Frame::Output { pane: p, .. }) if p != pane => {
+                    self.pending.push_back(other);
+                }
+                other => panic!("waiting for a snapshot of {pane}, got {other:?}"),
+            }
+        }
+        self.send(&Frame::Ack {
+            pane,
+            acked: FrameType::Snapshot,
+            seq: r.offset,
+        });
+        (r, Some(data))
     }
 
     /// Reads `pane`'s output frames, checking that each starts where the
@@ -1233,6 +1278,17 @@ fn bad_frames_close_the_connection_with_an_error() {
                 c.send(&Frame::Closed { pane: p, offset: 0 });
             }),
         ),
+        (
+            "a snapshot from the client",
+            Box::new(|c, p| {
+                c.send(&Frame::Snapshot {
+                    pane: p,
+                    offset: 0,
+                    more: false,
+                    data: vec![0; 12],
+                });
+            }),
+        ),
     ];
     for (what, case) in cases {
         let mut c = FrameClient::hello(&dirs.socket());
@@ -1248,6 +1304,170 @@ fn bad_frames_close_the_connection_with_an_error() {
             "{what}"
         );
     }
+}
+
+/// Runs a program that prints 60 styled, numbered lines once it reads a
+/// line (then echoes what it reads), and a client that streams it from the
+/// start. Returns the client,
+/// its handle, the block and all its output.
+fn sixty_lines(dirs: &Dirs) -> (FrameClient, PaneHandle, String, Vec<u8>) {
+    let script = r#"read x; i=1; while [ $i -le 60 ]; do printf '\033[1;3%dmline %d\033[0m\n' $((i % 8)) $i; i=$((i + 1)); done; printf '\033[?25l\033]8;id=x;https://example.com/\033\\done'; cat"#;
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let (pane, start) = c.subscribe(&new.block);
+    assert_eq!(start, 0);
+    c.send(&input(pane, 0, b"\n"));
+    let out = c.read_output_until(pane, 0, "done");
+    (c, pane, new.block, out)
+}
+
+/// Asserts that `a` and `b` show the same screen and cursor.
+fn assert_same_screen(a: &DefaultTerminal, b: &DefaultTerminal) {
+    let (a, b) = (a.snapshot(), b.snapshot());
+    assert_eq!((a.size, a.cursor), (b.size, b.cursor));
+    assert_eq!(a.rows, b.rows);
+}
+
+fn term_of(header: &SnapshotHeader) -> DefaultTerminal {
+    DefaultTerminal::new(VtConfig {
+        size: VtSize::new(header.cols, header.rows),
+        ..VtConfig::default()
+    })
+}
+
+#[test]
+fn a_snapshot_rebuilds_the_terminal() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let (_c, _, block, out) = sixty_lines(&dirs);
+
+    // A second client attaches after the output: its snapshot, fed to a new
+    // terminal, shows what a terminal fed the whole output shows.
+    let mut late = FrameClient::hello(&dirs.socket());
+    let (r, snapshot) = late.attach(json!({"block": block, "scrollback": 10}));
+    assert!(r.snapshot);
+    assert_eq!(r.offset, out.len() as u64);
+    let snapshot = snapshot.unwrap();
+    let (header, vt) = SnapshotHeader::parse(&snapshot).unwrap();
+    let mut whole = term_of(&header);
+    whole.feed(&out);
+    assert_eq!(header.lines, 10);
+    assert_eq!(header.scrollback as usize, whole.scrollback_len());
+    let mut rebuilt = term_of(&header);
+    rebuilt.feed(vt);
+    assert_same_screen(&rebuilt, &whole);
+    assert_eq!(rebuilt.scrollback_len(), 10);
+    let len = whole.scrollback_len();
+    assert_eq!(rebuilt.scrollback(0..10), whole.scrollback(len - 10..len));
+    assert_eq!(
+        String::from_utf8_lossy(&rebuilt.replay(10).bytes),
+        String::from_utf8_lossy(&whole.replay(10).bytes)
+    );
+
+    // Lines the snapshot left out can be read as VT, here and on a line
+    // connection alike.
+    let read: ScrollbackResult = serde_json::from_value(late.ok(
+        "block.scrollback",
+        json!({"block": block, "start": 0, "count": 5}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (read.offset, read.scrollback, read.start, read.lines),
+        (r.offset, header.scrollback, 0, 5)
+    );
+    let mut lines = term_of(&header);
+    lines.feed(read.vt.as_bytes());
+    let mut want = term_of(&header);
+    want.feed(&whole.scrollback_vt(0..5));
+    assert_same_screen(&lines, &want);
+    assert!(
+        read.vt.contains("line 1\x1b") || read.vt.contains("line 1\r"),
+        "{:?}",
+        read.vt
+    );
+    let mut plain = Client::hello(&dirs.socket());
+    let past_end = plain.ok(
+        "block.scrollback",
+        json!({"block": block, "start": header.scrollback + 5, "count": 5}),
+    );
+    assert_eq!(
+        (past_end["lines"].as_u64(), past_end["vt"].as_str()),
+        (Some(0), Some(""))
+    );
+    assert_eq!(
+        plain.err(
+            "block.scrollback",
+            json!({"block": block, "start": 0, "count": 1001}),
+        ),
+        code(ErrorCode::InvalidParams)
+    );
+}
+
+#[test]
+fn a_client_resumes_from_retained_output() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let (mut c, pane, block, out) = sixty_lines(&dirs);
+    c.ok("block.unsubscribe", json!({"pane": pane.get()}));
+    // Output the client misses while it is away.
+    let mut other = FrameClient::hello(&dirs.socket());
+    let (watching, at) = other.subscribe(&block);
+    assert_eq!(at, out.len() as u64);
+    other.send(&input(watching, 0, b"more\n"));
+    let missed = other.read_output_until(watching, at, "more\r\nmore\r\n");
+
+    // It comes back where its terminal is: no snapshot, and the output from
+    // there on.
+    let from = 100;
+    let (r, snapshot) = c.attach(json!({"block": block, "resume": from}));
+    assert_eq!((r.offset, snapshot), (from, None));
+    let pane = PaneHandle::new(r.pane).unwrap();
+    let rest = c.read_output_until(pane, from, "more\r\nmore\r\n");
+    assert_eq!(rest, [&out[from as usize..], &missed[..]].concat());
+
+    // At the end of the output is fine too; past it is an error.
+    let end = (out.len() + missed.len()) as u64;
+    let mut fresh = FrameClient::hello(&dirs.socket());
+    let (r, snapshot) = fresh.attach(json!({"block": block, "resume": end}));
+    assert_eq!((r.offset, snapshot), (end, None));
+    let mut ahead = FrameClient::hello(&dirs.socket());
+    assert_eq!(
+        ahead.err(
+            "block.subscribe",
+            json!({"block": block, "resume": end + 1})
+        ),
+        code(ErrorCode::InvalidParams)
+    );
+    let (r, _) = ahead.attach(json!({"block": block}));
+    assert!(r.snapshot, "the failed subscribe left nothing behind");
+}
+
+#[test]
+fn a_resume_from_output_no_longer_retained_gets_a_snapshot() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    // More output than the server keeps for resuming.
+    let script = "read x; head -c 600000 /dev/zero | tr '\\0' x; echo; echo END; read y";
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let (pane, start) = c.subscribe(&new.block);
+    c.send(&input(pane, 0, b"\n"));
+    let out = c.read_output_until(pane, start, "END\r\n");
+    let mut again = FrameClient::hello(&dirs.socket());
+    let (r, snapshot) = again.attach(json!({"block": new.block, "resume": 10}));
+    assert!(r.snapshot);
+    assert_eq!(r.offset, out.len() as u64);
+    let snapshot = snapshot.unwrap();
+    let (header, vt) = SnapshotHeader::parse(&snapshot).unwrap();
+    let mut whole = term_of(&header);
+    whole.feed(&out);
+    let mut rebuilt = term_of(&header);
+    rebuilt.feed(vt);
+    assert_same_screen(&rebuilt, &whole);
 }
 
 impl FrameClient {

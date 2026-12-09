@@ -6,6 +6,26 @@
     "block": {
       "description": "The block: a target, resolved like `session.close_block`'s.",
       "type": "string"
+    },
+    "resume": {
+      "description": "For a client that had the block before (on a connection that\ndropped): the output offset its terminal is at. If the server still\nhas the pane's output from there, the stream resumes from it with no\nsnapshot; otherwise a snapshot comes first, as without it. Past the\npane's current offset is `invalid_params`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
+    "scrollback": {
+      "description": "Lines of scrollback the snapshot carries above the screen, at most:\nthe newest ones. Default 1000. The rest can be read with\n`block.scrollback`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
     }
   },
   "additionalProperties": false,

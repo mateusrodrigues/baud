@@ -95,8 +95,9 @@ Their shapes may change until protocol version 1.
 | `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
 | `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block |
 | `session.close_block` | [params](schemas/methods/session.close_block.params.json) | [result](schemas/methods/session.close_block.result.json) | close a block and stop its program |
-| `block.subscribe` | [params](schemas/methods/block.subscribe.params.json) | [result](schemas/methods/block.subscribe.result.json) | stream a block's output to this connection; returns its pane handle and starting offset |
+| `block.subscribe` | [params](schemas/methods/block.subscribe.params.json) | [result](schemas/methods/block.subscribe.result.json) | attach: stream a block's snapshot and output to this connection; returns its pane handle and starting offset |
 | `block.unsubscribe` | [params](schemas/methods/block.unsubscribe.params.json) | [result](schemas/methods/block.unsubscribe.result.json) | stop streaming a block's output |
+| `block.scrollback` | [params](schemas/methods/block.scrollback.params.json) | [result](schemas/methods/block.scrollback.result.json) | read a range of a block's scrollback lines as VT bytes |
 
 `api.list` and `api.describe` back `baud api list` and `baud api describe`.
 `api.describe` returns the same schemas as the files under `schemas/methods/`.
@@ -127,7 +128,7 @@ block (input, capture, title).
 - **Sizes.** Every window of a session has the same size in cells, set by
   the session's size policy; blocks split it with no cells for dividers. A
   split that would leave a block smaller than 2×1 cells fails with
-  `no_space`. Until clients report their size (with attach, #26), windows
+  `no_space`. Until clients report their size (#30), windows
   are 80×24, or the server's fixed size if its policy is fixed.
 - **Closing.** `session.close` and `session.close_block` stop the programs
   they remove and return what they removed (`blocks`, `windows`,
@@ -146,16 +147,29 @@ block (input, capture, title).
 
 `block.subscribe` and `block.unsubscribe` need a connection that asked for
 frames in the handshake; on a line-framed connection they fail with
-`method_not_found`. `block.subscribe` takes a block target and answers with
-the block's ID, a pane handle for data plane frames and the output offset the
-stream starts at. Subscribing twice to one block on one connection is
-`invalid_params`, as is a block with no running program (restored, not yet
-resumed). Unsubscribing a handle that is retired, because it was already
-unsubscribed or its block closed, is `invalid_params`; a block that closed
-still gets its `closed` frame. See
-[data-plane.md](data-plane.md#subscribing) for what follows on
-the data plane. They are provisional: attach (#26) adds the snapshot and
-scrollback.
+`method_not_found`. `block.subscribe` takes a block target, and optionally
+`scrollback` (the most lines of scrollback the snapshot carries, default
+1,000) and `resume` (an output offset the client's terminal is already at).
+It answers with the block's ID, a pane handle for data plane frames, the
+output offset the stream starts at, and `snapshot`: whether a snapshot
+comes first (it does unless the server could resume from `resume`).
+Subscribing twice to one block on one connection is `invalid_params`, as is
+a block with no running program (restored, not yet resumed) and a `resume`
+past the pane's current offset. Unsubscribing a handle that is retired,
+because it was already unsubscribed or its block closed, is
+`invalid_params`; a block that closed still gets its `closed` frame. See
+[data-plane.md](data-plane.md#attach) for what follows on the data plane.
+
+`block.scrollback` takes a block target, `start` (the first line, numbered
+from the oldest line of scrollback the server keeps) and `count` (at most
+1,000, else `invalid_params`). It works on any connection, line-framed
+included. It answers with the output offset it read at, how many lines of
+scrollback there were (`scrollback`), the `start` and number of `lines` it
+returns (cut short at the end of the scrollback, or once the lines would
+take more than 128 KiB of VT text, though never below one line; `start` is
+clamped to the end),
+and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
+become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 
 ## Errors
 

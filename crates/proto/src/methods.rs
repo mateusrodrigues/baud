@@ -197,6 +197,7 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<Hello>(),
         MethodInfo::of::<ApiList>(),
         MethodInfo::of::<ApiDescribe>(),
+        MethodInfo::of::<block::Scrollback>(),
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
         MethodInfo::of::<session::SessionCreate>(),

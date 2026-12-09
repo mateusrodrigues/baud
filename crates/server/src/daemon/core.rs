@@ -9,19 +9,18 @@ use std::thread::{self, JoinHandle};
 
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
-use baud_proto::frame::PaneHandle;
 use baud_proto::methods::session as proto;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::data::{Outbox, Tap};
+use super::data::Tap;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
 use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
     Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
 };
-use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput};
+use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
 
@@ -39,12 +38,11 @@ pub(super) enum Msg {
     },
     /// A connection closed.
     Disconnect(ClientId),
-    /// A connection asks for a block's output, to go to `outbox` as `pane`.
-    Subscribe {
+    /// A connection asks for a running block's pane, to stream it or read
+    /// its terminal.
+    Lookup {
         target: String,
-        outbox: Arc<Outbox>,
-        pane: PaneHandle,
-        reply: SyncSender<Result<Subscribed, ErrorObject>>,
+        reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
     /// A pane reported something. `key` names the pane, not the block: a
     /// pane starts before its block exists.
@@ -64,14 +62,13 @@ pub(super) enum Call {
     CloseBlock(proto::CloseBlockParams),
 }
 
-/// A block a connection now streams: what the connection needs to forward
-/// input to it and to stop streaming it, without the main loop.
-pub(super) struct Subscribed {
+/// A running block's pane: what a connection needs to stream it, forward
+/// input to it and read its terminal, without the main loop.
+pub(super) struct PaneAccess {
     pub(super) block: BlockId,
-    /// The output offset the stream starts at.
-    pub(super) offset: u64,
     pub(super) tap: Arc<Tap>,
     pub(super) input: PaneInput,
+    pub(super) reader: PaneReader,
 }
 
 /// A call's result as JSON, or the error to answer with.
@@ -147,13 +144,8 @@ impl Core {
                 let _ = reply.send(client);
             }
             Msg::Disconnect(client) => self.disconnect(client),
-            Msg::Subscribe {
-                target,
-                outbox,
-                pane,
-                reply,
-            } => {
-                let _ = reply.send(self.subscribe(&target, &outbox, pane));
+            Msg::Lookup { target, reply } => {
+                let _ = reply.send(self.lookup(&target));
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
             Msg::Shutdown => return ControlFlow::Break(()),
@@ -363,26 +355,18 @@ impl Core {
         json(&result)
     }
 
-    fn subscribe(
-        &self,
-        target: &str,
-        outbox: &Arc<Outbox>,
-        pane: PaneHandle,
-    ) -> Result<Subscribed, ErrorObject> {
+    fn lookup(&self, target: &str) -> Result<PaneAccess, ErrorObject> {
         let block = self.resolve_block(target)?;
-        let not_running = || invalid_params(format!("{block} has no running program"));
         let live = self
             .model
             .block(block)
             .and_then(|b| b.terminal())
-            .ok_or_else(not_running)?;
-        // Taps close on the main loop, so this one is still open.
-        let offset = live.tap.subscribe(outbox, pane).ok_or_else(not_running)?;
-        Ok(Subscribed {
+            .ok_or_else(|| not_running(block))?;
+        Ok(PaneAccess {
             block,
-            offset,
             tap: Arc::clone(&live.tap),
             input: live.pane.input(),
+            reader: live.pane.reader(),
         })
     }
 
@@ -633,6 +617,11 @@ fn cell_area(a: CellRect) -> proto::CellArea {
         cols: a.cols,
         rows: a.rows,
     }
+}
+
+/// The error for a block with no running program to stream or read.
+pub(super) fn not_running(block: BlockId) -> ErrorObject {
+    invalid_params(format!("{block} has no running program"))
 }
 
 fn invalid_params(message: impl Into<String>) -> ErrorObject {

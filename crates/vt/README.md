@@ -20,7 +20,11 @@ every packaging target have Zig.
 - `Terminal` trait: `new`, `feed`, `resize`, `size`, `cursor`, `snapshot`
   (rows of cells: grapheme, width, soft-wrap flag), `scrollback_len` and
   `scrollback` (a range of scrollback lines, oldest first, in the same
-  rows), `set_osc_handler`, `set_pty_writer`. Not `Send`, because
+  rows), `replay` (the terminal's state as VT bytes that rebuild it in a new
+  terminal: the screen, the newest scrollback lines, styles, hyperlinks,
+  cursor, modes and the parser's pending bytes; the server's attach
+  snapshot), `scrollback_vt` (scrollback lines as VT bytes),
+  `set_osc_handler`, `set_pty_writer`. Not `Send`, because
   libghostty-vt isn't thread-safe: keep each terminal on one thread.
   libghostty-vt trims scrollback a whole page at a time (a few hundred lines
   at 80 columns), so it holds from about a page fewer than the configured
@@ -37,14 +41,18 @@ every packaging target have Zig.
   OSC). It splits the stream at each terminator, so when the handler runs the
   engine has processed exactly the bytes up to the end of that OSC. One
   deliberate difference: CAN and SUB abort an OSC without reporting it.
-  Bodies over 64 KiB are dropped. It scans at about 1.3 GiB/s: small next
+  Bodies over 64 KiB are dropped. It also keeps the bytes of an unfinished
+  escape sequence or UTF-8 character (`pending`, up to 64 KiB), which
+  `replay` appends last. It scans at about 1.3 GiB/s: small next
   to `alacritty_terminal`, but about a fifth on top of libghostty-vt's own
   parse time.
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
   OSC 7501 reaching the handler (split across two reads), 7577 and known OSCs,
   ordering against engine replies, text, cursor, resize, wide characters,
-  wrapping, DSR replies, and scrollback reads (ranges past the end, the
-  alternate screen, trimming at the limit). `src/ghostty.rs` also tests libghostty-vt's
+  wrapping, DSR replies, scrollback reads (ranges past the end, the
+  alternate screen, trimming at the limit), and replays (split at every byte
+  of a sample, the alternate screen, a pending wrap; with both backends on,
+  each one's replay loads in the other). `src/ghostty.rs` also tests libghostty-vt's
   native hooks directly.
 
 ```sh
@@ -186,11 +194,11 @@ structs), and says CI checks it. Before 1.0 the header said the API "is not
 yet stable and is definitely going to change", which matches what the plan
 assumed.
 
-The snapshot byte format (`ghostty_snapshot_encode` and the decoder, useful
-for attach)
-is versioned separately and may change in any release. If the server sends
-ghostty snapshots to clients, version them, or keep server and clients on the
-same libghostty-vt.
+The snapshot byte format (`ghostty_snapshot_encode` and the decoder) is
+versioned separately and may change in any release, and only libghostty-vt
+reads it. So attach doesn't use it: the server's snapshots are VT bytes
+(`replay`, built on libghostty-vt's VT formatter), which any terminal engine
+reads and which don't tie clients to the server's libghostty-vt.
 
 The Rust bindings are the less stable part: third-party, pre-1.0, and they
 changed a lot between 0.2.2 and master (one terminal lifetime instead of two,

@@ -1,11 +1,11 @@
-//! `block.*`: what happens inside a block. So far, streaming a terminal
-//! block's output over the data plane.
+//! `block.*`: what happens inside a block. So far, attaching to a terminal
+//! block over the data plane (a snapshot, then its output) and reading its
+//! scrollback.
 //!
-//! Both methods need a connection that switched to frames in the handshake
-//! ([`Framing::Frames`](super::Framing::Frames)); on a line-framed
-//! connection they fail with `method_not_found`. They are provisional: attach
-//! (#26) adds the snapshot and scrollback a client needs to show a pane that
-//! was running before it subscribed.
+//! `block.subscribe` and `block.unsubscribe` need a connection that switched
+//! to frames in the handshake ([`Framing::Frames`](super::Framing::Frames));
+//! on a line-framed connection they fail with `method_not_found`.
+//! `block.scrollback` works on either.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,14 +14,33 @@ use super::Method;
 
 // ---- block.subscribe ----
 
-/// `block.subscribe`: stream a block's output to this connection.
+/// `block.subscribe`: attach to a block: a snapshot of its terminal, then
+/// its output, as data plane frames on this connection.
 pub struct Subscribe;
+
+/// Lines of scrollback a snapshot carries when `block.subscribe` doesn't
+/// say.
+pub const DEFAULT_SNAPSHOT_SCROLLBACK: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubscribeParams {
     /// The block: a target, resolved like `session.close_block`'s.
     pub block: String,
+    /// Lines of scrollback the snapshot carries above the screen, at most:
+    /// the newest ones. Default 1000. The rest can be read with
+    /// `block.scrollback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = u32::MAX))]
+    pub scrollback: Option<u32>,
+    /// For a client that had the block before (on a connection that
+    /// dropped): the output offset its terminal is at. If the server still
+    /// has the pane's output from there, the stream resumes from it with no
+    /// snapshot; otherwise a snapshot comes first, as without it. Past the
+    /// pane's current offset is `invalid_params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = u64::MAX))]
+    pub resume: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -34,15 +53,20 @@ pub struct SubscribeResult {
     /// Never 0.
     #[schemars(range(min = 1, max = u32::MAX))]
     pub pane: u32,
-    /// The output offset the stream starts at: the first output frame's
-    /// `seq`, unless the server had to drop output since.
+    /// The output offset the stream starts at: the snapshot's `seq`, and
+    /// the first output frame's (unless the server had to drop output
+    /// since). When resuming, the offset asked for.
     #[schemars(range(max = u64::MAX))]
     pub offset: u64,
+    /// Whether a snapshot comes first. False only when the stream resumes
+    /// from the `resume` offset.
+    pub snapshot: bool,
 }
 
 impl Method for Subscribe {
     const NAME: &'static str = "block.subscribe";
-    const SUMMARY: &'static str = "Stream a block's output to this connection as data plane frames";
+    const SUMMARY: &'static str =
+        "Attach to a block: a snapshot of its terminal, then its output, as data plane frames";
     type Params = SubscribeParams;
     type Result = SubscribeResult;
 }
@@ -70,4 +94,70 @@ impl Method for Unsubscribe {
     const SUMMARY: &'static str = "Stop streaming a block's output to this connection";
     type Params = UnsubscribeParams;
     type Result = UnsubscribeResult;
+}
+
+// ---- block.scrollback ----
+
+/// `block.scrollback`: read lines of a terminal block's scrollback.
+pub struct Scrollback;
+
+/// The most lines one `block.scrollback` call reads.
+pub const MAX_SCROLLBACK_READ: u32 = 1000;
+
+/// The most bytes of VT text a `block.scrollback` call returns, unless a
+/// single line takes more. JSON writes each control byte as six (`\u001b`),
+/// so even all-escape text fits in one control frame or line.
+pub const MAX_SCROLLBACK_VT: usize = 128 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScrollbackParams {
+    /// The block: a target, resolved like `session.close_block`'s.
+    pub block: String,
+    /// The first line to read. Lines are numbered from the oldest the pane
+    /// still keeps (0) to the one just above the screen; the numbers shift
+    /// down as old lines are trimmed.
+    #[schemars(range(max = u32::MAX))]
+    pub start: u32,
+    /// How many lines to read, at most 1000. Lines past the end aren't
+    /// there to read, and a read stops early rather than send more than
+    /// 128 KiB of VT text (it reads at least one line), so the result may
+    /// have fewer.
+    #[schemars(range(max = 1000))]
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScrollbackResult {
+    /// The output offset the lines were read at: they reflect the pane's
+    /// output before it and none after.
+    #[schemars(range(max = u64::MAX))]
+    pub offset: u64,
+    /// Lines of scrollback the pane held at that offset.
+    #[schemars(range(max = u32::MAX))]
+    pub scrollback: u32,
+    /// The number of the first line read: `start`, or `scrollback` if that
+    /// was past the end.
+    #[schemars(range(max = u32::MAX))]
+    pub start: u32,
+    /// How many lines were read: at most `count`, fewer at the end of the
+    /// scrollback or when they would have taken more than 128 KiB of VT
+    /// text.
+    #[schemars(range(max = 1000))]
+    pub lines: u32,
+    /// The lines as VT text, oldest first: their text, styles and
+    /// hyperlinks, as printed from the start of an empty line in the default
+    /// style. A line that soft-wraps runs on into the next; every other
+    /// line ends with CR LF. It ends in the default style, so the text of
+    /// consecutive reads joins up. Printed to a terminal as wide as the
+    /// pane, it shows the lines as the pane did.
+    pub vt: String,
+}
+
+impl Method for Scrollback {
+    const NAME: &'static str = "block.scrollback";
+    const SUMMARY: &'static str = "Read lines of a terminal block's scrollback, as VT text";
+    type Params = ScrollbackParams;
+    type Result = ScrollbackResult;
 }

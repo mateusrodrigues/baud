@@ -10,14 +10,21 @@
 //!
 //! - A [`Tap`] belongs to a pane. Its output sink calls [`Tap::output`] for
 //!   every chunk of output, on the pane thread; the tap counts the pane's
-//!   output offset and hands the chunk to every subscribed [`Outbox`].
-//!   Handing over only takes two short locks, so the pane thread never waits
-//!   for a client.
+//!   output offset, keeps the last [`RETAINED_OUTPUT`] bytes, and hands the
+//!   chunk to every subscribed [`Outbox`]. Handing over only takes two short
+//!   locks, so the pane thread never waits for a client.
+//! - Attaching ([`Tap::attach`]) runs on the pane thread too, between two
+//!   chunks, so the tap's offset is the terminal's: the new subscriber's
+//!   stream starts with a snapshot of the terminal at that offset, or, for a
+//!   client resuming from an offset the tap still has output from, with
+//!   that output.
 //! - An [`Outbox`] belongs to a connection that switched to frames. It holds
-//!   control frames to send, and per pane handle the output still to send and
-//!   the frames sent but not yet acked. The connection's writer thread takes
-//!   frames from it ([`Outbox::next`]): control frames first, then one output
-//!   frame per pane in turn, so a flooding pane doesn't starve the others.
+//!   control frames to send, and per pane handle the snapshot and output
+//!   still to send and the frames sent but not yet acked. The connection's
+//!   writer thread takes frames from it ([`Outbox::next`]): control frames
+//!   first, then one frame per pane in turn (a snapshot is cut into frames
+//!   of at most [`MAX_OUTPUT_FRAME`] bytes too), so a flooding pane doesn't
+//!   starve the others.
 //! - Acks come back through the connection thread ([`Outbox::ack`]), which
 //!   times them against when each frame was taken for writing.
 //!
@@ -36,6 +43,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use baud_proto::frame::{Frame, FrameType, HEADER_LEN, Header, PaneHandle};
+
+/// How much of a pane's latest output its tap keeps (at least; it drops
+/// whole chunks), so a client that lost its connection can resume where its
+/// terminal is instead of loading a snapshot.
+pub(super) const RETAINED_OUTPUT: usize = 256 * 1024;
 
 /// The most output one frame carries. Keeps a frame of one pane from holding
 /// up another pane's for long on a single-stream transport.
@@ -69,6 +81,29 @@ struct TapState {
     /// The pane's block closed: no more output is forwarded.
     closed: bool,
     subscribers: Vec<(Weak<Outbox>, PaneHandle)>,
+    /// The latest output, oldest first, as (offset, bytes): at least
+    /// [`RETAINED_OUTPUT`] bytes once there has been that much.
+    recent: VecDeque<(u64, Arc<[u8]>)>,
+    /// Bytes in `recent`.
+    recent_len: usize,
+}
+
+/// How a subscriber's stream starts; see [`Tap::attach`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Attached {
+    /// The output offset the stream starts at.
+    pub(super) offset: u64,
+    /// Whether a snapshot comes first.
+    pub(super) snapshot: bool,
+}
+
+/// Why [`Tap::attach`] failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AttachError {
+    /// The pane's block closed.
+    Closed,
+    /// The offset to resume from is past the pane's output offset.
+    Ahead { offset: u64 },
 }
 
 impl Tap {
@@ -84,10 +119,15 @@ impl Tap {
         }
         let offset = state.offset;
         state.offset += bytes.len() as u64;
-        if state.subscribers.is_empty() {
-            return;
-        }
         let data: Arc<[u8]> = bytes.into();
+        state.recent_len += data.len();
+        state.recent.push_back((offset, Arc::clone(&data)));
+        while let Some((_, oldest)) = state.recent.front()
+            && state.recent_len - oldest.len() >= RETAINED_OUTPUT
+        {
+            state.recent_len -= oldest.len();
+            state.recent.pop_front();
+        }
         state
             .subscribers
             .retain(|(outbox, pane)| match outbox.upgrade() {
@@ -99,8 +139,60 @@ impl Tap {
             });
     }
 
+    /// Starts `pane`'s stream on `outbox`: output from the pane's current
+    /// offset on, after a snapshot made by `snapshot` (its data: header and
+    /// VT bytes). With `resume`, an offset the subscriber's terminal is at,
+    /// the stream instead starts with the output from there if the tap
+    /// still has it all, and no snapshot.
+    ///
+    /// Call it on the pane thread between two chunks of output
+    /// ([`PaneReader::at_offset`]), where the tap's offset is the
+    /// terminal's: `snapshot` then reads the terminal at the offset the
+    /// output resumes from.
+    ///
+    /// [`PaneReader::at_offset`]: crate::pane::PaneReader::at_offset
+    pub(super) fn attach(
+        &self,
+        outbox: &Arc<Outbox>,
+        pane: PaneHandle,
+        resume: Option<u64>,
+        snapshot: impl FnOnce() -> Vec<u8>,
+    ) -> Result<Attached, AttachError> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return Err(AttachError::Closed);
+        }
+        let offset = state.offset;
+        let attached = match resume {
+            Some(from) if from > offset => return Err(AttachError::Ahead { offset }),
+            Some(from) if from == offset || state.recent.front().is_some_and(|c| c.0 <= from) => {
+                let retained = state
+                    .recent
+                    .iter()
+                    .filter(|(at, data)| at + data.len() as u64 > from);
+                for (at, data) in retained {
+                    outbox.push_output_from(pane, *at, data, from);
+                }
+                Attached {
+                    offset: from,
+                    snapshot: false,
+                }
+            }
+            _ => {
+                outbox.set_snapshot(pane, offset, snapshot());
+                Attached {
+                    offset,
+                    snapshot: true,
+                }
+            }
+        };
+        state.subscribers.push((Arc::downgrade(outbox), pane));
+        Ok(attached)
+    }
+
     /// Forwards output from now on to `outbox` as `pane`, and returns the
     /// offset it starts at. `None` once the pane's block has closed.
+    #[cfg(test)]
     pub(super) fn subscribe(&self, outbox: &Arc<Outbox>, pane: PaneHandle) -> Option<u64> {
         let mut state = lock(&self.state);
         if state.closed {
@@ -127,6 +219,9 @@ impl Tap {
     pub(super) fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        // Nothing resumes a closed tap.
+        state.recent = VecDeque::new();
+        state.recent_len = 0;
         let offset = state.offset;
         for (outbox, pane) in state.subscribers.drain(..) {
             if let Some(outbox) = outbox.upgrade() {
@@ -165,6 +260,8 @@ struct PaneOut {
     /// Output may be sent. False until the subscribe response is queued, so
     /// the client learns the handle before it sees a frame for it.
     started: bool,
+    /// A snapshot to send before the output in `chunks`.
+    snapshot: Option<SnapshotOut>,
     chunks: VecDeque<Chunk>,
     /// Bytes in `chunks` not yet sent.
     queued: usize,
@@ -173,6 +270,18 @@ struct PaneOut {
     /// Bytes dropped because the backlog went past [`BACKLOG_LIMIT`].
     dropped: u64,
     flow: Flow,
+}
+
+/// A snapshot on its way out, a frame at a time.
+struct SnapshotOut {
+    /// The output offset it was taken at: every frame's `seq`.
+    offset: u64,
+    /// Header and VT bytes.
+    data: Vec<u8>,
+    /// How much of `data` was already sent.
+    sent: usize,
+    /// Wire bytes of the frames sent so far.
+    wire_len: usize,
 }
 
 /// Output from one [`Tap::output`] call, shared between connections.
@@ -317,6 +426,12 @@ impl Outbox {
     }
 
     fn push_output(&self, pane: PaneHandle, offset: u64, data: &Arc<[u8]>) {
+        self.push_output_from(pane, offset, data, offset);
+    }
+
+    /// Queues the part of `data` (output from `offset` on) from offset
+    /// `from` on.
+    fn push_output_from(&self, pane: PaneHandle, offset: u64, data: &Arc<[u8]>, from: u64) {
         let mut state = self.lock();
         if state.closed || state.draining {
             return;
@@ -327,12 +442,14 @@ impl Outbox {
         if p.closed_at.is_some() {
             return;
         }
+        let sent =
+            usize::try_from(from.saturating_sub(offset)).map_or(data.len(), |n| n.min(data.len()));
         p.chunks.push_back(Chunk {
             offset,
             data: Arc::clone(data),
-            sent: 0,
+            sent,
         });
-        p.queued += data.len();
+        p.queued += data.len() - sent;
         if p.queued > BACKLOG_LIMIT {
             // The client isn't keeping up. Snapshot-on-lag (#28) goes here:
             // mark the pane for a snapshot instead of leaving a gap.
@@ -344,6 +461,19 @@ impl Outbox {
         drop(state);
         if started {
             self.ready.notify_one();
+        }
+    }
+
+    /// Queues a snapshot of `pane` taken at `offset` (its header and VT
+    /// bytes), to go before its output.
+    fn set_snapshot(&self, pane: PaneHandle, offset: u64, data: Vec<u8>) {
+        if let Some(p) = self.lock().panes.get_mut(&pane) {
+            p.snapshot = Some(SnapshotOut {
+                offset,
+                data,
+                sent: 0,
+                wire_len: 0,
+            });
         }
     }
 
@@ -397,6 +527,11 @@ impl Outbox {
         p.flow.ack(ty, seq).map(Some).ok_or(UnexpectedAck)
     }
 
+    /// Whether [`close`](Self::close) was called, or the writer stopped.
+    pub(super) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     /// Stops the writer at once, dropping what is queued.
     pub(super) fn close(&self) {
         self.lock().closed = true;
@@ -432,6 +567,10 @@ impl OutState {
             .collect();
         for pane in order {
             let p = self.panes.get_mut(&pane).expect("listed");
+            if p.snapshot.is_some() {
+                self.turn = pane.get().wrapping_add(1);
+                return Some(snapshot_frame(pane, p));
+            }
             if !p.chunks.is_empty() {
                 // The ack-driven window (#27) decides here whether the pane
                 // may send now, from p.flow.
@@ -447,6 +586,34 @@ impl OutState {
         }
         None
     }
+}
+
+/// Takes the next frame of `p`'s snapshot, up to [`MAX_OUTPUT_FRAME`] bytes
+/// of it. The snapshot is in flight (one entry, acked once) from its last
+/// frame on.
+fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
+    let snap = p.snapshot.as_mut().expect("has a snapshot");
+    let rest = &snap.data[snap.sent..];
+    let take = rest.len().min(MAX_OUTPUT_FRAME);
+    let more = take < rest.len();
+    let header = Header {
+        ty: FrameType::Snapshot,
+        more,
+        pane: Some(pane),
+        seq: snap.offset,
+        len: u32::try_from(take).expect("at most MAX_OUTPUT_FRAME"),
+    };
+    let mut frame = Vec::with_capacity(HEADER_LEN + take);
+    frame.extend_from_slice(&header.to_bytes());
+    frame.extend_from_slice(&rest[..take]);
+    snap.sent += take;
+    snap.wire_len += frame.len();
+    if !more {
+        let (offset, wire_len) = (snap.offset, snap.wire_len);
+        p.snapshot = None;
+        p.flow.sent(FrameType::Snapshot, offset, wire_len);
+    }
+    frame
 }
 
 /// Takes up to [`MAX_OUTPUT_FRAME`] bytes of contiguous output from the front
@@ -473,6 +640,7 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut) -> Vec<u8> {
     p.queued -= payload.len();
     let header = Header {
         ty: FrameType::Output,
+        more: false,
         pane: Some(pane),
         seq: offset,
         len: u32::try_from(payload.len()).expect("at most MAX_OUTPUT_FRAME"),
@@ -679,5 +847,139 @@ mod tests {
         outbox.drain();
         assert!(outbox.next().is_some());
         assert_eq!(outbox.next(), None);
+    }
+
+    /// Attaches `pane(n)` and starts it, with a snapshot of `snapshot`.
+    fn attach_started(
+        outbox: &Arc<Outbox>,
+        tap: &Tap,
+        n: u32,
+        resume: Option<u64>,
+        snapshot: &[u8],
+    ) -> Result<Attached, AttachError> {
+        outbox.add_pane(pane(n));
+        let attached = tap.attach(outbox, pane(n), resume, || snapshot.to_vec());
+        outbox.start_pane(pane(n));
+        attached
+    }
+
+    #[test]
+    fn a_snapshot_goes_first_in_parts_and_is_acked_once() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        tap.output(b"before".to_vec());
+        let data: Vec<u8> = (0..MAX_OUTPUT_FRAME * 2 + 10).map(|i| i as u8).collect();
+        let attached = attach_started(&outbox, &tap, 1, None, &data).unwrap();
+        assert_eq!(
+            attached,
+            Attached {
+                offset: 6,
+                snapshot: true
+            }
+        );
+        tap.output(b"after".to_vec());
+        let mut parts = Vec::new();
+        for _ in 0..3 {
+            match try_next(&outbox) {
+                Some(Frame::Snapshot {
+                    pane: p,
+                    offset: 6,
+                    more,
+                    data,
+                }) if p == pane(1) => parts.push((more, data)),
+                other => panic!("expected a snapshot frame, got {other:?}"),
+            }
+        }
+        let flags: Vec<bool> = parts.iter().map(|p| p.0).collect();
+        assert_eq!(flags, [true, true, false]);
+        assert_eq!(
+            parts.iter().flat_map(|p| p.1.clone()).collect::<Vec<_>>(),
+            data
+        );
+        assert_eq!(try_next(&outbox), Some(output(1, 6, b"after")));
+        // The snapshot is one frame in flight, then the output.
+        assert_eq!(
+            outbox.with_pane(pane(1), |flow, _| flow.frames_in_flight()),
+            Some(2)
+        );
+        assert!(matches!(
+            outbox.ack(pane(1), FrameType::Snapshot, 6),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            outbox.with_pane(pane(1), |flow, _| flow.frames_in_flight()),
+            Some(1)
+        );
+        assert_eq!(
+            outbox.ack(pane(1), FrameType::Snapshot, 6),
+            Err(UnexpectedAck)
+        );
+    }
+
+    #[test]
+    fn a_resume_sends_retained_output_from_its_offset() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        tap.output(b"0123".to_vec());
+        tap.output(b"4567".to_vec());
+        let attached = attach_started(&outbox, &tap, 1, Some(2), b"unused").unwrap();
+        assert_eq!(
+            attached,
+            Attached {
+                offset: 2,
+                snapshot: false
+            }
+        );
+        tap.output(b"89".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 2, b"23456789")));
+        assert_eq!(try_next(&outbox), None);
+
+        // From the end there is nothing to send; past it is an error.
+        let other = Outbox::new();
+        assert_eq!(
+            attach_started(&other, &tap, 1, Some(10), b"unused").map(|a| a.snapshot),
+            Ok(false)
+        );
+        assert_eq!(try_next(&other), None);
+        assert_eq!(
+            attach_started(&Outbox::new(), &tap, 1, Some(11), b""),
+            Err(AttachError::Ahead { offset: 10 })
+        );
+        tap.close();
+        assert_eq!(
+            attach_started(&Outbox::new(), &tap, 1, Some(10), b""),
+            Err(AttachError::Closed)
+        );
+    }
+
+    #[test]
+    fn output_is_retained_up_to_a_limit() {
+        let tap = Tap::new();
+        let chunk = RETAINED_OUTPUT / 4;
+        for i in 0..8u8 {
+            tap.output(vec![i; chunk]);
+        }
+        // Whole chunks go, oldest first, keeping at least the limit.
+        let oldest = 4 * chunk as u64;
+        let outbox = Outbox::new();
+        let a = attach_started(&outbox, &tap, 1, Some(oldest - 1), b"snap").unwrap();
+        assert_eq!(
+            a,
+            Attached {
+                offset: 8 * chunk as u64,
+                snapshot: true
+            }
+        );
+        assert!(matches!(
+            try_next(&outbox),
+            Some(Frame::Snapshot { data, .. }) if data == b"snap"
+        ));
+        let outbox = Outbox::new();
+        let a = attach_started(&outbox, &tap, 1, Some(oldest), b"snap").unwrap();
+        assert!(!a.snapshot);
+        assert!(matches!(
+            try_next(&outbox),
+            Some(Frame::Output { offset, data, .. }) if offset == oldest && data[0] == 4
+        ));
     }
 }
