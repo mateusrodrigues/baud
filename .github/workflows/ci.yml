@@ -21,6 +21,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build libghostty-vt in Zig ReleaseSafe, not the Debug that debug and
+  # test profiles get by default: Debug feeds plain output at about 1.7 ms a
+  # line, so a pane running `yes` takes minutes to take in its 256 KiB
+  # buffer, and tests that stop such a pane time out or hang (#136).
+  # ReleaseSafe keeps Zig's safety checks. Only the ghostty jobs read it.
+  LIBGHOSTTY_VT_SYS_OPTIMIZE: ReleaseSafe
 
 jobs:
   changes:
@@ -255,7 +261,7 @@ jobs:
       - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '15.1'
-          envs: CARGO_TERM_COLOR
+          envs: CARGO_TERM_COLOR LIBGHOSTTY_VT_SYS_OPTIMIZE
           # Nothing comes back from the VM; skip the copy.
           copyback: false
           # rustup's own installer, not the pkg rust: it honours

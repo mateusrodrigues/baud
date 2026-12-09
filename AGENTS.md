@@ -116,7 +116,9 @@ cargo run -p baud-server
 # Drive it with the CLI (--help lists verbs and exit codes)
 cargo run -p baud-cli -- session list
 
-# libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md)
+# libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md).
+# CI builds it with LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe; set it locally
+# too, or Debug libghostty-vt makes the server tests take minutes.
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
 cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings

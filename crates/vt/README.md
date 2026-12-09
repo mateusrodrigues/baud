@@ -90,6 +90,15 @@ directory. `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides the Zig optimize mode
 (debug profiles default to `Debug`, release to `ReleaseFast`), and
 `LIBGHOSTTY_VT_SYS_CPU` the CPU model.
 
+**Test with `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe`**, as CI does. A
+`Debug` libghostty-vt takes about 1.7 ms per line of plain output, whatever
+the scrollback size: feeding 131,072 lines of `y` (one 256 KiB PTY buffer)
+takes about 3.5 minutes. `ReleaseSafe` does it in about 13 ms and keeps
+Zig's safety checks. Under `Debug`, server tests that run `yes` in a pane
+take minutes or time out, because stopping a pane waits for the feed in
+progress (#136). The first `ReleaseSafe` build of libghostty-vt is slower
+(about 4.5 minutes on 4 threads).
+
 Build time on an 8-thread x86_64 Linux machine (cold, including the clone):
 
 | Build | Wall time |
