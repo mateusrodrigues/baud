@@ -35,6 +35,12 @@
 //!   and shrinks when the RTT shows a queue (`spec/data-plane.md`, flow
 //!   control rules 1 and 2). An ack that opens a window wakes the writer.
 //!
+//! - Coalescing (rule 3): output that comes within [`COALESCE`] of the frame
+//!   that last emptied a pane's queue waits for the rest of that interval,
+//!   and the writer sleeps until the first pane is due. Input from the
+//!   client ([`Outbox::typed`]) lifts that for the pane for [`JUST_TYPED`],
+//!   so echo doesn't wait.
+//!
 //! - Snapshot-on-lag (rule 4): output a client hasn't been sent yet is
 //!   capped per pane at about two windows ([`Flow::backlog_limit`]). Past
 //!   that, the outbox drops the pane's backlog, and output after it, and
@@ -91,6 +97,16 @@ const MIN_RTT_PERIOD: Duration = Duration::from_secs(60);
 /// window doesn't send a stream of tiny frames. A frame can go past the
 /// window by this much.
 const MIN_FRAME: usize = 4 * 1024;
+
+/// Output is coalesced to about one frame: a pane that emptied its queue
+/// less than this long ago holds new output until then, so a program that
+/// writes a little at a time sends one frame per interval, not one per
+/// write.
+pub(super) const COALESCE: Duration = Duration::from_millis(16);
+
+/// For this long after the client types into a pane, the pane's output goes
+/// out as it comes, without coalescing: echo and a quick redraw don't wait.
+pub(super) const JUST_TYPED: Duration = Duration::from_millis(50);
 
 /// The least a pane's backlog cap ([`Flow::backlog_limit`]) is: below this, a
 /// backlog costs less to send than the snapshot that would replace it
@@ -387,6 +403,10 @@ struct OutState {
     /// Where the turn-taking between panes continues: the first handle not
     /// below this one.
     turn: u32,
+    /// Coalescing is off in tests, but for those about it: the others
+    /// expect output as it comes.
+    #[cfg(test)]
+    coalescing: bool,
 }
 
 /// One pane's stream on one connection.
@@ -411,6 +431,26 @@ struct PaneOut {
     /// Bytes of output skipped by snapshots-on-lag (or gaps).
     dropped: u64,
     flow: Flow,
+    /// When the last frame that emptied `chunks` went out: output queued
+    /// within [`COALESCE`] of it waits.
+    flushed_at: Option<Instant>,
+    /// When the client last typed into the pane; see [`JUST_TYPED`].
+    typed_at: Option<Instant>,
+}
+
+impl PaneOut {
+    /// When the output in `chunks` may go out, if not now. Coalescing holds
+    /// it until [`COALESCE`] after the queue was last emptied, unless the
+    /// client just typed into the pane, a whole frame's worth is queued, or
+    /// the block closed (its closed frame shouldn't wait).
+    fn held_until(&self, now: Instant) -> Option<Instant> {
+        let due = self.flushed_at? + COALESCE;
+        let send_now = now >= due
+            || self.queued >= MAX_OUTPUT_FRAME
+            || self.closed_at.is_some()
+            || self.typed_at.is_some_and(|t| now < t + JUST_TYPED);
+        (!send_now).then_some(due)
+    }
 }
 
 /// A snapshot on its way out, a frame at a time.
@@ -845,7 +885,8 @@ impl Outbox {
                 return None;
             }
             let mut asks = Vec::new();
-            let frame = state.next_pane_frame(&mut asks);
+            let mut due = None;
+            let frame = state.next_pane_frame(&mut asks, &mut due);
             if !asks.is_empty() {
                 drop(state);
                 self.ask_snapshots(asks);
@@ -857,10 +898,20 @@ impl Outbox {
             if let Some(frame) = frame {
                 return Some(frame);
             }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            // Wait for news, or until coalesced output is due.
+            state = match due {
+                Some(due) => {
+                    let wait = due.saturating_duration_since(Instant::now());
+                    self.ready
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 
@@ -901,6 +952,18 @@ impl Outbox {
         Ok(Some(rtt))
     }
 
+    /// The client typed into `pane`: its output goes out as it comes for
+    /// [`JUST_TYPED`], and any it has held goes now.
+    pub(super) fn typed(&self, pane: PaneHandle) {
+        let mut state = self.lock();
+        let Some(p) = state.panes.get_mut(&pane) else {
+            return;
+        };
+        p.typed_at = Some(Instant::now());
+        drop(state);
+        self.ready.notify_one();
+    }
+
     /// Whether [`close`](Self::close) was called, or the writer stopped.
     pub(super) fn is_closed(&self) -> bool {
         self.lock().closed
@@ -932,11 +995,15 @@ impl OutState {
     /// The next pane frame to send, taking turns between panes and skipping
     /// those whose window is full. Lagging panes whose window has room are
     /// due a snapshot: they go in `asks`, to ask for once the lock is let go.
+    /// Panes holding output for coalescing are skipped too; `due` becomes
+    /// the earliest time one may send.
     fn next_pane_frame(
         &mut self,
         asks: &mut Vec<(PaneHandle, Option<Snapshotter>)>,
+        due: &mut Option<Instant>,
     ) -> Option<Vec<u8>> {
         let now = Instant::now();
+        let coalescing = coalescing(self);
         let turn = PaneHandle::new(self.turn.max(1)).expect("not 0");
         let order: Vec<PaneHandle> = self
             .panes
@@ -977,6 +1044,11 @@ impl OutState {
                 }
             }
             if !p.chunks.is_empty() {
+                let held = if coalescing { p.held_until(now) } else { None };
+                if let Some(at) = held {
+                    *due = Some(due.map_or(at, |d| d.min(at)));
+                    continue;
+                }
                 let room = p.flow.room(now);
                 p.flow.want((p.queued + HEADER_LEN) as u64);
                 if room == 0 {
@@ -994,6 +1066,14 @@ impl OutState {
         }
         None
     }
+}
+
+/// Whether output is coalesced: always, but in tests that leave it off.
+fn coalescing(_state: &OutState) -> bool {
+    #[cfg(test)]
+    return _state.coalescing;
+    #[cfg(not(test))]
+    true
 }
 
 /// Takes the next frame of `p`'s snapshot, up to [`MAX_OUTPUT_FRAME`] bytes
@@ -1052,6 +1132,9 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut, room: u64, now: Instant) -> V
         }
     }
     p.queued -= payload.len();
+    if p.chunks.is_empty() {
+        p.flushed_at = Some(now);
+    }
     let header = Header {
         ty: FrameType::Output,
         more: false,
@@ -1096,7 +1179,7 @@ mod tests {
             Some(c) => c,
             None => {
                 let mut asks = Vec::new();
-                let frame = state.next_pane_frame(&mut asks);
+                let frame = state.next_pane_frame(&mut asks, &mut None);
                 drop(state);
                 outbox.ask_snapshots(asks);
                 frame?
@@ -1146,6 +1229,133 @@ mod tests {
         let rest = (4 + MAX_OUTPUT_FRAME) as u64;
         assert_eq!(try_next(&outbox), Some(output(1, rest, &[b'x'; 10])));
         assert_eq!(try_next(&outbox), None);
+    }
+
+    /// Turns coalescing on, for the tests about it.
+    fn coalesce(outbox: &Outbox) {
+        outbox.lock().coalescing = true;
+    }
+
+    /// Moves `pane(n)`'s last flush and last input `by` into the past, as
+    /// if that much time went by.
+    fn age(outbox: &Outbox, n: u32, by: Duration) {
+        let mut state = outbox.lock();
+        let p = state.panes.get_mut(&pane(n)).unwrap();
+        p.flushed_at = p.flushed_at.map(|t| t - by);
+        p.typed_at = p.typed_at.map(|t| t - by);
+    }
+
+    #[test]
+    fn output_soon_after_a_flush_waits_one_interval_and_goes_as_one_frame() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        // Nothing was sent lately: the first output goes at once.
+        tap.output(b"a".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        // Then output waits for the interval, and what came meanwhile is
+        // one frame.
+        tap.output(b"b".to_vec());
+        tap.output(b"c".to_vec());
+        assert_eq!(try_next(&outbox), None);
+        let mut due = None;
+        assert!(
+            outbox
+                .lock()
+                .next_pane_frame(&mut Vec::new(), &mut due)
+                .is_none()
+        );
+        let flushed = outbox.lock().panes[&pane(1)].flushed_at.unwrap();
+        assert_eq!(
+            due,
+            Some(flushed + COALESCE),
+            "the writer wakes when it is due"
+        );
+        age(&outbox, 1, COALESCE);
+        assert_eq!(try_next(&outbox), Some(output(1, 1, b"bc")));
+    }
+
+    #[test]
+    fn output_goes_at_once_just_after_input() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        tap.output(b"$ ".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"$ ")));
+        outbox.typed(pane(1));
+        tap.output(b"l".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 2, b"l")), "the echo");
+        tap.output(b"s".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 3, b"s")));
+        // Once the input is older than JUST_TYPED, output is coalesced
+        // again.
+        {
+            let mut state = outbox.lock();
+            let typed = &mut state.panes.get_mut(&pane(1)).unwrap().typed_at;
+            *typed = typed.map(|t| t - JUST_TYPED);
+        }
+        tap.output(b"\r\n".to_vec());
+        assert_eq!(try_next(&outbox), None);
+    }
+
+    #[test]
+    fn input_releases_held_output() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        tap.output(b"a".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        tap.output(b"b".to_vec());
+        assert_eq!(try_next(&outbox), None);
+        outbox.typed(pane(1));
+        assert_eq!(try_next(&outbox), Some(output(1, 1, b"b")));
+    }
+
+    #[test]
+    fn a_full_frame_and_a_closed_block_dont_wait() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        widen(&outbox, 1);
+        tap.output(b"a".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        tap.output(vec![b'x'; MAX_OUTPUT_FRAME]);
+        let Some(Frame::Output { data, .. }) = try_next(&outbox) else {
+            panic!("a whole frame's worth waits for nothing")
+        };
+        assert_eq!(data.len(), MAX_OUTPUT_FRAME);
+
+        tap.output(b"bye".to_vec());
+        assert_eq!(try_next(&outbox), None);
+        tap.close();
+        let end = 1 + MAX_OUTPUT_FRAME as u64;
+        assert_eq!(try_next(&outbox), Some(output(1, end, b"bye")));
+        assert_eq!(
+            try_next(&outbox),
+            Some(Frame::Closed {
+                pane: pane(1),
+                offset: end + 3
+            })
+        );
+    }
+
+    #[test]
+    fn the_writer_sends_held_output_when_it_is_due() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        tap.output(b"a".to_vec());
+        assert!(outbox.next().is_some());
+        let flushed = outbox.lock().panes[&pane(1)].flushed_at.unwrap();
+        tap.output(b"b".to_vec());
+        let frame = outbox.next().expect("the held output");
+        assert!(Instant::now() >= flushed + COALESCE, "it waited");
+        assert_eq!(decode(&frame).unwrap().unwrap().0, output(1, 1, b"b"));
     }
 
     #[test]
