@@ -25,7 +25,3 @@ libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "89a9fb
 [dev-dependencies]
 # Only for the snapshot_size example's compressed sizes.
 zstd = "0.13"
-
-[[example]]
-name = "snapshot_size"
-required-features = ["ghostty"]

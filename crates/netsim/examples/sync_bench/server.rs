@@ -12,10 +12,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub const PANES: usize = 2;
-/// Bytes of "screen" a snapshot carries (stands in for a serialized
-/// libghostty-vt screen, compressed). 16 KB, the budget from issue #33,
-/// unless `--snap-kb` says otherwise; see
-/// `crates/vt/examples/snapshot_size.rs` for measured sizes.
+/// Bytes of "screen" a snapshot carries (stands in for a snapshot-on-lag:
+/// the VT bytes of a screen without scrollback). 16 KB, the budget proposed
+/// in issue #33, unless `--snap-kb` says otherwise; measured sizes are in
+/// `crates/vt/README.md`.
 static SNAP_BYTES: AtomicUsize = AtomicUsize::new(16 * 1024);
 
 pub fn set_snap_bytes(n: usize) {

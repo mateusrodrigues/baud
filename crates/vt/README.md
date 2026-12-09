@@ -46,9 +46,8 @@ every packaging target have Zig.
   `replay` appends last. It scans at about 1.3 GiB/s: small next
   to `alacritty_terminal`, but about a fifth on top of libghostty-vt's own
   parse time.
-- `GhosttyTerminal::encode_snapshot`: libghostty-vt's own snapshot of the
-  whole terminal (see [Snapshot sizes](#snapshot-sizes-issue-33)), and
-  `examples/snapshot_size.rs`, which measures it.
+- `examples/snapshot_size.rs`: how big attach snapshots (`replay`) are;
+  see [Snapshot sizes](#snapshot-sizes-issue-33).
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
   OSC 7501 reaching the handler (split across two reads), 7577 and known OSCs,
   ordering against engine replies, text, cursor, resize, wide characters,
@@ -245,119 +244,69 @@ snapshots.
 ## Snapshot sizes (issue #33)
 
 The sync prototype (`crates/netsim`) stood in for a snapshot with 8 KB.
-`examples/snapshot_size.rs` measures real ones: libghostty-vt's own snapshot
-codec (`ghostty_snapshot_encode`, exposed as
-`GhosttyTerminal::encode_snapshot`), on built-in workloads and on replays of
-real programs' PTY output.
+`examples/snapshot_size.rs` measures the real thing: the VT bytes `replay`
+writes for an attach, for the screen alone and with the 1,000 lines of
+scrollback `block.subscribe` carries by default, on each enabled backend. It
+runs built-in workloads (1,500 lines printed above the screen) and replays
+of real programs' PTY output.
 
 ```sh
-cargo run --release -p baud-vt --features ghostty --example snapshot_size
-cargo run --release -p baud-vt --features ghostty --example snapshot_size -- \
+cargo run --release -p baud-vt [--features ghostty] --example snapshot_size
+cargo run --release -p baud-vt [--features ghostty] --example snapshot_size -- \
     --replay vim.bin 120x40      # a capture of real output, at its size
 ```
 
-### What a libghostty-vt snapshot is
-
-A record stream (snapshot format 1, versioned apart from the library and not
-yet stable). In order: terminal state (modes, cursor, palette, title and the
-like), each screen's active area as pages (cells, a style table, hyperlinks,
-graphemes), Kitty image metadata and placements, the unfinished VT input
-(continuation), then a READY marker. Everything up to READY is enough to draw
-the terminal and keep parsing live output. After READY come image pixels
-(on-screen images first) and the older scrollback, newest page first, then
-FINISH. A decoder can stop at READY (`ghostty_snapshot_decoder_ready`) and
-take the rest incrementally, or never.
-
-Cells are 1 byte for a plain Latin-1 character, 2 for other BMP text, 4 for a
-styled cell (up to 63 styles in a page) and 8 otherwise; trailing blank cells
-are dropped. So a plain screen costs about its text, and a screen with many
-styles about 8 bytes a cell plus 16 bytes per style.
-
-Two properties matter for budgeting:
-
-- **Whole pages.** libghostty-vt's unit is its internal page (a few hundred
-  rows at 80 columns), and the part before READY holds every page the screen
-  touches. Depending on where the page boundaries fall, up to a page of
-  scrollback rides along. A program on the alternate screen also brings the
-  primary screen's pages.
-- **Everything.** `encode` always writes the whole terminal: all scrollback
-  and all image pixels. A sender that wants only the part before READY still
-  encodes the rest (fast, see below) and cuts the bytes at READY.
-
 ### Results
 
-Release build, zstd level 3. "Before READY" is what a client needs to draw;
-"pixels" and "history" come after it.
+Release build, libghostty-vt backend. Alacritty's bytes are mostly up to
+about 20% smaller (`top` at 240x67: 6.3 KB against 15.3 KB), vim's 17%
+larger at 240x67 (16.4 KB). Each cell is raw / zstd level 3, in KB. The
+data plane sends snapshots raw, so the first number is what goes on the
+wire; the second shows what compression would buy.
 
-Each cell is the part before READY, raw / compressed, in KB.
+Real programs, captured through a PTY at each size: vim on a Rust file with
+syntax highlighting and `top` (alternate screen, so no scrollback), a colored
+`git log -p` in `less`, then two that scroll past 1,000 lines, `ls -la
+--color` of two big directories and `git log --graph --stat`:
 
-Real programs, captured through a PTY at each size (vim on a Rust file with
-syntax highlighting, `top`, a colored `git log -p` in `less`, then two that
-scroll: `ls -la --color` of two big directories, about 2,500-3,500 lines, and
-`git log --graph --stat`, about 2,100-2,200 lines):
+| Program | Screen only, 80x24 | 120x40 | 240x67 | With 1,000 lines, 80x24 | 120x40 | 240x67 |
+|---|---|---|---|---|---|---|
+| vim | 3.4 / 1.0 | 7.0 / 1.9 | 14.0 / 3.5 | (no scrollback) | | |
+| top | 2.2 / 0.6 | 4.8 / 0.9 | 15.3 / 1.3 | (no scrollback) | | |
+| less | 1.2 / 0.5 | 2.2 / 0.9 | 3.5 / 1.3 | 3.7 / 1.6 (46 lines) | 6.2 / 2.4 (78) | 10.4 / 3.5 (132) |
+| ls -la --color | 1.8 / 0.4 | 3.2 / 0.7 | 5.6 / 1.0 | 65.1 / 9.6 | 88.1 / 12.9 | 91.3 / 13.4 |
+| git log --graph --stat | 1.6 / 0.6 | 2.9 / 0.9 | 5.0 / 1.5 | 94.3 / 17.0 | 109.0 / 18.3 | 116.8 / 19.0 |
 
-| Program | 80x24 | 120x40 | 240x67 |
-|---|---|---|---|
-| vim (alternate screen) | 7.4 / 2.0 | 16.1 / 3.4 | 44.1 / 5.7 |
-| top | 4.2 / 1.4 | 6.7 / 1.6 | 18.9 / 2.2 |
-| less | 8.1 / 3.0 | 14.2 / 4.5 | 22.7 / 6.6 |
-| ls -la --color | 84.9 / 11.2 | 61.9 / 8.3 | 51.3 / 7.0 |
-| git log --graph --stat | 88.3 / 15.0 | 27.7 / 5.0 | 30.3 / 4.9 |
+Built-in workloads:
 
-The two that scroll also have 300-570 KB of history after READY, about 60 KB
-compressed for the whole snapshot: roughly 20-30 bytes a line, so 10,000
-lines of real output would be on the order of 200-300 KB compressed.
+| Workload | Screen only, 80x24 | 120x40 | 240x67 | With 1,000 lines, 120x40 |
+|---|---|---|---|---|
+| shell: prompts and `ls -l`, 2 styles | 1.4 / 0.3 | 2.3 / 0.4 | 3.9 / 0.6 | 57.5 / 3.8 |
+| build: compiler warnings, ~10 styles | 1.7 / 0.4 | 3.1 / 0.5 | 5.3 / 0.6 | 78.6 / 3.6 |
+| unicode: CJK, emoji, combining marks | 1.8 / 0.4 | 4.3 / 0.5 | 13.2 / 0.6 | 107.5 / 2.3 |
+| links: an OSC 8 hyperlink per line | 3.6 / 0.4 | 5.9 / 0.5 | 10.0 / 0.7 | 151.4 / 6.7 |
+| dashboard: alt screen, every cell set, 256 colours | 6.9 / 1.2 | 13.0 / 1.8 | 29.7 / 2.9 | (no scrollback) |
+| truecolor: half-block art, a colour per cell | 80.4 / 19.4 | 197.1 / 49.5 | 664.9 / 163.1 | (no scrollback) |
 
-Built-in workloads, screen only (no scrollback):
+The built-in workloads repeat themselves, so their compressed sizes are
+optimistic; the real programs are the better guide. A real line of
+scrollback is 60-110 bytes raw and 9-18 compressed. Writing a replay takes
+under 0.2 ms for most screens (up to 2 ms for truecolor art at 240x67) and
+0.3-4 ms with 1,000 lines.
 
-| Workload | 80x24 | 120x40 | 240x67 |
-|---|---|---|---|
-| shell: prompts and `ls -l`, 2 styles | 2.6 / 1.0 | 3.6 / 1.1 | 5.3 / 1.3 |
-| build: compiler warnings, ~10 styles | 5.2 / 1.2 | 7.7 / 1.3 | 12.6 / 1.4 |
-| unicode: CJK, emoji, combining marks | 9.7 / 1.2 | 22.7 / 1.4 | 68.3 / 1.9 |
-| links: an OSC 8 hyperlink per line | 12.5 / 1.6 | 20.2 / 2.1 | 33.1 / 3.0 |
-| dashboard: every cell set, 256 colours | 17.5 / 3.0 | 41.2 / 4.6 | 121.7 / 7.0 |
-| truecolor: half-block art, a colour per cell | 50.0 / 22.8 | 123.3 / 55.8 | 409.8 / 166.6 |
-
-The same workloads with the worst page boundary: the largest part before READY
-over every scrollback length from 0 to 1,500 lines (step 5), with how many
-rows it held:
-
-| Workload | 80x24 | 120x40 | 240x67 |
-|---|---|---|---|
-| shell | 38.5 / 3.6 (596 rows) | 27.6 / 2.8 (422) | 17.4 / 2.2 (257) |
-| build | 93.6 / 3.4 (591) | 76.4 / 3.2 (419) | 47.5 / 2.5 (257) |
-| unicode | 218.4 / 4.2 (594) | 228.1 / 3.9 (420) | 259.0 / 3.6 (257) |
-| links | 286.3 / 19.9 (596) | 203.0 / 14.4 (422) | 124.1 / 8.5 (257) |
-| dashboard | 54.9 / 6.6 (620) | 67.7 / 7.4 (462) | 137.8 / 9.6 (324) |
-| truecolor | 87.4 / 27.3 (620) | 149.7 / 57.4 (462) | 425.9 / 169.3 (324) |
-
-Images: a Kitty image (RGBA, gradient plus noise) over half the screen adds
-nothing much before READY (image metadata only, 2-3.4 KB in all) and 375 KB,
-938 KB and 3.07 MB of pixels at the three sizes (0.3, 0.7 and 2.2 MB
-compressed), sent right after READY. Pixels are stored raw: libghostty-vt
-leaves compression to the transport. Images in scrollback come after their
-history page.
-
-Scrollback, 10,000 lines at 120x40: 0.6-5.3 MB raw, 35-150 KB compressed on
-these repetitive workloads.
-
-Encoding takes 0.01-0.6 ms for a screen and up to 5 ms with 10,000 lines of
-scrollback, so it isn't a cost to budget.
-
-The built-in workloads repeat themselves, so their compressed sizes, above
-all their compressed history, are optimistic; the replays are the better
-guide. Raw sizes grow with the page boundary much more than compressed ones:
-the extra rows are scrollback, which compresses well.
+For comparison, libghostty-vt's own binary snapshot format, which attach
+doesn't use, was larger before compression: it stores whole internal pages,
+so a screen brought up to a few hundred lines of scrollback with it (up to
+290 KB raw for text).
 
 ### Budget
 
-What the budget has to protect is recovery after snapshot-on-lag: on a slow
-link a snapshot competes with the output that follows it. `sync_bench` (in
-`crates/netsim`) takes the snapshot size as `--snap-kb`. Its gate, run once
-per size (one seed), has one check that moves with the size: Ctrl-C to
-prompt in the flooding pane on 3G (1 Mbit/s down), limit 1 s at p50 and 2 s
-at worst:
+What a snapshot's size puts at risk is recovery after snapshot-on-lag (#28):
+on a slow link a snapshot competes with the output that follows it.
+`sync_bench` (in `crates/netsim`) takes the snapshot size as `--snap-kb`.
+Its gate, run once per size (one seed), has one check that moves with the
+size: Ctrl-C to prompt in the flooding pane on 3G (1 Mbit/s down), limit 1 s
+at p50 and 2 s at worst:
 
 | Snapshot | 8 KB | 16 KB | 24 KB | 32 KB | 48 KB | 64 KB | 160 KB |
 |---|---|---|---|---|---|---|---|
@@ -367,57 +316,36 @@ at worst:
 
 Typing in a quiet pane, the LAN client next to a 3G one and the server's
 backlog peak (under 1 MB) pass at every size. Part of the cost of a large
-snapshot in the bench is that its backlog cap is at least four snapshots, so
-it also snapshots less often; in either case, a bigger snapshot on a slow
+snapshot in the bench is that its backlog cap is at least four snapshots,
+so it also snapshots less often; either way, a bigger snapshot on a slow
 link means a later prompt.
 
 Proposed budget (not yet a decision in the plan):
 
-1. **A snapshot is the part before READY, compressed.** Raw, the replays
-   already reach 28-88 KB once a program has scrolled, and text workloads
-   reach 290 KB at the worst page boundary; zstd at level 3 brings every one
-   of them under 20 KB. Compression isn't optional for snapshot frames.
-2. **Target 16 KB compressed, ceiling 32 KB.** Every real program measured
-   fits the target (15 KB at most), and so does every built-in text
-   workload except hyperlinks at 80x24 at the worst page boundary (20 KB);
-   all of them fit the ceiling, past which the 3G Ctrl-C gate fails. `sync_bench` now uses 16 KB instead of 8 KB.
-3. **Not in the budget: image pixels and scrollback.** They come after READY
-   and are large (0.4-3 MB of pixels for one image, hundreds of KB of
-   compressed history), so they must never sit in front of the screen or of
-   live output: send them after the snapshot, paced by the window and behind
-   output, or let the client ask for them. A client recovering from lag
-   usually holds them already.
+1. **Target 16 KB, ceiling 32 KB per snapshot on the wire.** Past 32 KB the
+   3G Ctrl-C gate fails. `sync_bench` now uses 16 KB instead of 8 KB.
+2. **A snapshot-on-lag carries the screen only** (`scrollback` 0). Raw,
+   every real program measured is at or about the target at every size on
+   either backend (16.4 KB at most, vim at 240x67), and every built-in text
+   workload fits the ceiling (29.7 KB at most), so no compression is needed
+   for them. The client reads the scrollback it skipped with
+   `block.scrollback`, which isn't in the budget.
+3. **An attach with the default 1,000 lines is over the ceiling**: 55-207 KB
+   raw, 62-117 KB for the real programs. Attach isn't recovery, so this is
+   about time to first paint, not the gate: the screen comes last in a
+   replay, after the scrollback, so on 3G a client waits about 1 s for its
+   first screen. Either lower the default, or let a client on a slow link
+   ask for less and fetch the rest with `block.scrollback`, or compress
+   snapshot frames (1,000 real lines compress to 9-19 KB). That choice is
+   open; it belongs with the transport and client work.
 4. **Known exception: a truecolor colour per cell** (image previews drawn
-   with half blocks, `chafa`, `timg`) is 27-170 KB compressed, over the
-   ceiling, so recovery from lag on 3G takes seconds while one is on screen.
-   Accept that rather than design around it.
+   with half blocks, `chafa`, `timg`) is 73-665 KB raw for the screen alone
+   and still 19-163 KB compressed, so recovery from lag on 3G takes seconds
+   while one is on screen. Accept that rather than design around it.
 
-Open points for attach (#26) and snapshot-on-lag (#28):
-
-- **FreeBSD.** Only libghostty-vt writes this format, and the FreeBSD server
-  builds with the alacritty backend (the bindings' build script doesn't map
-  FreeBSD). Shipping libghostty-vt snapshots means fixing that first, or a
-  FreeBSD server that can't send snapshots.
-- **No compatibility promise.** Format 1 may change in any libghostty-vt
-  release, so server and clients must run the same libghostty-vt; the
-  handshake has to check it.
-- **Unfinished input.** A PTY read can stop inside an escape sequence. With
-  `GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES` set on the server's
-  terminals, the snapshot carries that state and a snapshot can be taken at
-  any offset (the data plane spec's open question). Without it, as now,
-  `encode_snapshot` fails until the parser is back at ground. Its cost to
-  parse throughput isn't measured yet.
-- **Restoring replaces the terminal.** Decoding gives a new terminal with
-  only the scrollback that rode along before READY. After a snapshot-on-lag
-  the client must keep its older history some other way.
-- **Whole pages** put up to about 600 rows of scrollback before READY. It
-  compresses well, but it's still decoded and sent; an encoder option to
-  limit it would be an upstream change.
-- **Frame size.** The part before READY reached 426 KB raw (truecolor at
-  240x67) and compressed sizes stay far under the data plane's 1 MiB frame
-  limit at these sizes; a much larger window of truecolor art could exceed
-  it raw, so compress before checking the limit, or allow a snapshot to span
-  frames.
+Images aren't in snapshots yet; when they are, their pixels (0.4-3 MB raw for
+one image over half the screen) can't fit any of this and will need to come
+after the screen, behind live output.
 
 ## Risks
 
