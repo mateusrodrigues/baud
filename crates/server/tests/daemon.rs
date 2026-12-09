@@ -750,7 +750,9 @@ fn the_binary_serves_until_sigterm() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_until("the socket", || dirs.socket().exists());
+    // Not just the file: binding creates it before the socket listens, and
+    // a connect in between is refused.
+    wait_until("the socket", || connect(dirs.socket()).is_ok());
     let mut c = Client::hello(&dirs.socket());
     c.ok("session.list", json!({}));
 
