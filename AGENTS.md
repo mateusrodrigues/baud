@@ -70,8 +70,10 @@ Push relay and distro packaging live in separate repos.
   `--json` and the exit status contract (see its README). Its tests run
   the binary against a daemon started in the test process.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
-  jitter, loss, bandwidth cap per direction; no root needed) plus the
-  `sync_bench` example, a QUIC prototype of the sync protocol. See its README.
+  jitter, loss, bandwidth cap per direction; no root needed), for UDP and
+  for byte streams on a Unix socket (`stream`), plus two examples:
+  `sync_bench`, a QUIC prototype of the sync protocol, and `server_gate`,
+  the real server over simulated links. See its README.
 - `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
   libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
   fallback (default). See its README.
@@ -99,6 +101,8 @@ cargo test -p baud-netsim
 
 # Sync protocol CI gate (LAN and 3G, about 1-2 min)
 cargo run --release -p baud-netsim --example sync_bench -- --gate
+# The real server's sync gate (LAN and 3G, about 1.5 min)
+cargo run --release -p baud-netsim --example server_gate
 # Full suite (~15 min); update crates/netsim/results.md if numbers change
 cargo run --release -p baud-netsim --example sync_bench
 # Subset
@@ -107,7 +111,7 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
-# (server, core, netsim, all; default all). `ci netsim` runs the four above.
+# (server, core, netsim, all; default all). `ci netsim` runs the five above.
 # --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
 cargo xtask ci server --features baud-server/ghostty
@@ -137,7 +141,8 @@ four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
-with Zig 0.17.1 from ziglang.org. netsim runs on Linux only.
+with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
+runs on server, proto and vt changes, for the real server's sync gate.
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,

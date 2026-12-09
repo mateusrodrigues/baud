@@ -30,7 +30,7 @@ use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
-use super::data::{AttachError, Attached, Outbox, Snapshotter, Tap};
+use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
 use crate::model::{BlockId, ClientId, Label};
 use crate::pane::{PaneInput, PaneReader};
@@ -48,7 +48,7 @@ const WRITE_POLL: Duration = Duration::from_millis(100);
 
 /// Serves the connection until the client closes it, sends something the
 /// server can't recover from, or the server shuts it down.
-pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>) {
+pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>) {
     let mut conn = Conn {
         tx,
         client: None,
@@ -59,7 +59,7 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>) {
     };
     let mut reader = BufReader::new(&stream);
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
-        serve_frames(&mut conn, &mut reader, &stream);
+        serve_frames(&mut conn, &mut reader, &stream, stats);
     }
     if let Some(client) = conn.client {
         let _ = tx.send(Msg::Disconnect(client));
@@ -108,8 +108,13 @@ fn serve_lines(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>) -> Step
 
 /// Serves the rest of the connection with frames. The reader keeps
 /// whatever it buffered past the handshake's line: those bytes are frames.
-fn serve_frames(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>, stream: &UnixStream) {
-    let outbox = Outbox::new();
+fn serve_frames(
+    conn: &mut Conn<'_>,
+    reader: &mut BufReader<&UnixStream>,
+    stream: &UnixStream,
+    stats: &Arc<DataStats>,
+) {
+    let outbox = Outbox::with_stats(Arc::clone(stats));
     conn.out = Out::Frames(Arc::clone(&outbox));
     thread::scope(|scope| {
         /// Stops the writer however the reader ends, a panic included, so

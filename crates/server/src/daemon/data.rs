@@ -53,6 +53,7 @@
 //! way round. A [`Snapshotter`] is called with neither held.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -343,6 +344,30 @@ impl Tap {
     }
 }
 
+// ---- Stats ----
+
+/// What the data plane has cost so far, for benchmarks and tests: the sync
+/// gate in `crates/netsim` checks that a slow client costs the server well
+/// under 1 MB. One per daemon, shared by its connections.
+#[derive(Debug, Default)]
+pub struct DataStats {
+    peak_backlog: AtomicUsize,
+}
+
+impl DataStats {
+    /// The most any one connection has had queued and not yet written to
+    /// its socket: output, and snapshots (control frames aside), summed over
+    /// its panes. The output of a pane is shared between the connections
+    /// that hold it, so this is an upper bound on what a client costs.
+    pub fn peak_backlog(&self) -> usize {
+        self.peak_backlog.load(Ordering::Relaxed)
+    }
+
+    fn note_backlog(&self, bytes: usize) {
+        self.peak_backlog.fetch_max(bytes, Ordering::Relaxed);
+    }
+}
+
 // ---- Outbox ----
 
 /// What a connection has to send, and what it sent that isn't acked yet.
@@ -352,6 +377,7 @@ pub(super) struct Outbox {
     ready: Condvar,
     /// This outbox, for the [`SnapshotRequest`]s it hands out.
     me: Weak<Outbox>,
+    stats: Arc<DataStats>,
 }
 
 /// Asks a pane's thread for a snapshot of its screen for a lagging client:
@@ -702,16 +728,40 @@ impl Flow {
 pub(super) struct UnexpectedAck;
 
 impl Outbox {
+    #[cfg(test)]
     pub(super) fn new() -> Arc<Self> {
+        Self::with_stats(Arc::default())
+    }
+
+    /// An outbox that counts what it holds in `stats`.
+    pub(super) fn with_stats(stats: Arc<DataStats>) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             state: Mutex::default(),
             ready: Condvar::new(),
             me: me.clone(),
+            stats,
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, OutState> {
         lock(&self.state)
+    }
+
+    /// Counts what `state` holds towards the peak backlog. Called where the
+    /// backlog grows: output and snapshots queued.
+    fn note_backlog(&self, state: &OutState) {
+        let bytes = state
+            .panes
+            .values()
+            .map(|p| {
+                p.queued
+                    + p.snapshots
+                        .iter()
+                        .map(|s| s.data.len() - s.sent)
+                        .sum::<usize>()
+            })
+            .sum();
+        self.stats.note_backlog(bytes);
     }
 
     /// Queues an encoded control frame. Returns false, queueing nothing,
@@ -793,6 +843,7 @@ impl Outbox {
             p.lag = Lag::Waiting;
         }
         let started = p.started;
+        self.note_backlog(&state);
         drop(state);
         if started {
             self.ready.notify_one();
@@ -802,13 +853,15 @@ impl Outbox {
     /// Queues a snapshot of `pane` taken at `offset` (its header and VT
     /// bytes), to go before its output.
     fn set_snapshot(&self, pane: PaneHandle, offset: u64, data: Vec<u8>) {
-        if let Some(p) = self.lock().panes.get_mut(&pane) {
+        let mut state = self.lock();
+        if let Some(p) = state.panes.get_mut(&pane) {
             p.snapshots.push_back(SnapshotOut {
                 offset,
                 data,
                 sent: 0,
                 wire_len: 0,
             });
+            self.note_backlog(&state);
         }
     }
 
@@ -841,6 +894,7 @@ impl Outbox {
             sent: 0,
             wire_len: 0,
         });
+        self.note_backlog(&state);
         drop(state);
         self.ready.notify_one();
     }
@@ -1589,6 +1643,33 @@ mod tests {
         assert_eq!(try_next(&outbox), Some(snapshot_of(1, at, b"screen")));
         assert_eq!(try_next(&outbox), Some(output(1, at, b"after")));
         assert_eq!(outbox.with_pane(pane(1), |_, dropped| dropped), Some(at));
+    }
+
+    #[test]
+    fn the_peak_backlog_counts_queued_output_and_snapshots_across_panes() {
+        let stats = Arc::new(DataStats::default());
+        let tap = Tap::new();
+        let other = Tap::new();
+        let outbox = Outbox::with_stats(Arc::clone(&stats));
+        let asked = Asked::default();
+        started_lagging(&outbox, &tap, 1, &asked);
+        started(&outbox, &other, 2);
+        tap.output(vec![0; 1000]);
+        other.output(vec![0; 500]);
+        assert_eq!(stats.peak_backlog(), 1500, "summed over panes");
+        // Sending lowers the backlog, not the peak.
+        while try_next(&outbox).is_some() {}
+        assert_eq!(stats.peak_backlog(), 1500);
+        // Past the cap the backlog is dropped, so the peak stays at about
+        // the cap; the snapshot that replaces it counts while it is queued.
+        tap.output(vec![0; MIN_BACKLOG_LIMIT]);
+        tap.output(vec![0; MIN_BACKLOG_LIMIT]);
+        assert_eq!(stats.peak_backlog(), MIN_BACKLOG_LIMIT);
+        assert_eq!(try_next(&outbox), None);
+        let request = asked.take().remove(0);
+        let at = 1000 + 2 * MIN_BACKLOG_LIMIT as u64;
+        tap.lag_snapshot(request, at, || vec![0; MIN_BACKLOG_LIMIT + 1]);
+        assert_eq!(stats.peak_backlog(), MIN_BACKLOG_LIMIT + 1);
     }
 
     #[test]

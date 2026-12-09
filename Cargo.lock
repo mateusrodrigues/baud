@@ -210,10 +210,13 @@ name = "baud-netsim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baud-proto",
+ "baud-server",
  "bytes",
  "quinn",
  "rcgen",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

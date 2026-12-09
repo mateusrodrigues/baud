@@ -56,7 +56,9 @@ jobs:
         # and crates/proto/ too, and the ghostty jobs (which also build
         # baud-server's ghostty feature) match crates/server/ and
         # crates/proto/. baud-cli depends on baud-proto, and its tests on
-        # baud-server, all inside `server`'s pattern. When a crate gains a
+        # baud-server, all inside `server`'s pattern. baud-netsim's
+        # server_gate example runs baud-server (which depends on baud-proto
+        # and baud-vt), so `netsim` matches those too. When a crate gains a
         # path dependency on another workspace crate, add that crate's
         # directory to the dependent target's pattern.
         #
@@ -68,7 +70,7 @@ jobs:
           declare -A pattern=(
             [server]="crates/(server|proto|auth|cli|vt)/|spec/"
             [core]="crates/(client-core|ffi|vt|proto)/"
-            [netsim]="crates/netsim/"
+            [netsim]="crates/(netsim|server|proto|vt)/"
             [vt]="crates/(vt|server|proto)/"
             [xtask]="crates/xtask/"
           )
@@ -117,8 +119,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask ci core
 
-  # fmt, clippy -D warnings, tests and the sync protocol gate (simulated LAN
-  # and 3G), as the old netsim workflow ran them.
+  # fmt, clippy -D warnings, tests and the sync gates (simulated LAN and
+  # 3G): the protocol prototype's, as the old netsim workflow ran it, and
+  # the real server's (#34), which is why server changes run this job too.
   netsim:
     needs: changes
     if: needs.changes.outputs.netsim == 'true'
@@ -184,7 +187,7 @@ jobs:
   # slower to start than Linux ones); each step runs when its own paths
   # changed, and the core step runs even if the server step failed.
   # netsim stays Linux-only: it's a test tool, not something we ship, and
-  # its gate measures timing, which is noisier on shared macOS runners.
+  # its gates measure timing, which is noisier on shared macOS runners.
   macos:
     needs: changes
     if: needs.changes.outputs.server == 'true' || needs.changes.outputs.core == 'true'
