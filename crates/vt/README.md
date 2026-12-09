@@ -130,12 +130,18 @@ What needs more than Zig:
   needs the Windows SDK and MSVC headers, so build on Windows (or use the GNU
   ABI).
 - **The bindings' `build.rs` maps only some Rust targets to Zig targets**
-  (Linux gnu/musl, macOS, Windows, Android, wasm). Cross builds to
-  `aarch64-apple-ios*` or `*-freebsd` panic in `build.rs`, even on a macOS
-  host for iOS. Fix upstream (a few lines), or build libghostty-vt ourselves
-  and point the bindings at it.
-- A native FreeBSD build needs Zig on FreeBSD (Zig ships FreeBSD binaries);
-  not tried.
+  (Linux gnu/musl, macOS, Windows, Android, wasm), and only uses that map
+  when cross-compiling: a native build lets Zig detect the host. Cross
+  builds to `*-freebsd` panic in `build.rs` with "unsupported Rust target";
+  adding `x86_64-unknown-freebsd => x86_64-freebsd` and
+  `aarch64-unknown-freebsd => aarch64-freebsd` to the map fixes them (tried:
+  `cargo build -p baud-vt --features ghostty --target
+  x86_64-unknown-freebsd` on Linux then builds). iOS goes through
+  ghostty's xcframework instead and needs a macOS host.
+- **FreeBSD builds natively** with Zig's official FreeBSD binaries (FreeBSD's
+  own `lang/zig` port can lag behind 0.17.x) and git, which the bindings'
+  `build.rs` uses to clone ghostty. The `freebsd` CI job builds and tests
+  the server and this crate this way on FreeBSD 15.1, x86_64.
 
 ## Does libghostty-vt expose a hook for custom OSC?
 
@@ -227,7 +233,8 @@ snapshots.
 - **Third-party bindings.** `libghostty-rs` is not part of ghostty; we pin an
   unreleased revision. If it stalls, maintaining our own thin `-sys` over the
   stable C ABI is feasible (bindgen over `ghostty/vt.h`).
-- **Target gaps in the bindings' `build.rs`** (iOS, FreeBSD); see above.
+- **Target gap in the bindings' `build.rs`**: cross builds to FreeBSD
+  (native ones work); see above.
 - **Not thread-safe.** One terminal per thread. The server needs a per-pane
   thread or a local executor.
 - **Panics in effect callbacks abort.** Any native-hook code must not panic.

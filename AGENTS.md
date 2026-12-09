@@ -107,7 +107,9 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
 # (server, core, netsim, all; default all). `ci netsim` runs the four above.
+# --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
+cargo xtask ci server --features baud-server/ghostty
 
 # Run a server in the foreground (Ctrl-C stops it); --help for options
 cargo run -p baud-server
@@ -130,9 +132,9 @@ xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
 four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
-server's paths. The libghostty-vt bindings can't build for FreeBSD yet, so
-the server must keep building with baud-vt's default (alacritty) backend
-there. netsim runs on Linux only.
+server's paths, with `--features baud-server/ghostty`, then `cargo test -p
+baud-vt --features ghostty`: the server builds on libghostty-vt there too,
+with Zig 0.17.1 from ziglang.org. netsim runs on Linux only.
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,

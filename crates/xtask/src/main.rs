@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "\
-Usage: cargo xtask <COMMAND> [TARGET] [--check]
+Usage: cargo xtask <COMMAND> [TARGET] [--check] [--features <FEATURES>]
 
 Commands:
   build   Build the target's packages
@@ -30,8 +30,11 @@ Targets (default: all):
   all     the whole workspace; ci adds every target's gates
 
 Options:
-  --check     With fmt: check formatting without changing files
-  -h, --help  Print this help
+  --check                  With fmt: check formatting without changing files
+  --features <FEATURES>    With build, test, lint and ci: features to enable,
+                           passed to cargo as is (e.g. baud-server/ghostty);
+                           not to the extra gates
+  -h, --help               Print this help
 
 Packages a target names that aren't in the workspace yet are skipped, with a
 note on stderr.
@@ -129,6 +132,8 @@ struct Args {
     cmd: Cmd,
     target: Target,
     check: bool,
+    /// `--features`, passed to cargo as is.
+    features: Option<String>,
 }
 
 /// `Ok(None)` means help was asked for.
@@ -136,10 +141,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     let mut cmd = None;
     let mut target = None;
     let mut check = false;
-    for arg in args {
+    let mut features = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" if cmd.is_none() || arg.starts_with('-') => return Ok(None),
             "--check" => check = true,
+            "--features" => {
+                let value = args.next().ok_or("`--features` needs a value")?;
+                features = Some(value);
+            }
+            a if a.starts_with("--features=") => {
+                features = Some(a["--features=".len()..].to_string());
+            }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             a if cmd.is_none() => {
                 cmd = Some(Cmd::parse(a).ok_or_else(|| format!("unknown command `{a}`"))?);
@@ -154,10 +168,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     if check && cmd != Cmd::Fmt {
         return Err("`--check` only applies to `fmt`".into());
     }
+    if let Some(f) = &features {
+        if cmd == Cmd::Fmt {
+            return Err("`--features` doesn't apply to `fmt`".into());
+        }
+        if f.is_empty() || f.starts_with('-') {
+            return Err(format!("`--features` needs a value, got `{f}`"));
+        }
+    }
     Ok(Some(Args {
         cmd,
         target: target.unwrap_or(Target::All),
         check,
+        features,
     }))
 }
 
@@ -183,7 +206,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let ws = Workspace::load()?;
+    let mut ws = Workspace::load()?;
+    ws.features = args.features.clone();
     let scope = ws.scope(args.target);
     match args.cmd {
         Cmd::Build => ws.cargo_on(&scope, "build", &[]),
@@ -206,6 +230,8 @@ struct Workspace {
     cargo: OsString,
     root: PathBuf,
     members: Vec<String>,
+    /// Passed as `--features` to every `cargo_on` command but `fmt`.
+    features: Option<String>,
 }
 
 impl Workspace {
@@ -245,6 +271,7 @@ impl Workspace {
             cargo,
             root,
             members,
+            features: None,
         })
     }
 
@@ -274,8 +301,8 @@ impl Workspace {
         }
     }
 
-    /// `cargo <sub> <package selection> <rest>`, or a note if the scope is
-    /// empty.
+    /// `cargo <sub> <package selection> [--features ...] <rest>`, or a note
+    /// if the scope is empty. `fmt` gets no `--features`.
     fn cargo_on(&self, scope: &Scope, sub: &str, rest: &[&str]) -> Result<(), String> {
         let mut args = vec![sub];
         match scope {
@@ -290,6 +317,9 @@ impl Workspace {
                 eprintln!("xtask: note: no packages to run `cargo {sub}` on yet; skipping");
                 return Ok(());
             }
+        }
+        if let Some(f) = self.features.as_deref().filter(|_| sub != "fmt") {
+            args.extend(["--features", f]);
         }
         args.extend(rest);
         self.cargo(&args)
@@ -357,7 +387,8 @@ mod tests {
             Ok(Some(Args {
                 cmd: Cmd::Lint,
                 target: Target::All,
-                check: false
+                check: false,
+                features: None,
             }))
         );
     }
@@ -368,9 +399,36 @@ mod tests {
             cmd: Cmd::Fmt,
             target: Target::Netsim,
             check: true,
+            features: None,
         }));
         assert_eq!(parse(&["fmt", "netsim", "--check"]), want);
         assert_eq!(parse(&["fmt", "--check", "netsim"]), want);
+    }
+
+    #[test]
+    fn parses_features_both_spellings() {
+        let want = Ok(Some(Args {
+            cmd: Cmd::Ci,
+            target: Target::Server,
+            check: false,
+            features: Some("baud-server/ghostty".into()),
+        }));
+        assert_eq!(
+            parse(&["ci", "server", "--features", "baud-server/ghostty"]),
+            want
+        );
+        assert_eq!(
+            parse(&["ci", "--features=baud-server/ghostty", "server"]),
+            want
+        );
+    }
+
+    #[test]
+    fn rejects_bad_features() {
+        assert!(parse(&["ci", "server", "--features"]).is_err());
+        assert!(parse(&["ci", "server", "--features", "--check"]).is_err());
+        assert!(parse(&["ci", "server", "--features="]).is_err());
+        assert!(parse(&["fmt", "--features", "x"]).is_err());
     }
 
     #[test]

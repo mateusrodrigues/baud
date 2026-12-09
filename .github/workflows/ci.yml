@@ -232,18 +232,22 @@ jobs:
 
   # FreeBSD is a server target, and GitHub has no FreeBSD runners, so this
   # boots a FreeBSD VM (QEMU) on a Linux runner and runs the server target
-  # inside it. The libghostty-vt bindings' build script doesn't map FreeBSD
-  # targets yet, so the server must build here with baud-vt's default
-  # (alacritty) backend: keep the ghostty feature off on this path.
+  # inside it, on the libghostty-vt backend the server ships with, plus
+  # baud-vt's suite on both backends. Zig is the official FreeBSD build,
+  # checked against ziglang.org's published SHA-256: FreeBSD's own package
+  # can lag behind the 0.17.x ghostty needs. The bindings' build script
+  # clones ghostty with git, which the base system lacks. It builds natively
+  # here: the bindings map Rust targets to Zig ones only when
+  # cross-compiling, and that map has no FreeBSD entry yet.
   #
-  # No cargo cache: the workspace is rsynced into the VM, so a cached
-  # target/ would have to cross it both ways, and the server crates build
-  # quickly. The action caches the VM image itself.
+  # No cargo or Zig cache: the workspace is rsynced into the VM, so a
+  # cached target/ would have to cross it both ways. The action caches the
+  # VM image itself.
   freebsd:
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -256,15 +260,24 @@ jobs:
           copyback: false
           # rustup's own installer, not the pkg rust: it honours
           # rust-toolchain.toml and matches the stable the Linux jobs use.
-          # fetch(1) is in the base system, so no pkg install is needed.
+          # fetch(1) and sha256(1) are in the base system.
           prepare: |
+            set -e
+            pkg install -y git
             fetch -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
             chmod +x /tmp/rustup-init
             /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable --component clippy,rustfmt
+            fetch -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-freebsd-0.17.1.tar.xz
+            test "$(sha256 -q /tmp/zig.tar.xz)" = fd8b9728f05db2a9942fc1f18087c0e0d6dfccb7a51557b06cf026d3e4c78542
+            mkdir -p /opt/zig
+            tar -xf /tmp/zig.tar.xz -C /opt/zig --strip-components 1
           run: |
-            export PATH="$HOME/.cargo/bin:$PATH"
+            set -e
+            export PATH="$HOME/.cargo/bin:/opt/zig:$PATH"
             rustc --version
-            cargo xtask ci server
+            zig version
+            cargo xtask ci server --features baud-server/ghostty
+            cargo test -p baud-vt --features ghostty
 
   # ci-ok is the one check to mark as required in branch protection. It
   # always runs and reports, so it is never left "expected" on a PR whose
