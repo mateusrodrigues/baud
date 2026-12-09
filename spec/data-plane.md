@@ -1,9 +1,8 @@
 # Data plane
 
-Status: **draft**. Frames, acks, attach, the send window and
-snapshot-on-lag are settled for protocol version 0; output coalescing (#29)
-is still open. See [protocol.md](protocol.md) for
-transports and the handshake.
+Status: **draft**. Frames, acks, attach, the send window, output
+coalescing and snapshot-on-lag are settled for protocol version 0. See
+[protocol.md](protocol.md) for transports and the handshake.
 
 The data plane carries terminal I/O as binary frames: output from server to
 client, keystrokes and resizes from client to server, and the acks that drive
@@ -261,7 +260,24 @@ server sends that pane's output immediately instead of waiting for the next
 frame tick; otherwise coalescing adds up to 16 ms to every echo and Ctrl-C.
 Input travels on its own high-priority path (its own stream on QUIC).
 
-- **TODO**: how long "just typed" lasts. (#29)
+In detail (the server's choices; a client sees only their effect):
+
+- **Coalescing.** Per connection and pane: output that comes within 16 ms
+  of the last frame that emptied the pane's queue waits until those 16 ms
+  are up, then goes out together. A program that writes a little at a time
+  sends about one frame per 16 ms, not one per write. Output that comes
+  after a quiet spell goes at once, and a pane whose queue never empties (a
+  flood) sends frame after frame as its window allows.
+- **Just typed.** For 50 ms after an input frame for a pane, that pane's
+  output on the same connection is not coalesced, so the echo and a quick
+  redraw go out as they come. Output the input finds waiting goes at once.
+  Other clients watching the pane still get it coalesced.
+- **No wait** either when a whole frame of output is queued (what the
+  pane's window lets one frame carry, at most 64 KiB: held output stays well
+  under the backlog cap, which is 64 KiB at the smallest windows), or once
+  the block has closed: the rest of its output and its `closed` frame go
+  out without delay. Nor does the rest of a burst that one frame couldn't
+  carry: only output after the queue was emptied waits.
 
 ### 4. Cap the backlog, then snapshot
 

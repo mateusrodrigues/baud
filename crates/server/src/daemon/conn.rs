@@ -593,6 +593,11 @@ impl Conn<'_> {
             // The block is closing; its closed frame is on the way.
             Err(_) => {}
         }
+        // The echo, and whatever else the input brings, shouldn't wait for
+        // coalescing.
+        if let Out::Frames(outbox) = &self.out {
+            outbox.typed(pane);
+        }
         Step::Continue
     }
 

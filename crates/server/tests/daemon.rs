@@ -1288,6 +1288,59 @@ fn input(pane: PaneHandle, offset: u64, data: &[u8]) -> Frame {
     }
 }
 
+/// Output coalescing (#29): a program that writes a byte every couple of
+/// milliseconds reaches the client in about one frame per 16 ms, not one per
+/// write.
+#[test]
+fn a_trickle_of_output_is_coalesced_to_about_one_frame_per_interval() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    // It waits for a line, so nothing is missed before the subscription,
+    // then out of the input's no-coalescing window.
+    let script = "read x; sleep 0.2; i=0; \
+        while [ $i -lt 60 ]; do printf x; sleep 0.002; i=$((i+1)); done";
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let (pane, _) = c.subscribe(&new.block);
+    c.send(&input(pane, 0, b"\n"));
+
+    let mut received = Vec::new();
+    let mut xs = 0;
+    while xs < 60 {
+        match c.read() {
+            Some(Frame::Output {
+                pane: p,
+                offset,
+                data,
+            }) if p == pane => {
+                c.send(&Frame::Ack {
+                    pane,
+                    acked: FrameType::Output,
+                    seq: offset,
+                });
+                let n = data.iter().filter(|&&b| b == b'x').count();
+                if n > 0 {
+                    received.push(Instant::now());
+                    xs += n;
+                }
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+    }
+    // Each frame after the first left at least 16 ms after the one before;
+    // a few may arrive closer together (the client read late), hence the
+    // slack. One frame per write would be 60.
+    let span = *received.last().unwrap() - received[0];
+    let most = span.as_millis() / 16 + 1 + 5;
+    assert!(
+        received.len() as u128 <= most,
+        "{} frames over {span:?}, at most {most} expected",
+        received.len()
+    );
+}
+
 #[test]
 fn typed_input_comes_back_as_acked_output_frames() {
     let dirs = Dirs::new();
