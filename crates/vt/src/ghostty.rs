@@ -72,6 +72,24 @@ impl GhosttyTerminal {
         Row { cells, wrapped }
     }
 
+    /// Appends libghostty-vt's own snapshot of the whole terminal to `out`:
+    /// both screens with styles, hyperlinks, modes, the cursor and Kitty
+    /// images, then all of the scrollback the engine holds (which can be up
+    /// to a page more than [`Config::scrollback_lines`]).
+    ///
+    /// The format and its layout are in libghostty-vt's snapshot guide; the
+    /// part up to its READY record is enough to render the terminal, and
+    /// history and image pixels follow it. The format is versioned apart
+    /// from the library and carries no compatibility promise yet, so both
+    /// ends must run the same libghostty-vt.
+    ///
+    /// Fails with [`Error::InvalidValue`] if the last bytes fed stopped
+    /// inside an escape sequence or a UTF-8 character: this terminal doesn't
+    /// keep the unfinished input a snapshot would need to carry.
+    pub fn encode_snapshot(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.term.encode_snapshot(out)
+    }
+
     fn cell_at(&self, point: Point, buf: &mut Vec<char>) -> Cell {
         let Ok(r) = self.term.grid_ref(point) else {
             return Cell::default();

@@ -57,8 +57,13 @@ input offset out of step, a handle never given out).
 Because decoding is strict, every valid frame has exactly one encoding.
 
 - **TODO**: the snapshot frame's payload: what it carries from the server's
-  terminal state (screen, styles, cursor, modes, images) and its size budget.
-  (#26)
+  terminal state (screen, styles, cursor, modes, images). (#26) libghostty-vt's
+  own snapshot, up to its READY record, carries all of that; see
+  [crates/vt/README.md](../crates/vt/README.md#snapshot-sizes-issue-33).
+- **Proposed** size budget (#33), from measured libghostty-vt snapshots and
+  the sync simulator: a snapshot frame's payload is compressed and aims at
+  16 KB, at most 32 KB; image pixels and scrollback aren't part of it and
+  follow it. Details and numbers in the same README.
 - **TODO**: whether resize is a frame or a control plane call. (#30)
 
 ### Panes and offsets
