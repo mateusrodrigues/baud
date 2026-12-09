@@ -431,7 +431,7 @@ struct PaneOut {
     /// Bytes of output skipped by snapshots-on-lag (or gaps).
     dropped: u64,
     flow: Flow,
-    /// When the last frame that emptied `chunks` went out: output queued
+    /// When the last frame went out, if it emptied `chunks`: output queued
     /// within [`COALESCE`] of it waits.
     flushed_at: Option<Instant>,
     /// When the client last typed into the pane; see [`JUST_TYPED`].
@@ -443,10 +443,19 @@ impl PaneOut {
     /// it until [`COALESCE`] after the queue was last emptied, unless the
     /// client just typed into the pane, a whole frame's worth is queued, or
     /// the block closed (its closed frame shouldn't wait).
+    ///
+    /// A whole frame is what the window lets one frame carry, at most
+    /// [`MAX_OUTPUT_FRAME`]: holding more gains nothing, and at the smallest
+    /// windows the backlog cap is only 64 KiB, which held output must stay
+    /// well under, or a client that keeps up would lag.
     fn held_until(&self, now: Instant) -> Option<Instant> {
         let due = self.flushed_at? + COALESCE;
+        let full_frame = usize::try_from(self.flow.window)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(HEADER_LEN)
+            .min(MAX_OUTPUT_FRAME);
         let send_now = now >= due
-            || self.queued >= MAX_OUTPUT_FRAME
+            || self.queued >= full_frame
             || self.closed_at.is_some()
             || self.typed_at.is_some_and(|t| now < t + JUST_TYPED);
         (!send_now).then_some(due)
@@ -886,7 +895,7 @@ impl Outbox {
             }
             let mut asks = Vec::new();
             let mut due = None;
-            let frame = state.next_pane_frame(&mut asks, &mut due);
+            let frame = state.next_pane_frame(&mut asks, &mut due, Instant::now());
             if !asks.is_empty() {
                 drop(state);
                 self.ask_snapshots(asks);
@@ -955,11 +964,15 @@ impl Outbox {
     /// The client typed into `pane`: its output goes out as it comes for
     /// [`JUST_TYPED`], and any it has held goes now.
     pub(super) fn typed(&self, pane: PaneHandle) {
+        self.typed_at(pane, Instant::now());
+    }
+
+    fn typed_at(&self, pane: PaneHandle, now: Instant) {
         let mut state = self.lock();
         let Some(p) = state.panes.get_mut(&pane) else {
             return;
         };
-        p.typed_at = Some(Instant::now());
+        p.typed_at = Some(now);
         drop(state);
         self.ready.notify_one();
     }
@@ -1001,8 +1014,8 @@ impl OutState {
         &mut self,
         asks: &mut Vec<(PaneHandle, Option<Snapshotter>)>,
         due: &mut Option<Instant>,
+        now: Instant,
     ) -> Option<Vec<u8>> {
-        let now = Instant::now();
         let coalescing = coalescing(self);
         let turn = PaneHandle::new(self.turn.max(1)).expect("not 0");
         let order: Vec<PaneHandle> = self
@@ -1132,9 +1145,9 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut, room: u64, now: Instant) -> V
         }
     }
     p.queued -= payload.len();
-    if p.chunks.is_empty() {
-        p.flushed_at = Some(now);
-    }
+    // While the queue isn't empty, a burst is going out: the rest follows
+    // as the window allows, without waiting.
+    p.flushed_at = p.chunks.is_empty().then_some(now);
     let header = Header {
         ty: FrameType::Output,
         more: false,
@@ -1174,12 +1187,17 @@ mod tests {
 
     /// The next frame, if one is ready without waiting.
     fn try_next(outbox: &Outbox) -> Option<Frame> {
+        try_next_at(outbox, Instant::now())
+    }
+
+    /// The next frame, if one is ready at `now`.
+    fn try_next_at(outbox: &Outbox, now: Instant) -> Option<Frame> {
         let mut state = outbox.lock();
         let bytes = match state.control.pop_front() {
             Some(c) => c,
             None => {
                 let mut asks = Vec::new();
-                let frame = state.next_pane_frame(&mut asks, &mut None);
+                let frame = state.next_pane_frame(&mut asks, &mut None, now);
                 drop(state);
                 outbox.ask_snapshots(asks);
                 frame?
@@ -1236,14 +1254,20 @@ mod tests {
         outbox.lock().coalescing = true;
     }
 
-    /// Moves `pane(n)`'s last flush and last input `by` into the past, as
-    /// if that much time went by.
-    fn age(outbox: &Outbox, n: u32, by: Duration) {
+    /// When `pane(1)` must send its held output, at `now`, if it holds any.
+    fn due(outbox: &Outbox, now: Instant) -> Option<Instant> {
+        let mut due = None;
         let mut state = outbox.lock();
-        let p = state.panes.get_mut(&pane(n)).unwrap();
-        p.flushed_at = p.flushed_at.map(|t| t - by);
-        p.typed_at = p.typed_at.map(|t| t - by);
+        assert!(
+            state
+                .next_pane_frame(&mut Vec::new(), &mut due, now)
+                .is_none()
+        );
+        due
     }
+
+    // These tests run on a clock of their own (`t0` and offsets from it), so
+    // a slow test machine can't change what they see.
 
     #[test]
     fn output_soon_after_a_flush_waits_one_interval_and_goes_as_one_frame() {
@@ -1251,29 +1275,25 @@ mod tests {
         let outbox = Outbox::new();
         coalesce(&outbox);
         started(&outbox, &tap, 1);
+        let t0 = Instant::now();
         // Nothing was sent lately: the first output goes at once.
         tap.output(b"a".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"a")));
         // Then output waits for the interval, and what came meanwhile is
         // one frame.
         tap.output(b"b".to_vec());
         tap.output(b"c".to_vec());
-        assert_eq!(try_next(&outbox), None);
-        let mut due = None;
-        assert!(
-            outbox
-                .lock()
-                .next_pane_frame(&mut Vec::new(), &mut due)
-                .is_none()
-        );
-        let flushed = outbox.lock().panes[&pane(1)].flushed_at.unwrap();
+        let almost = t0 + COALESCE - Duration::from_millis(1);
+        assert_eq!(try_next_at(&outbox, almost), None);
         assert_eq!(
-            due,
-            Some(flushed + COALESCE),
-            "the writer wakes when it is due"
+            due(&outbox, almost),
+            Some(t0 + COALESCE),
+            "the writer wakes then"
         );
-        age(&outbox, 1, COALESCE);
-        assert_eq!(try_next(&outbox), Some(output(1, 1, b"bc")));
+        assert_eq!(
+            try_next_at(&outbox, t0 + COALESCE),
+            Some(output(1, 1, b"bc"))
+        );
     }
 
     #[test]
@@ -1282,22 +1302,26 @@ mod tests {
         let outbox = Outbox::new();
         coalesce(&outbox);
         started(&outbox, &tap, 1);
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
         tap.output(b"$ ".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 0, b"$ ")));
-        outbox.typed(pane(1));
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"$ ")));
+        outbox.typed_at(pane(1), ms(1));
         tap.output(b"l".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 2, b"l")), "the echo");
+        assert_eq!(
+            try_next_at(&outbox, ms(2)),
+            Some(output(1, 2, b"l")),
+            "the echo"
+        );
         tap.output(b"s".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 3, b"s")));
+        assert_eq!(try_next_at(&outbox, ms(3)), Some(output(1, 3, b"s")));
         // Once the input is older than JUST_TYPED, output is coalesced
         // again.
-        {
-            let mut state = outbox.lock();
-            let typed = &mut state.panes.get_mut(&pane(1)).unwrap().typed_at;
-            *typed = typed.map(|t| t - JUST_TYPED);
-        }
+        let later = ms(1) + JUST_TYPED;
         tap.output(b"\r\n".to_vec());
-        assert_eq!(try_next(&outbox), None);
+        assert_eq!(try_next_at(&outbox, later), Some(output(1, 4, b"\r\n")));
+        tap.output(b"x".to_vec());
+        assert_eq!(try_next_at(&outbox, later), None);
     }
 
     #[test]
@@ -1306,12 +1330,14 @@ mod tests {
         let outbox = Outbox::new();
         coalesce(&outbox);
         started(&outbox, &tap, 1);
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
         tap.output(b"a".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"a")));
         tap.output(b"b".to_vec());
-        assert_eq!(try_next(&outbox), None);
-        outbox.typed(pane(1));
-        assert_eq!(try_next(&outbox), Some(output(1, 1, b"b")));
+        assert_eq!(try_next_at(&outbox, ms(1)), None);
+        outbox.typed_at(pane(1), ms(2));
+        assert_eq!(try_next_at(&outbox, ms(2)), Some(output(1, 1, b"b")));
     }
 
     #[test]
@@ -1321,26 +1347,68 @@ mod tests {
         coalesce(&outbox);
         started(&outbox, &tap, 1);
         widen(&outbox, 1);
+        let t0 = Instant::now();
         tap.output(b"a".to_vec());
-        assert_eq!(try_next(&outbox), Some(output(1, 0, b"a")));
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"a")));
         tap.output(vec![b'x'; MAX_OUTPUT_FRAME]);
-        let Some(Frame::Output { data, .. }) = try_next(&outbox) else {
+        let Some(Frame::Output { data, .. }) = try_next_at(&outbox, t0) else {
             panic!("a whole frame's worth waits for nothing")
         };
         assert_eq!(data.len(), MAX_OUTPUT_FRAME);
 
         tap.output(b"bye".to_vec());
-        assert_eq!(try_next(&outbox), None);
+        assert_eq!(try_next_at(&outbox, t0), None);
         tap.close();
         let end = 1 + MAX_OUTPUT_FRAME as u64;
-        assert_eq!(try_next(&outbox), Some(output(1, end, b"bye")));
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, end, b"bye")));
         assert_eq!(
-            try_next(&outbox),
+            try_next_at(&outbox, t0),
             Some(Frame::Closed {
                 pane: pane(1),
                 offset: end + 3
             })
         );
+    }
+
+    #[test]
+    fn a_small_window_holds_no_more_than_one_frame_so_the_client_doesnt_lag() {
+        // At the initial window the backlog cap is 64 KiB: held output must
+        // go out well before that.
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        let t0 = Instant::now();
+        tap.output(b"a".to_vec());
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"a")));
+        // A frame's worth for the window, of which one frame (the "a") is
+        // in flight.
+        tap.output(vec![b'x'; INITIAL_WINDOW as usize - HEADER_LEN]);
+        let Some(Frame::Output { data, .. }) = try_next_at(&outbox, t0) else {
+            panic!("a full frame for the window waits for nothing")
+        };
+        let room = INITIAL_WINDOW as usize - (HEADER_LEN + 1) - HEADER_LEN;
+        assert_eq!(data.len(), room, "cut to the room left");
+        assert_eq!(outbox.with_pane(pane(1), |_, dropped| dropped), Some(0));
+    }
+
+    #[test]
+    fn the_rest_of_a_burst_follows_without_waiting() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        coalesce(&outbox);
+        started(&outbox, &tap, 1);
+        widen(&outbox, 1);
+        let t0 = Instant::now();
+        tap.output(b"a".to_vec());
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, 0, b"a")));
+        tap.output(vec![b'x'; MAX_OUTPUT_FRAME + 10]);
+        let Some(Frame::Output { data, .. }) = try_next_at(&outbox, t0) else {
+            panic!("a whole frame's worth waits for nothing")
+        };
+        assert_eq!(data.len(), MAX_OUTPUT_FRAME);
+        let rest = 1 + MAX_OUTPUT_FRAME as u64;
+        assert_eq!(try_next_at(&outbox, t0), Some(output(1, rest, &[b'x'; 10])));
     }
 
     #[test]

@@ -272,9 +272,12 @@ In detail (the server's choices; a client sees only their effect):
   output on the same connection is not coalesced, so the echo and a quick
   redraw go out as they come. Output the input finds waiting goes at once.
   Other clients watching the pane still get it coalesced.
-- **No wait** either when a whole frame of output (64 KiB) is queued, or
-  once the block has closed: the rest of its output and its `closed` frame
-  go out without delay.
+- **No wait** either when a whole frame of output is queued (what the
+  pane's window lets one frame carry, at most 64 KiB: held output stays well
+  under the backlog cap, which is 64 KiB at the smallest windows), or once
+  the block has closed: the rest of its output and its `closed` frame go
+  out without delay. Nor does the rest of a burst that one frame couldn't
+  carry: only output after the queue was emptied waits.
 
 ### 4. Cap the backlog, then snapshot
 
