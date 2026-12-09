@@ -367,8 +367,15 @@ fn kill_stops_the_program_and_reports_the_exit() {
 
 #[test]
 fn exit_is_reported_while_a_background_process_holds_the_pty() {
-    // The shell exits at once, but `sleep` keeps the PTY open, so no EOF.
-    let (pane, events) = spawn(&sh("sleep 100 & echo started"));
+    // The shell exits, but `sleep` keeps the PTY open, so no EOF.
+    //
+    // FreeBSD revokes the controlling terminal when the session leader (the
+    // shell) exits, discarding output not read yet (see the test below), so
+    // the shell waits for a line before exiting: it is only sent once its
+    // output is on the screen.
+    let (pane, events) = spawn(&sh("sleep 100 & echo started; read _"));
+    wait_screen(&pane, "started", |s| lines(s)[0] == "started");
+    pane.write(b"\n".to_vec()).unwrap();
     assert!(wait_exit(&events).success());
     assert_eq!(lines(&pane.snapshot().unwrap().screen)[0], "started");
     // Dropping the pane hangs up the PTY; it must not wait for `sleep`.
