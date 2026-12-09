@@ -26,9 +26,10 @@ use baud_server::listener::{
 /// Spawning a child briefly gives it a reference to every open file in
 /// this process, close-on-exec ones included, until its exec completes. A
 /// listener dropped in that window keeps its lock held for a moment longer,
-/// so a test that drops and rebinds at once could see `AlreadyRunning` (seen
-/// on macOS, where spawning is slower). Tests that spawn children, and tests
-/// that drop and rebind, take this lock.
+/// and a dropped socket keeps listening, so a test that drops and rebinds at
+/// once could see `AlreadyRunning` (seen on macOS, where spawning is slower,
+/// and on Linux for the stale-socket probe). Tests that spawn children, and
+/// tests that drop and rebind, take this lock.
 static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -227,6 +228,9 @@ fn replaces_a_stale_socket() {
         .create(rt.baud())
         .unwrap();
     let path = rt.config().socket_path();
+    // A child spawned between this bind and the drop would keep the socket
+    // listening until its exec, and the bind below would see a live server.
+    let _spawning = spawn_lock();
     // A server that died: the socket file stays, nobody listens.
     drop(UnixListener::bind(&path).unwrap());
     assert!(path.exists());
