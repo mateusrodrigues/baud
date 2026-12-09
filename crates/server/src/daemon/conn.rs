@@ -669,7 +669,9 @@ fn lag_snapshotter(tap: &Arc<Tap>, reader: &PaneReader) -> Snapshotter {
     let (tap, reader) = (Arc::clone(tap), reader.clone());
     Arc::new(move |request| {
         let tap = Arc::clone(&tap);
-        reader.post_at_offset(move |_, term| tap.lag_snapshot(request, || snapshot(term, 0)));
+        reader.post_at_offset(move |fed, term| {
+            tap.lag_snapshot(request, fed, || snapshot(term, 0));
+        });
     })
 }
 

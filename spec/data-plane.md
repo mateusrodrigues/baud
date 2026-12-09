@@ -85,7 +85,10 @@ Because decoding is strict, every valid frame has exactly one encoding.
 After `block.subscribe` answers, frames for the new handle follow on the
 same connection: the snapshot frames if the result says `"snapshot": true`,
 then output frames starting at the result's `offset` ([Attach](#attach));
-none comes before the response. After `block.unsubscribe` answers, none follows. When the block
+none comes before the response. If the client falls behind, a
+[snapshot-on-lag](#snapshot-on-lag) can come at any point after that, even
+before the first output frame: after a resume, in place of the rest of the
+replay. After `block.unsubscribe` answers, none follows. When the block
 closes (its program exited, or a client closed it), the server sends the rest
 of its output, then a `closed` frame, and retires the handle.
 
@@ -111,8 +114,13 @@ snapshot.
 
 If the server can't take the snapshot (the pane's terminal stopped), the
 pane's next output frame starts past the end of the previous one, with no
-snapshot between: the client missed that output. A `closed` frame can also
-follow a snapshot-on-lag at its offset.
+snapshot between: the client missed that output.
+
+When a block closes while a client lags behind it, the server takes that
+client's snapshot right away, before the pane's terminal goes, so the client
+still sees how the pane ended. Its `closed` frame follows the snapshot, at
+the snapshot's offset (which can be past the last output the server
+forwarded, if the program printed while it was being stopped).
 
 ## Single-stream framing
 
@@ -271,9 +279,11 @@ In detail:
   is no separate cap per client. A pane's window only grows while the client
   keeps up with it, so a client watching many panes over a slow link has
   small windows, and small caps, on all of them.
-- **Lagging.** Past the cap, the server drops the backlog, and a snapshot
-  queued but not started (an attach's, say), since it is out of date too.
-  It forwards none of the pane's output to that client until the snapshot.
+- **Lagging.** Past the cap, the server drops the backlog and forwards none
+  of the pane's output to that client until the snapshot. A snapshot
+  already queued (an attach's, or an earlier snapshot-on-lag) still goes
+  first; dropping it could starve the pane, if each new one were overtaken
+  before it went out. The client then gets a fresh one too.
 - **The snapshot.** Once the window has room, the server takes the snapshot
   at the pane's current offset and sends it
   ([Snapshot-on-lag](#snapshot-on-lag)). Taking it then, not when the

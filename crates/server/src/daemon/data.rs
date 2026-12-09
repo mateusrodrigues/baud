@@ -256,23 +256,35 @@ impl Tap {
     }
 
     /// Answers `request` (see [`Snapshotter`]): queues `snapshot` (its
-    /// header and VT bytes, made only if the pane still wants it) on the
-    /// requesting outbox, taken at the tap's offset, ahead of the output
-    /// after it. Call it on the pane thread between two chunks of output,
-    /// like [`attach`](Self::attach).
+    /// header and VT bytes, made only if the pane still wants it) of the
+    /// terminal at offset `fed` on the requesting outbox, ahead of the
+    /// output after it. Call it on the pane thread between two chunks of
+    /// output, like [`attach`](Self::attach), with the terminal's offset.
+    ///
+    /// While the tap is open, `fed` is the tap's offset. Once it has closed,
+    /// the terminal may have gone on (a killed program's last words), and
+    /// the stream then ends at the snapshot's offset instead.
     pub(super) fn lag_snapshot(
         &self,
         mut request: SnapshotRequest,
+        fed: u64,
         snapshot: impl FnOnce() -> Vec<u8>,
     ) {
-        request.answered = true;
         let Some(outbox) = request.outbox.upgrade() else {
             return;
         };
         let state = lock(&self.state);
+        debug_assert!(
+            state.closed || fed == state.offset,
+            "{fed} vs {}",
+            state.offset
+        );
         if outbox.wants_lag_snapshot(request.pane) {
-            outbox.set_lag_snapshot(request.pane, state.offset, snapshot());
+            outbox.set_lag_snapshot(request.pane, fed.max(state.offset), snapshot());
         }
+        // Only now: if `snapshot` panics, the unanswered request lets the
+        // pane's output go on.
+        request.answered = true;
     }
 
     /// Stops forwarding to `outbox` as `pane`.
@@ -289,6 +301,10 @@ impl Tap {
 
     /// The pane's block closed: tells every subscriber where its stream
     /// ended, and forwards nothing more.
+    ///
+    /// Subscribers lagging behind get their snapshot-on-lag asked for now,
+    /// without waiting for their window: the caller drops the pane next,
+    /// and the pane thread runs the jobs queued before it stops.
     pub(super) fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
@@ -296,10 +312,17 @@ impl Tap {
         state.recent = VecDeque::new();
         state.recent_len = 0;
         let offset = state.offset;
+        let mut asks = Vec::new();
         for (outbox, pane) in state.subscribers.drain(..) {
-            if let Some(outbox) = outbox.upgrade() {
-                outbox.close_pane(pane, offset);
+            if let Some(outbox) = outbox.upgrade()
+                && let Some(ask) = outbox.close_pane(pane, offset)
+            {
+                asks.push((outbox, ask));
             }
+        }
+        drop(state);
+        for (outbox, ask) in asks {
+            outbox.ask_snapshots(vec![ask]);
         }
     }
 }
@@ -710,13 +733,12 @@ impl Outbox {
         if p.queued > p.flow.backlog_limit() {
             // The client isn't keeping up: drop what it hasn't been sent, and
             // send a snapshot instead once the window has room. A snapshot
-            // not yet started is out of date too.
+            // already queued still goes first: dropping it could starve
+            // the pane, if each new one were dropped before the writer
+            // got to it.
             p.dropped += p.queued as u64;
             p.chunks.clear();
             p.queued = 0;
-            if p.snapshot.as_ref().is_some_and(|s| s.sent == 0) {
-                p.snapshot = None;
-            }
             p.lag = Lag::Waiting;
         }
         let started = p.started;
@@ -758,6 +780,9 @@ impl Outbox {
             return;
         }
         p.lag = Lag::Live;
+        if let Some(end) = &mut p.closed_at {
+            *end = (*end).max(offset);
+        }
         p.snapshot = Some(SnapshotOut {
             offset,
             data,
@@ -780,13 +805,25 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    fn close_pane(&self, pane: PaneHandle, offset: u64) {
+    /// `pane`'s block closed at `offset`. If the pane is lagging and hasn't
+    /// asked for its snapshot yet, it does now: returns what to ask with
+    /// ([`ask_snapshots`](Self::ask_snapshots), with no lock held).
+    fn close_pane(
+        &self,
+        pane: PaneHandle,
+        offset: u64,
+    ) -> Option<(PaneHandle, Option<Snapshotter>)> {
         let mut state = self.lock();
-        if let Some(p) = state.panes.get_mut(&pane) {
+        let ask = state.panes.get_mut(&pane).and_then(|p| {
             p.closed_at = Some(offset);
-        }
+            (p.lag == Lag::Waiting).then(|| {
+                p.lag = Lag::Asked;
+                (pane, p.snapshotter.clone())
+            })
+        });
         drop(state);
         self.ready.notify_one();
+        ask
     }
 
     /// Takes the next frame to write, waiting for one. Control frames go
@@ -1266,7 +1303,7 @@ mod tests {
         // covers it.
         tap.output(b"skipped".to_vec());
         let at = behind + 7;
-        tap.lag_snapshot(requests.remove(0), || b"screen".to_vec());
+        tap.lag_snapshot(requests.remove(0), at, || b"screen".to_vec());
         tap.output(b"after".to_vec());
         assert_eq!(try_next(&outbox), Some(snapshot_of(1, at, b"screen")));
         assert_eq!(try_next(&outbox), Some(output(1, at, b"after")));
@@ -1308,16 +1345,48 @@ mod tests {
     }
 
     #[test]
-    fn a_lagging_pane_that_closes_gets_its_snapshot_then_closed() {
+    fn a_snapshot_that_panics_leaves_a_gap_not_a_stuck_pane() {
         let tap = Tap::new();
         let outbox = Outbox::new();
         let asked = Asked::default();
         started_lagging(&outbox, &tap, 1, &asked);
-        let end = MIN_BACKLOG_LIMIT as u64 + 1;
-        tap.output(vec![0; end as usize]);
-        tap.close();
+        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
         assert_eq!(try_next(&outbox), None);
-        tap.lag_snapshot(asked.take().remove(0), || b"last screen".to_vec());
+        let request = asked.take().remove(0);
+        let at = MIN_BACKLOG_LIMIT as u64 + 1;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tap.lag_snapshot(request, at, || panic!("the terminal broke"));
+        }));
+        assert!(panicked.is_err());
+        tap.output(b"z".to_vec());
+        assert_eq!(try_next(&outbox), Some(output(1, at, b"z")));
+    }
+
+    #[test]
+    fn a_lagging_pane_that_closes_asks_at_once_then_gets_snapshot_and_closed() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        let asked = Asked::default();
+        started_lagging(&outbox, &tap, 1, &asked);
+        // Fill the window, then lag: no room, so no snapshot asked for yet.
+        tap.output(vec![0; INITIAL_WINDOW as usize]);
+        assert!(try_next(&outbox).is_some());
+        let end = INITIAL_WINDOW + MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
+        assert_eq!(try_next(&outbox), None);
+        assert!(asked.take().is_empty());
+        // Closing asks now: the pane is dropped next, so asking once the
+        // window has room would be too late.
+        tap.close();
+        let mut requests = asked.take();
+        assert_eq!(requests.len(), 1);
+        tap.lag_snapshot(requests.remove(0), end, || b"last screen".to_vec());
+        // The snapshot still waits for room.
+        assert_eq!(try_next(&outbox), None);
+        let first = outbox
+            .with_pane(pane(1), |f, _| f.in_flight[0].seq)
+            .unwrap();
+        assert!(outbox.ack(pane(1), FrameType::Output, first).is_ok());
         assert_eq!(try_next(&outbox), Some(snapshot_of(1, end, b"last screen")));
         assert_eq!(
             try_next(&outbox),
@@ -1329,19 +1398,49 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_not_started_is_dropped_with_the_backlog() {
+    fn a_snapshot_after_the_close_ends_the_stream_at_its_offset() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        let asked = Asked::default();
+        started_lagging(&outbox, &tap, 1, &asked);
+        let end = MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.output(vec![0; end as usize]);
+        tap.close();
+        // The program was killed after the close, and its terminal took a
+        // few more bytes the tap no longer forwarded.
+        tap.lag_snapshot(asked.take().remove(0), end + 5, || b"killed".to_vec());
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, end + 5, b"killed")));
+        assert_eq!(
+            try_next(&outbox),
+            Some(Frame::Closed {
+                pane: pane(1),
+                offset: end + 5
+            })
+        );
+    }
+
+    #[test]
+    fn a_queued_snapshot_survives_an_overflow_and_a_fresh_one_follows() {
         let tap = Tap::new();
         let outbox = Outbox::new();
         let asked = Asked::default();
         outbox.add_pane(pane(1), Some(asked.snapshotter()));
-        tap.attach(&outbox, pane(1), None, || b"stale".to_vec())
+        tap.attach(&outbox, pane(1), None, || b"attach".to_vec())
             .unwrap();
-        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
         outbox.start_pane(pane(1));
+        // The backlog overflows before the writer gets to the attach
+        // snapshot: the snapshot stays, the output goes.
+        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, 0, b"attach")));
+        // Then the pane asks for a fresh one; it too survives an overflow
+        // while it waits for the writer.
         assert_eq!(try_next(&outbox), None);
-        tap.lag_snapshot(asked.take().remove(0), || b"fresh".to_vec());
         let at = MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.lag_snapshot(asked.take().remove(0), at, || b"fresh".to_vec());
+        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
         assert_eq!(try_next(&outbox), Some(snapshot_of(1, at, b"fresh")));
+        assert_eq!(try_next(&outbox), None);
+        assert_eq!(asked.take().len(), 1, "and asks for the next");
     }
 
     #[test]

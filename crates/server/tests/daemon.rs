@@ -1094,6 +1094,120 @@ impl FrameClient {
     }
 }
 
+/// A pane's stream as a client follows it: a terminal rebuilt from each
+/// snapshot and fed each output frame. A client that falls behind a flood
+/// gets a snapshot-on-lag in place of output it missed (#28), so only this
+/// view, not the bytes, is the same however fast the client reads.
+struct Follow {
+    pane: PaneHandle,
+    term: DefaultTerminal,
+    /// The offset the terminal is at.
+    offset: u64,
+    /// Output fed since the last snapshot, or since the attach.
+    out: Vec<u8>,
+    /// Snapshots-on-lag seen.
+    lags: usize,
+}
+
+impl Follow {
+    fn screen(&self) -> String {
+        let snap = self.term.snapshot();
+        let rows: Vec<String> = snap.rows.iter().map(|r| r.text()).collect();
+        rows.join("\n")
+    }
+}
+
+impl FrameClient {
+    /// Subscribes to `block` and starts following its stream.
+    fn follow(&mut self, block: &str) -> Follow {
+        let (r, snapshot) = self.attach(json!({"block": block}));
+        let snapshot = snapshot.expect("a fresh subscription starts with a snapshot");
+        let (header, vt) = SnapshotHeader::parse(&snapshot).unwrap();
+        let mut term = term_of(&header);
+        term.feed(vt);
+        Follow {
+            pane: PaneHandle::new(r.pane).unwrap(),
+            term,
+            offset: r.offset,
+            out: Vec::new(),
+            lags: 0,
+        }
+    }
+
+    /// Reads, checks and acks `f`'s next frame. Returns false at its
+    /// `closed` frame.
+    fn step(&mut self, f: &mut Follow) -> bool {
+        let mut snapshot: Option<(u64, Vec<u8>)> = None;
+        loop {
+            match self.read() {
+                Some(Frame::Output { pane, offset, data }) if pane == f.pane => {
+                    assert!(snapshot.is_none(), "output inside a snapshot");
+                    assert_eq!(offset, f.offset, "a gap in the output");
+                    assert!(data.len() <= 64 * 1024, "a frame of {} bytes", data.len());
+                    f.term.feed(&data);
+                    f.offset += data.len() as u64;
+                    f.out.extend_from_slice(&data);
+                    self.send(&Frame::Ack {
+                        pane,
+                        acked: FrameType::Output,
+                        seq: offset,
+                    });
+                    return true;
+                }
+                Some(Frame::Snapshot {
+                    pane,
+                    offset,
+                    more,
+                    data,
+                }) if pane == f.pane => {
+                    assert!(offset >= f.offset, "a snapshot from the past");
+                    assert!(data.len() <= 64 * 1024, "a frame of {} bytes", data.len());
+                    let part = snapshot.get_or_insert_with(|| (offset, Vec::new()));
+                    assert_eq!(part.0, offset, "a snapshot's frames share its offset");
+                    part.1.extend_from_slice(&data);
+                    if more {
+                        continue;
+                    }
+                    let (header, vt) = SnapshotHeader::parse(&part.1).unwrap();
+                    assert_eq!(header.lines, 0, "a snapshot-on-lag is the screen only");
+                    f.term = term_of(&header);
+                    f.term.feed(vt);
+                    f.offset = offset;
+                    f.out.clear();
+                    f.lags += 1;
+                    self.send(&Frame::Ack {
+                        pane,
+                        acked: FrameType::Snapshot,
+                        seq: offset,
+                    });
+                    return true;
+                }
+                Some(Frame::Closed { pane, offset }) if pane == f.pane => {
+                    assert!(snapshot.is_none(), "closed inside a snapshot");
+                    assert_eq!(offset, f.offset, "the stream ends where its output did");
+                    return false;
+                }
+                other => panic!("following {}, got {other:?}", f.pane),
+            }
+        }
+    }
+
+    /// Follows `f` until its screen shows `want`.
+    fn follow_until(&mut self, f: &mut Follow, want: &str) {
+        while !f.screen().contains(want) {
+            assert!(self.step(f), "the stream closed before {want:?}");
+        }
+    }
+
+    /// Follows `f` until its terminal is at `offset`.
+    fn follow_to(&mut self, f: &mut Follow, offset: u64) {
+        while f.offset < offset {
+            assert!(self.step(f), "the stream closed before {offset}");
+        }
+        assert_eq!(f.offset, offset);
+    }
+}
+
 fn input(pane: PaneHandle, offset: u64, data: &[u8]) -> Frame {
     Frame::Input {
         pane,
@@ -1159,7 +1273,7 @@ fn typed_input_comes_back_as_acked_output_frames() {
 }
 
 #[test]
-fn a_flood_arrives_whole_in_bounded_frames() {
+fn a_flood_arrives_in_bounded_frames_whole_or_after_a_snapshot() {
     let dirs = Dirs::new();
     let _server = Server::start(dirs.config());
     let mut c = FrameClient::hello(&dirs.socket());
@@ -1168,11 +1282,18 @@ fn a_flood_arrives_whole_in_bounded_frames() {
     let new: SessionCreateResult =
         serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
             .unwrap();
-    let (pane, start) = c.subscribe(&new.block);
-    c.send(&input(pane, 0, b"\n"));
-    let out = c.read_output_until(pane, start, "END\r\n");
-    let xs = out.iter().filter(|&&b| b == b'x').count();
-    assert_eq!(xs, 300_000);
+    let mut f = c.follow(&new.block);
+    c.send(&input(f.pane, 0, b"\n"));
+    // Frames are checked as they come: bounded, and each output frame
+    // where the last one, or the snapshot before it, left off.
+    c.follow_until(&mut f, "END");
+    while c.step(&mut f) {}
+    if f.lags == 0 {
+        // A client that kept up got every byte.
+        let xs = f.out.iter().filter(|&&b| b == b'x').count();
+        assert_eq!(xs, 300_000);
+    }
+    assert!(f.screen().contains("xxxx\nEND"), "{}", f.screen());
 }
 
 #[test]
@@ -1454,20 +1575,20 @@ fn a_resume_from_output_no_longer_retained_gets_a_snapshot() {
     let new: SessionCreateResult =
         serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
             .unwrap();
-    let (pane, start) = c.subscribe(&new.block);
-    c.send(&input(pane, 0, b"\n"));
-    let out = c.read_output_until(pane, start, "END\r\n");
+    let mut f = c.follow(&new.block);
+    c.send(&input(f.pane, 0, b"\n"));
+    c.follow_until(&mut f, "END");
     let mut again = FrameClient::hello(&dirs.socket());
     let (r, snapshot) = again.attach(json!({"block": new.block, "resume": 10}));
     assert!(r.snapshot);
-    assert_eq!(r.offset, out.len() as u64);
+    // The program now waits, so that is where the first client ends up too
+    // (it may have had a snapshot-on-lag on the way).
+    c.follow_to(&mut f, r.offset);
     let snapshot = snapshot.unwrap();
     let (header, vt) = SnapshotHeader::parse(&snapshot).unwrap();
-    let mut whole = term_of(&header);
-    whole.feed(&out);
     let mut rebuilt = term_of(&header);
     rebuilt.feed(vt);
-    assert_same_screen(&rebuilt, &whole);
+    assert_same_screen(&rebuilt, &f.term);
 }
 
 impl FrameClient {
@@ -1540,6 +1661,19 @@ impl FrameClient {
     }
 }
 
+/// Subscribes to a new block that runs `yes` once it reads a line, then
+/// sends the line. The subscribe's snapshot ack goes before it, so the
+/// window has taken it before the flood starts.
+fn flood_after_subscribe(c: &mut FrameClient) -> (PaneHandle, u64) {
+    let script = "read x; exec yes";
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let (pane, start) = c.subscribe(&new.block);
+    c.send(&input(pane, 0, b"\n"));
+    (pane, start)
+}
+
 /// Flow control (#27): a pane sends only while its unacked output fits in
 /// its window, so a client that stops acking gets about one window of a
 /// flood, and an ack lets more through.
@@ -1548,9 +1682,7 @@ fn output_past_the_window_waits_for_acks() {
     let dirs = Dirs::new();
     let _server = Server::start(dirs.config());
     let mut c = FrameClient::hello(&dirs.socket());
-    let new: SessionCreateResult =
-        serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
-    let (pane, _) = c.subscribe(&new.block);
+    let (pane, _) = flood_after_subscribe(&mut c);
 
     let unacked = c.read_unacked(pane);
     assert!(
@@ -1604,9 +1736,7 @@ fn a_client_that_falls_behind_gets_a_snapshot_instead_of_the_backlog() {
     let dirs = Dirs::new();
     let _server = Server::start(dirs.config());
     let mut c = FrameClient::hello(&dirs.socket());
-    let new: SessionCreateResult =
-        serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
-    let (pane, _) = c.subscribe(&new.block);
+    let (pane, _) = flood_after_subscribe(&mut c);
     // The window fills, and while the client doesn't ack, the backlog goes
     // past its cap: `yes` writes far more than 64 KiB in the half second
     // read_unacked waits.
@@ -1633,14 +1763,24 @@ fn a_client_that_falls_behind_gets_a_snapshot_instead_of_the_backlog() {
     );
     assert!(String::from_utf8_lossy(vt).contains("y\r\ny"));
     // Output follows from the snapshot's offset, each frame where the last
-    // one ended.
+    // one ended. The flood can outrun the writer again before the window
+    // fills, so another snapshot-on-lag may come; output then goes on from
+    // its offset.
     let mut next = *at;
+    let mut outputs = 0;
     for f in &frames[1..] {
-        let Frame::Output { offset, data, .. } = f else {
-            panic!("expected output after the snapshot, got {f:?}")
-        };
-        assert_eq!(*offset, next, "a gap after the snapshot");
-        next += data.len() as u64;
+        match f {
+            Frame::Output { offset, data, .. } => {
+                assert_eq!(*offset, next, "a gap after the snapshot");
+                next += data.len() as u64;
+                outputs += 1;
+            }
+            Frame::Snapshot { offset, .. } => {
+                assert!(*offset >= next, "a snapshot from the past");
+                next = *offset;
+            }
+            other => panic!("expected output or a snapshot, got {other:?}"),
+        }
     }
-    assert!(next > *at, "no output after the snapshot");
+    assert!(outputs > 0, "no output after the snapshot");
 }
