@@ -268,6 +268,18 @@ fn drop_returns_while_output_is_unread() {
 }
 
 #[test]
+fn kill_reaps_a_child_whose_output_is_unread() {
+    // `yes` ignores SIGHUP, so it is SIGKILLed while blocked on output: the
+    // reader waits for room no one makes while `kill` waits for the exit,
+    // and on macOS the exit waits for the output to be read.
+    let (mut pty, output) = Pty::spawn(&sh("trap '' HUP; exec yes")).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let status = within_timeout(move || pty.kill().unwrap());
+    assert_eq!(status.signal(), Some(9));
+    read_to_eof(&output);
+}
+
+#[test]
 fn dropping_the_receiver_does_not_block_the_child() {
     // Far more output than the buffer holds; with the receiver gone it is
     // discarded and the child runs to completion.

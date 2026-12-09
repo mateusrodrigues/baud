@@ -30,10 +30,10 @@ use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
-use super::data::{AttachError, Attached, Outbox, Tap};
+use super::data::{AttachError, Attached, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
 use crate::model::{BlockId, ClientId, Label};
-use crate::pane::PaneInput;
+use crate::pane::{PaneInput, PaneReader};
 
 /// The longest line a client may send, newline excluded.
 pub(super) const MAX_LINE: usize = 1 << 20;
@@ -435,7 +435,7 @@ impl Conn<'_> {
             })?;
         // Room for the pane's snapshot and output before the tap can send
         // any; it stays held back until the response is queued.
-        outbox.add_pane(pane);
+        outbox.add_pane(pane, Some(lag_snapshotter(&tap, &reader)));
         let lines = p
             .scrollback
             .unwrap_or(proto_block::DEFAULT_SNAPSHOT_SCROLLBACK) as usize;
@@ -661,6 +661,18 @@ impl Conn<'_> {
             }
         }
     }
+}
+
+/// Asks `reader`'s pane thread for a snapshot-on-lag: the screen only, no
+/// scrollback (the client reads what it skipped with `block.scrollback`).
+fn lag_snapshotter(tap: &Arc<Tap>, reader: &PaneReader) -> Snapshotter {
+    let (tap, reader) = (Arc::clone(tap), reader.clone());
+    Arc::new(move |request| {
+        let tap = Arc::clone(&tap);
+        reader.post_at_offset(move |fed, term| {
+            tap.lag_snapshot(request, fed, || snapshot(term, 0));
+        });
+    })
 }
 
 /// A snapshot's data: its header, then the terminal as VT bytes with up to

@@ -152,7 +152,9 @@ frames in the handshake; on a line-framed connection they fail with
 0: the screen only) and `resume` (an output offset the client's terminal is already at).
 It answers with the block's ID, a pane handle for data plane frames, the
 output offset the stream starts at, and `snapshot`: whether a snapshot
-comes first (it does unless the server could resume from `resume`).
+comes first (it does unless the server could resume from `resume`). A
+client that falls behind later gets a snapshot-on-lag, which can also cut a
+resume's replay short ([data-plane.md](data-plane.md#snapshot-on-lag)).
 Subscribing twice to one block on one connection is `invalid_params`, as is
 a block with no running program (restored, not yet resumed) and a `resume`
 past the pane's current offset. Unsubscribing a handle that is retired,

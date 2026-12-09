@@ -43,6 +43,9 @@ struct State {
     shutdown: bool,
     /// The receiver was dropped, so output is read and discarded.
     receiver_gone: bool,
+    /// The child was killed and is being reaped: output is read past
+    /// [`BUFFER_CAP`]; see [`Shared::set_uncapped`].
+    uncapped: bool,
 }
 
 impl Shared {
@@ -71,6 +74,16 @@ impl Shared {
         if let Some(notify) = notify {
             notify();
         }
+    }
+
+    /// While `on`, the reader reads past [`BUFFER_CAP`] instead of waiting
+    /// for room. For reaping a killed child: on macOS a process can't finish
+    /// exiting while its terminal has output to drain, and whoever would
+    /// make room may be the thread waiting for the exit. A killed child
+    /// writes nothing more, so what this lets in is what its terminal held.
+    pub(super) fn set_uncapped(&self, on: bool) {
+        self.lock().uncapped = on;
+        self.writable.notify_all();
     }
 
     /// Tells the reader thread to stop, waking it if it is waiting for room.
@@ -117,7 +130,11 @@ pub(super) fn reader_loop(mut master: File, wake: PipeReader, shared: Arc<Shared
         };
 
         let mut state = shared.lock();
-        while state.buf.len() >= BUFFER_CAP && !state.shutdown && !state.receiver_gone {
+        while state.buf.len() >= BUFFER_CAP
+            && !state.shutdown
+            && !state.receiver_gone
+            && !state.uncapped
+        {
             state = shared
                 .writable
                 .wait(state)

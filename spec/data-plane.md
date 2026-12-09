@@ -1,8 +1,8 @@
 # Data plane
 
-Status: **draft**. Frames, acks, attach and the send window are settled for
-protocol version 0; output coalescing (#29) and snapshot-on-lag (#28) are
-still open. See [protocol.md](protocol.md) for
+Status: **draft**. Frames, acks, attach, the send window and
+snapshot-on-lag are settled for protocol version 0; output coalescing (#29)
+is still open. See [protocol.md](protocol.md) for
 transports and the handshake.
 
 The data plane carries terminal I/O as binary frames: output from server to
@@ -72,8 +72,8 @@ Because decoding is strict, every valid frame has exactly one encoding.
 - **Output offsets.** An output frame's `seq` is the pane's byte offset of its
   first payload byte: bytes of PTY output since the program started, the same
   numbering snapshots use ([Attach](#attach)). Within one pane, each output
-  frame starts where the previous one ended, unless the server dropped output
-  in between (see [Backlog](#backlog-until-28)). The plan's "per-block
+  frame starts where the previous one ended, or where the snapshot before it
+  was taken ([Snapshot-on-lag](#snapshot-on-lag)). The plan's "per-block
   sequence numbers" are these offsets.
 - **Input offsets.** An input frame's `seq` counts the input bytes this
   connection sent to the pane before it, from 0 at subscribe. Each input frame
@@ -85,7 +85,10 @@ Because decoding is strict, every valid frame has exactly one encoding.
 After `block.subscribe` answers, frames for the new handle follow on the
 same connection: the snapshot frames if the result says `"snapshot": true`,
 then output frames starting at the result's `offset` ([Attach](#attach));
-none comes before the response. After `block.unsubscribe` answers, none follows. When the block
+none comes before the response. If the client falls behind, a
+[snapshot-on-lag](#snapshot-on-lag) can come at any point after that, even
+before the first output frame: after a resume, in place of the rest of the
+replay. After `block.unsubscribe` answers, none follows. When the block
 closes (its program exited, or a client closed it), the server sends the rest
 of its output, then a `closed` frame, and retires the handle.
 
@@ -93,13 +96,33 @@ The server writes input frames to the pane's program in order. If the
 program has stopped reading and its input queue is full, the server drops the
 frame.
 
-### Backlog (until #28)
+### Snapshot-on-lag
 
-The server never lets a client hold up a pane: output for a client that reads
-too slowly queues per pane, and past a cap (1 MiB for now) the server drops
-that queue. The next output frame then starts past the end of the previous
-one; a client that sees that gap has missed output. #28 replaces the gap with
-a snapshot.
+The server never lets a client hold up a pane. When a client falls too far
+behind a pane ([rule 4](#4-cap-the-backlog-then-snapshot)), the server skips
+the output it hasn't sent it and sends a snapshot of the pane instead, then
+output from the snapshot's offset on. So a snapshot can come in the middle
+of a pane's stream, not only first: its offset is past the end of the
+output before it, and the client replaces its terminal for the pane with
+one rebuilt from the snapshot, as on attach.
+
+A snapshot-on-lag carries the screen only: its `lines` is 0, and its
+`scrollback` says how many lines the server holds, so the client can read
+the scrollback it skipped with `block.scrollback`
+([Scrollback on demand](#scrollback-on-demand)). It is acked like any
+snapshot.
+
+If the server can't take the snapshot (the pane's terminal stopped), the
+pane's next output frame starts past the end of the previous one, with no
+snapshot between: the client missed that output.
+
+When a block closes while a client lags behind it, the server takes that
+client's snapshot right away, before the pane's terminal goes, so the client
+still sees how the pane ended. Its `closed` frame follows the snapshot, at
+the snapshot's offset (which can be past the last output the server
+forwarded, if the program printed while it was being stopped). A snapshot
+still on its way when the block closes (the attach snapshot, say) is sent
+whole first; the client acks it before the one taken at the close comes.
 
 ## Single-stream framing
 
@@ -248,8 +271,25 @@ window opens again, the client gets a fresh snapshot instead of the skipped
 bytes. A slow client then costs well under 1 MB of server memory instead of
 growing with the flood, and the PTY reader never blocks on a client.
 
-- **TODO**: per-client versus per-pane caps when a client watches many panes.
-  (#28)
+In detail:
+
+- **The cap.** Output queued for the client and not yet sent, per connection
+  and pane: two of that pane's windows, and never less than 64 KiB (below
+  that a backlog costs less to send than the 16 KB snapshot that would
+  replace it). Output in flight doesn't count; the window bounds that.
+- **Per pane.** Each pane has its own cap, as it has its own window; there
+  is no separate cap per client. A pane's window only grows while the client
+  keeps up with it, so a client watching many panes over a slow link has
+  small windows, and small caps, on all of them.
+- **Lagging.** Past the cap, the server drops the backlog and forwards none
+  of the pane's output to that client until the snapshot. A snapshot
+  already queued (an attach's, or an earlier snapshot-on-lag) still goes
+  first; dropping it could starve the pane, if each new one were overtaken
+  before it went out. The client then gets a fresh one too.
+- **The snapshot.** Once the window has room, the server takes the snapshot
+  at the pane's current offset and sends it
+  ([Snapshot-on-lag](#snapshot-on-lag)). Taking it then, not when the
+  backlog was dropped, makes it as fresh as it can be when it goes out.
 
 ## Attach
 
@@ -373,7 +413,11 @@ the server sends a snapshot as on any attach, and the result's `offset` is
 the snapshot's. A `resume` past the pane's current offset is an error
 (`invalid_params`).
 
-The server keeps at least the last 256 KiB of each pane's output for this.
+The server keeps at least the last 64 KiB of each pane's output for this,
+and resumes from no further back than 64 KiB: that is the backlog cap of a
+new subscription ([rule 4](#4-cap-the-backlog-then-snapshot)), so a longer
+replay would be dropped for a snapshot at once. A client further behind gets
+a snapshot, which on a slow link also shows the current screen sooner.
 An offset only means something for one run of the block's program: a
 client resumes only from an offset it got from this server since that
 program started. How a client tells runs apart (after a server restart, or
