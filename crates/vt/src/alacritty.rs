@@ -124,9 +124,13 @@ impl AlacrittyTerminal {
     fn write_lines(&self, out: &mut Vec<u8>, range: Range<usize>, last_crlf: bool, pen: &mut Pen) {
         let cols = self.term.grid().columns();
         let end = range.end;
+        // The previous line was written to its last column and wraps, so the
+        // replaying terminal has a pending wrap.
+        let mut pending_wrap = false;
         for i in range {
             let line = &self.term.grid()[self.line(i)];
-            let wrapped = line[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let last = &line[Column(cols - 1)];
+            let wrapped = last.flags.contains(Flags::WRAPLINE);
             // A line that wraps is written to its end, so the next character
             // wraps; others stop at their last cell that isn't a default
             // blank.
@@ -138,6 +142,14 @@ impl AlacrittyTerminal {
                     .find(|&x| !is_blank(&line[Column(x)]))
                     .map_or(0, |x| x + 1)
             };
+            if pending_wrap && len == 0 {
+                // A CR would cancel the wrap, leaving the CR LF below on
+                // this line's row instead of the next. Print a blank to
+                // take the wrap: it is what an erased cell holds.
+                pen.reset(out);
+                out.push(b' ');
+            }
+            pending_wrap = wrapped && !last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
             for x in 0..len {
                 let cell = &line[Column(x)];
                 // The terminal places a wide character's spacers itself: the
@@ -219,13 +231,24 @@ impl AlacrittyTerminal {
         let cursor = &self.term.grid().cursor;
         let row = cursor.point.line.0.max(0) + 1;
         let col = cursor.point.column.0 + 1;
-        let _ = write!(out, "\x1b[{row};{col}H");
         if cursor.input_needs_wrap {
             // Only printing in the last column sets a pending wrap, and CUP
-            // clears it: print that cell again over itself.
-            let cell = &self.term.grid()[cursor.point];
+            // clears it: print that cell again over itself, or the wide
+            // character whose trailing half it is.
+            let mut point = cursor.point;
+            if self.term.grid()[point]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+                && point.column.0 > 0
+            {
+                point.column.0 -= 1;
+            }
+            let _ = write!(out, "\x1b[{row};{}H", point.column.0 + 1);
+            let cell = &self.term.grid()[point];
             pen.set(out, cell);
             write_cell(out, cell);
+        } else {
+            let _ = write!(out, "\x1b[{row};{col}H");
         }
     }
 

@@ -1,5 +1,6 @@
 //! The output side of a PTY: a reader thread and the bounded buffer it fills.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, PipeReader, Read};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
@@ -35,7 +36,7 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct State {
     /// Output read from the PTY and not yet received.
-    buf: Vec<u8>,
+    buf: VecDeque<u8>,
     /// The reader thread has finished: no more bytes will arrive.
     eof: bool,
     /// The `Pty` was dropped and the reader must stop.
@@ -126,7 +127,7 @@ pub(super) fn reader_loop(mut master: File, wake: PipeReader, shared: Arc<Shared
             break;
         }
         if !state.receiver_gone {
-            state.buf.extend_from_slice(&chunk[..n]);
+            state.buf.extend(&chunk[..n]);
             drop(state);
             shared.readable.notify_all();
             shared.notify();
@@ -221,8 +222,7 @@ impl PtyOutput {
         assert!(max > 0, "max must not be 0");
         let mut state = self.shared.lock();
         let bytes = if state.buf.len() > max {
-            let rest = state.buf.split_off(max);
-            let bytes = std::mem::replace(&mut state.buf, rest);
+            let bytes = state.buf.drain(..max).collect();
             self.shared.writable.notify_all();
             Some(bytes)
         } else {
@@ -267,7 +267,7 @@ impl PtyOutput {
         if state.buf.is_empty() {
             return None;
         }
-        let bytes = std::mem::take(&mut state.buf);
+        let bytes = Vec::from(std::mem::take(&mut state.buf));
         self.shared.writable.notify_all();
         Some(bytes)
     }
@@ -296,7 +296,7 @@ impl Drop for PtyOutput {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.receiver_gone = true;
-        state.buf = Vec::new();
+        state.buf = VecDeque::new();
         drop(state);
         self.shared.writable.notify_all();
     }

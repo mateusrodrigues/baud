@@ -165,7 +165,9 @@ from the oldest line of scrollback the server keeps) and `count` (at most
 1,000, else `invalid_params`). It works on any connection, line-framed
 included. It answers with the output offset it read at, how many lines of
 scrollback there were (`scrollback`), the `start` and number of `lines` it
-returns (cut short at the end of the scrollback; `start` is clamped to it),
+returns (cut short at the end of the scrollback, or once the lines would
+take more than 128 KiB of VT text, though never below one line; `start` is
+clamped to the end),
 and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
 become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 

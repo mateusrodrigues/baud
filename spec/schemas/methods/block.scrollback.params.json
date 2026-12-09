@@ -8,7 +8,7 @@
       "type": "string"
     },
     "count": {
-      "description": "How many lines to read, at most 1000. Lines past the end aren't\nthere to read, so the result may have fewer.",
+      "description": "How many lines to read, at most 1000. Lines past the end aren't\nthere to read, and a read stops early rather than send more than\n128 KiB of VT text (it reads at least one line), so the result may\nhave fewer.",
       "type": "integer",
       "format": "uint32",
       "maximum": 1000,

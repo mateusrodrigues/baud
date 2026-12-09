@@ -204,7 +204,13 @@ impl OscTap {
                     }
                     0x1b => {
                         self.state = State::OscEscape;
-                        self.push_seq(b);
+                        // Kept even past the cap: without it, a replay would
+                        // read the `\` of an ST as part of the string.
+                        if self.seq_over || self.seq.len() >= MAX_PENDING {
+                            self.seq.truncate(self.intro);
+                            self.seq_over = true;
+                        }
+                        self.seq.push(b);
                     }
                     0x18 | 0x1a => {
                         self.reset_buf();
@@ -325,12 +331,17 @@ impl OscTap {
     }
 
     /// Starts a new sequence at `b`, an ESC or an 8-bit C1 introducer,
-    /// dropping any unfinished one.
+    /// dropping any unfinished one. A C1 introducer is kept as its 7-bit
+    /// form: a replay feeds the pending bytes from the ground state, where
+    /// bytes are UTF-8 and a C1 byte isn't an introducer.
     fn start_seq(&mut self, state: State, b: u8) {
         self.state = state;
         self.seq.clear();
-        self.seq.push(b);
-        self.intro = 1;
+        match b {
+            0x80..=0x9f => self.seq.extend_from_slice(&[0x1b, b - 0x40]),
+            _ => self.seq.push(b),
+        }
+        self.intro = self.seq.len();
         self.seq_over = false;
         self.utf8_len = 0;
         self.utf8_need = 0;
@@ -529,8 +540,11 @@ mod tests {
         assert_eq!(pending(&[b"\x1b]2;t\x1b"]), b"\x1b]2;t\x1b");
         assert_eq!(pending(&[b"\x1bP1$", b"qm"]), b"\x1bP1$qm");
         assert_eq!(pending(&[b"\x1b(", b""]), b"\x1b(");
-        // An 8-bit C1 introducer starts a sequence inside another one.
-        assert_eq!(pending(&[b"\x1b[\x9b2"]), b"\x9b2");
+        // An 8-bit C1 introducer starts a sequence inside another one. It is
+        // kept in its 7-bit form, which a replay from the ground state reads.
+        assert_eq!(pending(&[b"\x1b[\x9b2"]), b"\x1b[2");
+        assert_eq!(pending(&[b"\x1b[\x9d2;t"]), b"\x1b]2;t");
+        assert_eq!(pending(&[b"\x1b[\x90q"]), b"\x1bPq");
     }
 
     #[test]
@@ -566,6 +580,11 @@ mod tests {
         // The cut sequence still ends normally, and the next one is kept.
         let after = [osc.as_slice(), b"\x07x\x1b["].concat();
         assert_eq!(pending(&[&after]), b"\x1b[");
+        // The ESC that may start its ST is kept, past the cap too.
+        let esc = [osc.as_slice(), b"\x1b"].concat();
+        assert_eq!(pending(&[&esc]), b"\x1b]\x1b");
+        let full = [b"\x1b]".as_slice(), &vec![b'A'; MAX_PENDING - 2], b"\x1b"].concat();
+        assert_eq!(pending(&[&full]), b"\x1b]\x1b");
     }
 
     #[test]

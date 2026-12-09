@@ -42,6 +42,10 @@ pub(super) const MAX_LINE: usize = 1 << 20;
 /// connection closes anyway.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long one write to the socket may block before the writer checks
+/// whether the connection is closing.
+const WRITE_POLL: Duration = Duration::from_millis(100);
+
 /// Serves the connection until the client closes it, sends something the
 /// server can't recover from, or the server shuts it down.
 pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>) {
@@ -120,6 +124,13 @@ fn serve_frames(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>, stream
             }
         }
         let stop = Stop(&outbox, stream);
+        // The writer doesn't count on the shutdown above to wake a write
+        // the kernel is blocking on (it doesn't on every system): its
+        // writes time out now and then, so it sees the closed outbox.
+        if let Err(e) = stream.set_write_timeout(Some(WRITE_POLL)) {
+            log(format_args!("cannot set a connection's write timeout: {e}"));
+            return;
+        }
         let (done_tx, done) = mpsc::sync_channel::<()>(1);
         let writer = thread::Builder::new()
             .name("baud-conn-out".into())
@@ -162,14 +173,41 @@ fn serve_frames(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>, stream
 /// fails. A failed write ends the connection: shutting the socket down ends
 /// the reader too, so it doesn't go on handling calls whose replies can't be
 /// sent.
-fn write_frames(outbox: &Outbox, mut stream: &UnixStream) {
+fn write_frames(outbox: &Outbox, stream: &UnixStream) {
     while let Some(frame) = outbox.next() {
-        if stream.write_all(&frame).is_err() {
+        if write_frame(outbox, stream, &frame).is_err() {
             outbox.close();
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
     }
+}
+
+/// Writes all of `frame`, giving up if the outbox closes meanwhile. A write
+/// the client holds up returns after [`WRITE_POLL`] (the socket's write
+/// timeout) to check.
+fn write_frame(outbox: &Outbox, mut stream: &UnixStream, frame: &[u8]) -> io::Result<()> {
+    let mut rest = frame;
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if outbox.is_closed() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 enum Step {
@@ -462,7 +500,10 @@ impl Conn<'_> {
         let PaneAccess { block, reader, .. } = self.lookup(p.block)?;
         let start = p.start as usize;
         let read = reader
-            .scrollback_vt(start..start.saturating_add(p.count as usize))
+            .scrollback_vt(
+                start..start.saturating_add(p.count as usize),
+                proto_block::MAX_SCROLLBACK_VT,
+            )
             .map_err(|_| not_running(block))?;
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         to_value(proto_block::ScrollbackResult {

@@ -294,10 +294,12 @@ A client fetches scrollback the snapshot left out with `block.scrollback`,
 also after a snapshot-on-lag (#28), when it has skipped output it never saw.
 The server reads scrollback as a range of lines numbered from the oldest it
 still keeps, so numbers shift as old lines are trimmed; each read reports the
-offset it was taken at and how many lines there were. A read returns the
-lines as VT bytes (in a JSON string) that, fed to a new terminal of the
-pane's width, write them one per line, styles included, starting at the
-cursor; the lines' order and soft wraps are kept.
+offset it was taken at and how many lines there were. A read returns up to
+1,000 lines, and stops early rather than return more than 128 KiB, so the
+response fits in one control frame; a client reads on from where it stopped.
+It returns the lines as VT bytes (in a JSON string) that, fed to a new
+terminal of the pane's width, write them one per line, styles included,
+starting at the cursor; the lines' order and soft wraps are kept.
 
 ### Resuming
 

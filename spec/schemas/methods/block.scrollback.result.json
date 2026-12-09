@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "lines": {
-      "description": "How many lines were read.",
+      "description": "How many lines were read: at most `count`, fewer at the end of the\nscrollback or when they would have taken more than 128 KiB of VT\ntext.",
       "type": "integer",
       "format": "uint32",
       "maximum": 1000,

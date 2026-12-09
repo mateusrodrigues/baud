@@ -104,6 +104,11 @@ pub struct Scrollback;
 /// The most lines one `block.scrollback` call reads.
 pub const MAX_SCROLLBACK_READ: u32 = 1000;
 
+/// The most bytes of VT text a `block.scrollback` call returns, unless a
+/// single line takes more. JSON writes each control byte as six (`\u001b`),
+/// so even all-escape text fits in one control frame or line.
+pub const MAX_SCROLLBACK_VT: usize = 128 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScrollbackParams {
@@ -115,7 +120,9 @@ pub struct ScrollbackParams {
     #[schemars(range(max = u32::MAX))]
     pub start: u32,
     /// How many lines to read, at most 1000. Lines past the end aren't
-    /// there to read, so the result may have fewer.
+    /// there to read, and a read stops early rather than send more than
+    /// 128 KiB of VT text (it reads at least one line), so the result may
+    /// have fewer.
     #[schemars(range(max = 1000))]
     pub count: u32,
 }
@@ -134,7 +141,9 @@ pub struct ScrollbackResult {
     /// was past the end.
     #[schemars(range(max = u32::MAX))]
     pub start: u32,
-    /// How many lines were read.
+    /// How many lines were read: at most `count`, fewer at the end of the
+    /// scrollback or when they would have taken more than 128 KiB of VT
+    /// text.
     #[schemars(range(max = 1000))]
     pub lines: u32,
     /// The lines as VT text, oldest first: their text, styles and

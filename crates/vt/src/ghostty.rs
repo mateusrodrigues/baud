@@ -81,6 +81,7 @@ impl GhosttyTerminal {
         let end = match end {
             Point::Active(c) => Point::Active(Coordinate { x: cols - 1, ..c }),
             Point::History(c) => Point::History(Coordinate { x: cols - 1, ..c }),
+            Point::Screen(c) => Point::Screen(Coordinate { x: cols - 1, ..c }),
             p => p,
         };
         let (Ok(start), Ok(end)) = (self.term.grid_ref(start), self.term.grid_ref(end)) else {
@@ -101,6 +102,67 @@ impl GhosttyTerminal {
             .format_alloc(None)
             .map(|b| b.to_vec())
             .unwrap_or_default()
+    }
+
+    /// Formats screen rows `first..=last` (counted from the oldest row the
+    /// engine holds, scrollback first) as VT, with `extras`, untrimmed.
+    ///
+    /// The formatter writes nothing for a blank row, so a soft-wrapped row
+    /// before one would leave its pending wrap for the blank row's line
+    /// break, whose CR cancels it: every row after would land one row up.
+    /// So the rows are formatted in parts that end at such a wrapped row,
+    /// joined by a space that takes the wrap, a CR back to the start of the
+    /// next row, and an erase of the space (an erased cell isn't a space to
+    /// libghostty-vt); the next part then writes that row.
+    fn format_rows(&self, first: u32, last: u32, extras: Extras) -> Vec<u8> {
+        let screen = |y: u32| Point::Screen(Coordinate { x: 0, y });
+        let mut buf = Vec::new();
+        let cols = self.size().cols;
+        let splits: Vec<u32> = (first..last)
+            .filter(|&y| {
+                let wraps = self
+                    .term
+                    .grid_ref(screen(y))
+                    .and_then(|r| r.row())
+                    .and_then(|r| r.is_wrapped())
+                    .unwrap_or(false);
+                wraps
+                    && (0..cols).all(|x| {
+                        let at = Point::Screen(Coordinate { x, y: y + 1 });
+                        self.cell_at(at, &mut buf).text.is_empty()
+                    })
+            })
+            .collect();
+        let whole = self.format(screen(first), screen(last), extras, false);
+        if splits.is_empty() {
+            return whole;
+        }
+        let mut rows = Vec::new();
+        let mut from = first;
+        for &y in splits.iter().chain([&last]) {
+            if from > first {
+                // Default style and no link, so the erased cell has
+                // neither.
+                rows.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\ \r\x1b[X");
+            }
+            rows.extend(self.format(screen(from), screen(y), Extras::NONE, false));
+            from = y + 1;
+        }
+        if extras == Extras::NONE {
+            return rows;
+        }
+        // The extras (modes, cursor, tab stops and the like) come before
+        // and after the rows: keep them around the rows written in parts.
+        let plain = self.format(screen(first), screen(last), Extras::NONE, false);
+        match whole.windows(plain.len().max(1)).position(|w| w == plain) {
+            Some(at) if !plain.is_empty() => {
+                let mut out = whole[..at].to_vec();
+                out.extend(rows);
+                out.extend_from_slice(&whole[at + plain.len()..]);
+                out
+            }
+            _ => whole,
+        }
     }
 
     fn cell_at(&self, point: Point, buf: &mut Vec<char>) -> Cell {
@@ -235,23 +297,13 @@ impl Terminal for GhosttyTerminal {
         let (len, hidden) = self.scrollback_window();
         let lines = scrollback.min(len);
         let size = self.size();
-        let history = |y: usize| {
-            let y = u32::try_from(y).unwrap_or(u32::MAX);
-            Point::History(Coordinate { x: 0, y })
-        };
-        let start = if lines == 0 {
-            Point::Active(Coordinate { x: 0, y: 0 })
-        } else {
-            history(hidden + len - lines)
-        };
-        let end = Point::Active(Coordinate {
-            x: 0,
-            y: u32::from(size.rows - 1),
-        });
+        let held = u32::try_from(hidden + len).unwrap_or(u32::MAX);
+        let first = held - u32::try_from(lines).unwrap_or(0);
+        let last = held + u32::from(size.rows) - 1;
         // Untrimmed, so the output fills every row of the screen and the
         // scrollback lines above it scroll off into the scrollback. The
         // palette is the client's own.
-        let mut bytes = self.format(start, end, Extras::ALL - Extras::PALETTE, false);
+        let mut bytes = self.format_rows(first, last, Extras::ALL - Extras::PALETTE);
         bytes.extend_from_slice(self.tap.pending());
         Replay {
             size,
@@ -271,13 +323,10 @@ impl Terminal for GhosttyTerminal {
             let y = u32::try_from(hidden + y).unwrap_or(u32::MAX);
             Point::History(Coordinate { x: 0, y })
         };
-        // Untrimmed, so blank lines at the end of the range are kept.
-        let mut bytes = self.format(
-            history(range.start),
-            history(range.end - 1),
-            Extras::NONE,
-            false,
-        );
+        // Scrollback rows come first in screen rows. Untrimmed, so blank
+        // lines at the end of the range are kept.
+        let row = |y: usize| u32::try_from(hidden + y).unwrap_or(u32::MAX);
+        let mut bytes = self.format_rows(row(range.start), row(range.end - 1), Extras::NONE);
         // Back to the default style, whatever the last cell had. The
         // formatter puts line breaks between lines; the last one gets its
         // own unless it wraps into the line after the range.

@@ -502,18 +502,31 @@ impl PaneReader {
     /// The scrollback lines in `range` as VT bytes
     /// ([`Terminal::scrollback_vt`]), as of every byte the pane has fed so
     /// far, and the output offset that is. Lines are numbered as for
-    /// [`Pane::scrollback`].
-    pub fn scrollback_vt(&self, range: Range<usize>) -> io::Result<PaneScrollbackVt> {
+    /// [`Pane::scrollback`]. Fewer lines are read if they would take more
+    /// than `max_bytes`, but always at least one if there is one.
+    pub fn scrollback_vt(
+        &self,
+        range: Range<usize>,
+        max_bytes: usize,
+    ) -> io::Result<PaneScrollbackVt> {
         self.0.call(move |s| {
             let scrollback_len = s.terminal.scrollback_len();
             let start = range.start.min(scrollback_len);
-            let end = range.end.clamp(start, scrollback_len);
-            PaneScrollbackVt {
-                offset: s.fed,
-                scrollback_len,
-                start,
-                lines: end - start,
-                vt: s.terminal.scrollback_vt(start..end),
+            let mut lines = range.end.clamp(start, scrollback_len) - start;
+            loop {
+                let vt = s.terminal.scrollback_vt(start..start + lines);
+                if vt.len() <= max_bytes || lines <= 1 {
+                    return PaneScrollbackVt {
+                        offset: s.fed,
+                        scrollback_len,
+                        start,
+                        lines,
+                        vt,
+                    };
+                }
+                // Lines take different room: shrink in proportion, and
+                // again if that's still too much.
+                lines = (lines * max_bytes / vt.len()).clamp(1, lines - 1);
             }
         })
     }

@@ -328,6 +328,38 @@ fn replay_keeps_a_pending_wrap<T: Terminal>() {
     assert_same(&t, &u, 0);
 }
 
+fn replay_keeps_a_wide_character_at_the_margin<T: Terminal>() {
+    // The wide character fills the last two columns, with a pending wrap.
+    let mut t: T = term(6, 3);
+    t.feed("abcd漢".as_bytes());
+    let mut u: T = term(6, 3);
+    u.feed(&t.replay(0).bytes);
+    assert_eq!(texts(&u.snapshot().rows), ["abcd漢", "", ""]);
+    assert_same(&t, &u, 0);
+    t.feed(b"f");
+    u.feed(b"f");
+    assert_eq!(texts(&u.snapshot().rows), ["abcd漢", "f", ""]);
+    assert_same(&t, &u, 0);
+}
+
+fn replay_keeps_a_wrapped_line_before_a_blank_one<T: Terminal>() {
+    // "abcdefg" wraps onto row 1, which is then erased: row 0 still wraps.
+    let mut t: T = term(5, 4);
+    t.feed(b"abcdefg\r\x1b[2K\r\n\r\nxy");
+    let want = texts(&t.snapshot().rows);
+    assert_eq!(want, ["abcde", "", "", "xy"]);
+    let mut u: T = term(5, 4);
+    u.feed(&t.replay(0).bytes);
+    assert_eq!(texts(&u.snapshot().rows), want);
+    assert_same(&t, &u, 0);
+    // The same in scrollback.
+    t.feed(b"\r\n1\r\n2\r\n3\r\n4");
+    let len = t.scrollback_len();
+    let mut v: T = term(5, 10);
+    v.feed(&t.scrollback_vt(0..len));
+    assert_eq!(v.snapshot().rows[..len].to_vec(), t.scrollback(0..len));
+}
+
 fn scrollback_vt_rebuilds_lines<T: Terminal>() {
     let mut t: T = term(10, 2);
     t.feed(b"\x1b[1mbold\x1b[0m\r\n\x1b[41mred bg    \x1b[0m\r\n");
@@ -417,6 +449,14 @@ macro_rules! suite {
             #[test]
             fn replay_keeps_a_pending_wrap() {
                 super::replay_keeps_a_pending_wrap::<$backend>();
+            }
+            #[test]
+            fn replay_keeps_a_wide_character_at_the_margin() {
+                super::replay_keeps_a_wide_character_at_the_margin::<$backend>();
+            }
+            #[test]
+            fn replay_keeps_a_wrapped_line_before_a_blank_one() {
+                super::replay_keeps_a_wrapped_line_before_a_blank_one::<$backend>();
             }
             #[test]
             fn scrollback_vt_rebuilds_lines() {

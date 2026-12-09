@@ -219,6 +219,9 @@ impl Tap {
     pub(super) fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        // Nothing resumes a closed tap.
+        state.recent = VecDeque::new();
+        state.recent_len = 0;
         let offset = state.offset;
         for (outbox, pane) in state.subscribers.drain(..) {
             if let Some(outbox) = outbox.upgrade() {
@@ -522,6 +525,11 @@ impl Outbox {
             return Ok(None);
         };
         p.flow.ack(ty, seq).map(Some).ok_or(UnexpectedAck)
+    }
+
+    /// Whether [`close`](Self::close) was called, or the writer stopped.
+    pub(super) fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Stops the writer at once, dropping what is queued.

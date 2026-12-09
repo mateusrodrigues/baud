@@ -196,7 +196,16 @@ fn readers_replay_the_terminal_with_its_offset() {
     let kept: Vec<_> = t.scrollback(0..4).iter().map(|r| r.text()).collect();
     assert_eq!(kept, ["l44", "l45", "l46", "l47"]);
 
-    let read = reader.scrollback_vt(8..20).unwrap();
+    // A byte limit cuts the read short, but it keeps at least one line.
+    let whole = reader.scrollback_vt(0..10, usize::MAX).unwrap();
+    assert_eq!(whole.lines, 10);
+    let half = reader.scrollback_vt(0..10, whole.vt.len() / 2).unwrap();
+    assert!((1..10).contains(&half.lines), "{}", half.lines);
+    assert!(half.vt.len() <= whole.vt.len() / 2);
+    let one = reader.scrollback_vt(0..10, 0).unwrap();
+    assert_eq!(one.lines, 1);
+
+    let read = reader.scrollback_vt(8..20, usize::MAX).unwrap();
     assert_eq!(
         (read.offset, read.scrollback_len, read.start, read.lines),
         (offset, 10, 8, 2)
