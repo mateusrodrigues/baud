@@ -85,12 +85,18 @@ bytes.
    peer credentials).
 2. The client sends the version handshake (below). Nothing else is allowed
    until it succeeds.
-3. The client subscribes to panes (later, attaches; #26) and receives their
-   output on the data plane. See [data-plane.md](data-plane.md#subscribing).
+3. The client attaches to panes (`block.subscribe`) and receives a snapshot
+   of each, then their output, on the data plane. See
+   [data-plane.md](data-plane.md#attach).
 4. Either side closes the transport. Panes keep running on the server.
 
-- **TODO**: reconnect and resume after a network change (QUIC connection
-  migration covers some of it; WebSocket and SSH need a story). (#26)
+A client that reconnects passes the output offset its terminal is at
+(`resume`) when it subscribes again, and carries on from there without a
+snapshot if the server still has the output since
+([data-plane.md](data-plane.md#resuming)).
+
+- **TODO**: reconnecting after a network change on QUIC (connection
+  migration may keep the connection, so no resume is needed).
 - **TODO**: keepalives and idle timeouts.
 
 ## Version handshake

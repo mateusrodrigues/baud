@@ -4,8 +4,8 @@
 use std::io::{self, Cursor};
 
 use baud_proto::frame::{
-    self, Frame, FrameError, FrameType, HEADER_LEN, Header, MAX_PAYLOAD, PaneHandle, ReadError,
-    Sender, code, decode, read_frame,
+    self, FLAG_MORE, Frame, FrameError, FrameType, HEADER_LEN, Header, MAX_PAYLOAD, PaneHandle,
+    ReadError, SNAPSHOT_HEADER_LEN, Sender, SnapshotHeader, code, decode, read_frame,
 };
 use proptest::prelude::*;
 
@@ -36,6 +36,18 @@ fn samples() -> Vec<Frame> {
             offset: u64::MAX - 1,
             data: vec![0x1b; MAX_PAYLOAD],
         },
+        Frame::Snapshot {
+            pane: pane(5),
+            offset: 777,
+            more: true,
+            data: b"part one".to_vec(),
+        },
+        Frame::Snapshot {
+            pane: pane(5),
+            offset: 777,
+            more: false,
+            data: b"part two".to_vec(),
+        },
         Frame::Closed {
             pane: pane(7),
             offset: 12345,
@@ -50,7 +62,54 @@ fn samples() -> Vec<Frame> {
             acked: FrameType::Output,
             seq: 4096,
         },
+        Frame::Ack {
+            pane: pane(5),
+            acked: FrameType::Snapshot,
+            seq: 777,
+        },
     ]
+}
+
+#[test]
+fn the_more_flag_is_bit_0_of_a_snapshot_frame() {
+    let f = Frame::Snapshot {
+        pane: pane(1),
+        offset: 2,
+        more: true,
+        data: b"x".to_vec(),
+    };
+    let bytes = f.to_bytes().unwrap();
+    assert_eq!(bytes[..2], [code::SNAPSHOT, FLAG_MORE]);
+    assert_eq!(bytes, raw(code::SNAPSHOT, FLAG_MORE, 1, 2, b"x"));
+}
+
+#[test]
+fn snapshot_headers() {
+    let h = SnapshotHeader {
+        cols: 80,
+        rows: 24,
+        lines: 3,
+        scrollback: 1000,
+    };
+    let mut data = h.to_bytes().to_vec();
+    assert_eq!(data.len(), SNAPSHOT_HEADER_LEN);
+    assert_eq!(data, [80, 0, 24, 0, 3, 0, 0, 0, 0xe8, 3, 0, 0]);
+    data.extend_from_slice(b"\x1b[H");
+    assert_eq!(SnapshotHeader::parse(&data), Ok((h, &b"\x1b[H"[..])));
+    assert_eq!(
+        SnapshotHeader::parse(&data[..11]),
+        Err(FrameError::SnapshotHeader)
+    );
+    for bad in [
+        SnapshotHeader { cols: 0, ..h },
+        SnapshotHeader { rows: 0, ..h },
+        SnapshotHeader { lines: 1001, ..h },
+    ] {
+        assert_eq!(
+            SnapshotHeader::parse(&bad.to_bytes()),
+            Err(FrameError::SnapshotHeader)
+        );
+    }
 }
 
 #[test]
@@ -105,14 +164,23 @@ fn malformed_frames_are_rejected() {
         (raw(0x00, 0, 0, 0, b"x"), E::UnknownType(0x00)),
         (raw(0xff, 0, 1, 0, b"x"), E::UnknownType(0xff)),
         (
-            raw(code::SNAPSHOT, 0, 1, 0, b"x"),
-            E::ReservedType(code::SNAPSHOT),
-        ),
-        (
             raw(code::RESIZE, 0, 1, 0, b"x"),
             E::ReservedType(code::RESIZE),
         ),
         (raw(code::OUTPUT, 1, 1, 0, b"x"), E::Flags(1)),
+        (raw(code::SNAPSHOT, 2, 1, 0, b"x"), E::Flags(2)),
+        (raw(code::CLOSED, FLAG_MORE, 1, 0, b""), E::Flags(FLAG_MORE)),
+        (
+            raw(code::SNAPSHOT, 0, 0, 0, b"x"),
+            E::MissingPane(FrameType::Snapshot),
+        ),
+        (
+            raw(code::SNAPSHOT, FLAG_MORE, 1, 0, b""),
+            E::PayloadLength {
+                ty: FrameType::Snapshot,
+                len: 0,
+            },
+        ),
         (
             raw(code::OUTPUT, 0, 0, 0, b"x"),
             E::MissingPane(FrameType::Output),
@@ -222,6 +290,11 @@ fn an_oversized_length_fails_before_the_payload() {
 fn bad_type_or_flags_fail_before_the_header_is_complete() {
     assert_eq!(decode(&[0x99]), Err(FrameError::UnknownType(0x99)));
     assert_eq!(decode(&[code::OUTPUT, 4]), Err(FrameError::Flags(4)));
+    assert_eq!(
+        decode(&[code::OUTPUT, FLAG_MORE]),
+        Err(FrameError::Flags(1))
+    );
+    assert_eq!(decode(&[code::SNAPSHOT, FLAG_MORE]), Ok(None));
     assert_eq!(decode(&[code::OUTPUT, 0, 0]), Ok(None));
     assert_eq!(decode(&[]), Ok(None));
 }
@@ -263,6 +336,12 @@ fn encode_refuses_what_decode_would_reject() {
             acked: FrameType::Input,
             seq: 0,
         },
+        Frame::Snapshot {
+            pane: pane(1),
+            offset: 0,
+            more: true,
+            data: Vec::new(),
+        },
     ];
     for f in cases {
         let mut out = vec![1, 2, 3];
@@ -273,7 +352,13 @@ fn encode_refuses_what_decode_would_reject() {
 
 #[test]
 fn with_payload_checks_a_hand_made_header() {
-    let header = |ty, pane, seq, len| Header { ty, pane, seq, len };
+    let header = |ty, pane, seq, len| Header {
+        ty,
+        more: false,
+        pane,
+        seq,
+        len,
+    };
     let cases = [
         (header(FrameType::Output, None, 0, 1), vec![b'x']),
         (header(FrameType::Ack, Some(pane(1)), 0, 0), vec![]),
@@ -283,6 +368,13 @@ fn with_payload_checks_a_hand_made_header() {
             b"{}".to_vec(),
         ),
         (header(FrameType::Control, None, 7, 2), b"{}".to_vec()),
+        (
+            Header {
+                more: true,
+                ..header(FrameType::Output, Some(pane(1)), 0, 1)
+            },
+            vec![b'x'],
+        ),
     ];
     for (h, payload) in cases {
         assert!(h.with_payload(payload).is_err(), "{h:?}");
@@ -293,6 +385,7 @@ fn with_payload_checks_a_hand_made_header() {
 fn senders() {
     assert_eq!(FrameType::Control.sender(), Sender::Both);
     assert_eq!(FrameType::Output.sender(), Sender::Server);
+    assert_eq!(FrameType::Snapshot.sender(), Sender::Server);
     assert_eq!(FrameType::Closed.sender(), Sender::Server);
     assert_eq!(FrameType::Input.sender(), Sender::Client);
     assert_eq!(FrameType::Ack.sender(), Sender::Client);
@@ -313,13 +406,11 @@ fn spec_lists_every_frame_type() {
             "spec/data-plane.md lacks the row {row:?}"
         );
     }
-    for (c, name) in [(code::SNAPSHOT, "snapshot"), (code::RESIZE, "resize")] {
-        let row = format!("| `0x{c:02x}` | {name} |");
-        assert!(
-            spec.contains(&row),
-            "spec/data-plane.md lacks the row {row:?}"
-        );
-    }
+    let row = format!("| `0x{:02x}` | resize |", code::RESIZE);
+    assert!(
+        spec.contains(&row),
+        "spec/data-plane.md lacks the row {row:?}"
+    );
     assert!(spec.contains(&format!("{HEADER_LEN}-byte header")));
     assert!(spec.contains(&format!("{} MiB", frame::MAX_PAYLOAD >> 20)));
 }
@@ -342,17 +433,26 @@ fn any_frame() -> impl Strategy<Value = Frame> {
             offset,
             data
         }),
+        (any_pane(), any::<u64>(), any::<bool>(), data()).prop_map(|(pane, offset, more, data)| {
+            Frame::Snapshot {
+                pane,
+                offset,
+                more,
+                data,
+            }
+        }),
         (any_pane(), any::<u64>()).prop_map(|(pane, offset)| Frame::Closed { pane, offset }),
         (any_pane(), any::<u64>(), data()).prop_map(|(pane, offset, data)| Frame::Input {
             pane,
             offset,
             data
         }),
-        (any_pane(), any::<u64>()).prop_map(|(pane, seq)| Frame::Ack {
-            pane,
-            acked: FrameType::Output,
-            seq
-        }),
+        (
+            any_pane(),
+            prop_oneof![Just(FrameType::Output), Just(FrameType::Snapshot)],
+            any::<u64>()
+        )
+            .prop_map(|(pane, acked, seq)| Frame::Ack { pane, acked, seq }),
     ]
 }
 

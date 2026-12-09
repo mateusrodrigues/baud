@@ -11,13 +11,14 @@
 //!  └──────┴──────┴─────────────┴─────────────────────┴─────────────┴─────────┘
 //! ```
 //!
-//! Integers are little-endian. `flags` is 0. `pane` is a per-connection
+//! Integers are little-endian. `flags` is 0, except for [`FLAG_MORE`] on a
+//! snapshot frame. `pane` is a per-connection
 //! [`PaneHandle`], or 0 for frames that aren't about a pane. What `seq`
 //! means depends on the type (see [`Frame`]). `len` is the payload's length,
 //! at most [`MAX_PAYLOAD`].
 //!
 //! Decoding is strict: [`decode`] and [`Header::parse`] reject anything the
-//! spec doesn't allow (unknown or reserved types, flags, a pane where none
+//! spec doesn't allow (unknown or reserved types, stray flags, a pane where none
 //! belongs or none where one does, a `seq` that must be 0, payloads of the
 //! wrong size, control text that isn't UTF-8), so every frame that decodes
 //! encodes back to the same bytes. Both are plain functions over byte
@@ -34,6 +35,10 @@ pub const HEADER_LEN: usize = 18;
 /// control plane line, so any control message fits in one frame.
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
+/// The one flag so far, only on snapshot frames: more snapshot frames follow
+/// for the same snapshot. A snapshot's last frame doesn't have it.
+pub const FLAG_MORE: u8 = 0x01;
+
 /// Type codes. Reserved codes are for frames later issues add; until then
 /// they are rejected like unknown ones.
 pub mod code {
@@ -41,7 +46,7 @@ pub mod code {
     pub const CONTROL: u8 = 0x01;
     /// Server to client: pane output.
     pub const OUTPUT: u8 = 0x10;
-    /// Reserved: server to client, a pane snapshot (#26, #28).
+    /// Server to client: a pane snapshot, or part of one.
     pub const SNAPSHOT: u8 = 0x11;
     /// Server to client: the pane's stream ended.
     pub const CLOSED: u8 = 0x12;
@@ -92,15 +97,17 @@ pub enum Sender {
 pub enum FrameType {
     Control,
     Output,
+    Snapshot,
     Closed,
     Input,
     Ack,
 }
 
 impl FrameType {
-    pub const ALL: [FrameType; 5] = [
+    pub const ALL: [FrameType; 6] = [
         FrameType::Control,
         FrameType::Output,
+        FrameType::Snapshot,
         FrameType::Closed,
         FrameType::Input,
         FrameType::Ack,
@@ -110,6 +117,7 @@ impl FrameType {
         match self {
             FrameType::Control => code::CONTROL,
             FrameType::Output => code::OUTPUT,
+            FrameType::Snapshot => code::SNAPSHOT,
             FrameType::Closed => code::CLOSED,
             FrameType::Input => code::INPUT,
             FrameType::Ack => code::ACK,
@@ -121,10 +129,11 @@ impl FrameType {
         Ok(match code {
             code::CONTROL => FrameType::Control,
             code::OUTPUT => FrameType::Output,
+            code::SNAPSHOT => FrameType::Snapshot,
             code::CLOSED => FrameType::Closed,
             code::INPUT => FrameType::Input,
             code::ACK => FrameType::Ack,
-            code::SNAPSHOT | code::RESIZE => return Err(FrameError::ReservedType(code)),
+            code::RESIZE => return Err(FrameError::ReservedType(code)),
             _ => return Err(FrameError::UnknownType(code)),
         })
     }
@@ -134,15 +143,23 @@ impl FrameType {
     pub const fn sender(self) -> Sender {
         match self {
             FrameType::Control => Sender::Both,
-            FrameType::Output | FrameType::Closed => Sender::Server,
+            FrameType::Output | FrameType::Snapshot | FrameType::Closed => Sender::Server,
             FrameType::Input | FrameType::Ack => Sender::Client,
         }
     }
 
-    /// Whether a client acks frames of this type. Only output so far;
-    /// snapshots will be too (#26).
+    /// Whether a client acks frames of this type: output frames, and
+    /// snapshots (once, for the last frame of each).
     pub const fn is_acked(self) -> bool {
-        matches!(self, FrameType::Output)
+        matches!(self, FrameType::Output | FrameType::Snapshot)
+    }
+
+    /// The flag bits this type may carry.
+    const fn flags(self) -> u8 {
+        match self {
+            FrameType::Snapshot => FLAG_MORE,
+            _ => 0,
+        }
     }
 
     /// Whether the header names a pane.
@@ -158,7 +175,9 @@ impl FrameType {
     /// The payload lengths this type allows.
     const fn payload_len(self) -> (usize, usize) {
         match self {
-            FrameType::Control | FrameType::Output | FrameType::Input => (1, MAX_PAYLOAD),
+            FrameType::Control | FrameType::Output | FrameType::Snapshot | FrameType::Input => {
+                (1, MAX_PAYLOAD)
+            }
             FrameType::Closed => (0, 0),
             FrameType::Ack => (1, 1),
         }
@@ -170,6 +189,7 @@ impl fmt::Display for FrameType {
         f.write_str(match self {
             FrameType::Control => "control",
             FrameType::Output => "output",
+            FrameType::Snapshot => "snapshot",
             FrameType::Closed => "closed",
             FrameType::Input => "input",
             FrameType::Ack => "ack",
@@ -191,6 +211,18 @@ pub enum Frame {
         offset: u64,
         data: Vec<u8>,
     },
+    /// Server to client: part of a snapshot of the pane taken at output
+    /// offset `offset` (see [`SnapshotHeader`]). A snapshot is one or more
+    /// of these in a row, all with the same offset; every one but the last
+    /// has `more` set. The first starts with the header; the client joins
+    /// the parts' data and acks the snapshot once it has the last part. The
+    /// pane's output frames that follow start at `offset`. Not empty.
+    Snapshot {
+        pane: PaneHandle,
+        offset: u64,
+        more: bool,
+        data: Vec<u8>,
+    },
     /// Server to client: the pane's stream on this connection ended (its
     /// block closed) at output offset `offset`; the handle is retired. No
     /// payload.
@@ -204,8 +236,9 @@ pub enum Frame {
         data: Vec<u8>,
     },
     /// Client to server: the frame of type `acked` with sequence number
-    /// `seq` (an output frame's `offset`) arrived, and so did every earlier
-    /// frame of the pane. The payload is the acked type's code.
+    /// `seq` (an output frame's or a snapshot's `offset`) arrived, and so
+    /// did every earlier frame of the pane. The payload is the acked type's
+    /// code.
     Ack {
         pane: PaneHandle,
         acked: FrameType,
@@ -218,6 +251,7 @@ impl Frame {
         match self {
             Frame::Control(_) => FrameType::Control,
             Frame::Output { .. } => FrameType::Output,
+            Frame::Snapshot { .. } => FrameType::Snapshot,
             Frame::Closed { .. } => FrameType::Closed,
             Frame::Input { .. } => FrameType::Input,
             Frame::Ack { .. } => FrameType::Ack,
@@ -229,6 +263,7 @@ impl Frame {
         match self {
             Frame::Control(_) => None,
             Frame::Output { pane, .. }
+            | Frame::Snapshot { pane, .. }
             | Frame::Closed { pane, .. }
             | Frame::Input { pane, .. }
             | Frame::Ack { pane, .. } => Some(*pane),
@@ -239,6 +274,7 @@ impl Frame {
         match self {
             Frame::Control(_) => 0,
             Frame::Output { offset, .. }
+            | Frame::Snapshot { offset, .. }
             | Frame::Closed { offset, .. }
             | Frame::Input { offset, .. } => *offset,
             Frame::Ack { seq, .. } => *seq,
@@ -248,11 +284,14 @@ impl Frame {
     fn payload(&self) -> &[u8] {
         match self {
             Frame::Control(text) => text.as_bytes(),
-            Frame::Output { data, .. } | Frame::Input { data, .. } => data,
+            Frame::Output { data, .. }
+            | Frame::Snapshot { data, .. }
+            | Frame::Input { data, .. } => data,
             Frame::Closed { .. } => &[],
             Frame::Ack { acked, .. } => std::slice::from_ref(match acked {
                 FrameType::Control => &code::CONTROL,
                 FrameType::Output => &code::OUTPUT,
+                FrameType::Snapshot => &code::SNAPSHOT,
                 FrameType::Closed => &code::CLOSED,
                 FrameType::Input => &code::INPUT,
                 FrameType::Ack => &code::ACK,
@@ -274,6 +313,7 @@ impl Frame {
         let payload = self.payload();
         let header = Header {
             ty,
+            more: matches!(self, Frame::Snapshot { more: true, .. }),
             pane: self.pane(),
             seq: self.seq(),
             len: u32::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLong {
@@ -296,11 +336,73 @@ impl Frame {
     }
 }
 
+/// The length of a [`SnapshotHeader`].
+pub const SNAPSHOT_HEADER_LEN: usize = 12;
+
+/// What a snapshot starts with: the first [`SNAPSHOT_HEADER_LEN`] bytes of
+/// its first frame's data. VT bytes follow it, in that frame and the rest of
+/// the snapshot's: fed to a new terminal of `cols` by `rows` cells, they
+/// rebuild the pane's screen, `lines` lines of scrollback above it, its
+/// modes and cursor, and its parser's state at the snapshot's offset. See
+/// `spec/data-plane.md`.
+///
+/// ```text
+///  0          2          4               8               12
+///  ┌──────────┬──────────┬───────────────┬───────────────┬──────────┐
+///  │ cols u16 │ rows u16 │ lines u32     │ scrollback u32│ VT bytes │
+///  └──────────┴──────────┴───────────────┴───────────────┴──────────┘
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    /// The pane's size in cells. Neither is 0.
+    pub cols: u16,
+    pub rows: u16,
+    /// Lines of scrollback the VT bytes rebuild above the screen: the
+    /// newest `lines` of the pane's.
+    pub lines: u32,
+    /// Lines of scrollback the pane held at the snapshot's offset, `lines`
+    /// of them included. The rest (numbered `0..scrollback - lines`, oldest
+    /// first) can be read with `block.scrollback`.
+    pub scrollback: u32,
+}
+
+impl SnapshotHeader {
+    pub fn to_bytes(&self) -> [u8; SNAPSHOT_HEADER_LEN] {
+        let mut b = [0u8; SNAPSHOT_HEADER_LEN];
+        b[0..2].copy_from_slice(&self.cols.to_le_bytes());
+        b[2..4].copy_from_slice(&self.rows.to_le_bytes());
+        b[4..8].copy_from_slice(&self.lines.to_le_bytes());
+        b[8..12].copy_from_slice(&self.scrollback.to_le_bytes());
+        b
+    }
+
+    /// Reads the header at the start of a snapshot's data and returns it
+    /// with the VT bytes after it. Fails if the data is too short, a size is
+    /// 0, or `lines` is more than `scrollback`.
+    pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), FrameError> {
+        let Some((b, rest)) = data.split_first_chunk::<SNAPSHOT_HEADER_LEN>() else {
+            return Err(FrameError::SnapshotHeader);
+        };
+        let header = SnapshotHeader {
+            cols: u16::from_le_bytes([b[0], b[1]]),
+            rows: u16::from_le_bytes([b[2], b[3]]),
+            lines: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            scrollback: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        };
+        if header.cols == 0 || header.rows == 0 || header.lines > header.scrollback {
+            return Err(FrameError::SnapshotHeader);
+        }
+        Ok((header, rest))
+    }
+}
+
 /// A frame header, checked on its own so a reader can reject a frame before
 /// reading its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub ty: FrameType,
+    /// [`FLAG_MORE`]: only on a snapshot frame.
+    pub more: bool,
     pub pane: Option<PaneHandle>,
     pub seq: u64,
     /// The payload's length.
@@ -311,9 +413,7 @@ impl Header {
     /// Reads and checks a header: everything but the payload's contents.
     pub fn parse(bytes: &[u8; HEADER_LEN]) -> Result<Self, FrameError> {
         let ty = FrameType::from_code(bytes[0])?;
-        if bytes[1] != 0 {
-            return Err(FrameError::Flags(bytes[1]));
-        }
+        check_flags(ty, bytes[1])?;
         let pane = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
         let seq = u64::from_le_bytes([
             bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
@@ -321,6 +421,7 @@ impl Header {
         let len = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
         let header = Header {
             ty,
+            more: bytes[1] & FLAG_MORE != 0,
             pane: PaneHandle::new(pane),
             seq,
             len,
@@ -331,6 +432,9 @@ impl Header {
 
     fn check(&self) -> Result<(), FrameError> {
         let ty = self.ty;
+        if self.more {
+            check_flags(ty, FLAG_MORE)?;
+        }
         if ty.has_pane() && self.pane.is_none() {
             return Err(FrameError::MissingPane(ty));
         }
@@ -356,6 +460,7 @@ impl Header {
     pub fn to_bytes(&self) -> [u8; HEADER_LEN] {
         let mut b = [0u8; HEADER_LEN];
         b[0] = self.ty.code();
+        b[1] = if self.more { FLAG_MORE } else { 0 };
         b[2..6].copy_from_slice(&self.pane.map_or(0, PaneHandle::get).to_le_bytes());
         b[6..14].copy_from_slice(&self.seq.to_le_bytes());
         b[14..18].copy_from_slice(&self.len.to_le_bytes());
@@ -382,6 +487,12 @@ impl Header {
                 offset: self.seq,
                 data: payload,
             },
+            FrameType::Snapshot => Frame::Snapshot {
+                pane: pane(),
+                offset: self.seq,
+                more: self.more,
+                data: payload,
+            },
             FrameType::Closed => Frame::Closed {
                 pane: pane(),
                 offset: self.seq,
@@ -398,6 +509,14 @@ impl Header {
             },
         })
     }
+}
+
+/// Checks that a frame of type `ty` may carry `flags`.
+const fn check_flags(ty: FrameType, flags: u8) -> Result<(), FrameError> {
+    if flags & !ty.flags() != 0 {
+        return Err(FrameError::Flags(flags));
+    }
+    Ok(())
 }
 
 /// Checks what the header can't: control text and the acked type.
@@ -418,7 +537,7 @@ fn check_payload(ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
                 return Err(FrameError::Acked(payload[0]));
             }
         }
-        FrameType::Output | FrameType::Closed | FrameType::Input => {}
+        FrameType::Output | FrameType::Snapshot | FrameType::Closed | FrameType::Input => {}
     }
     Ok(())
 }
@@ -430,12 +549,10 @@ pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
     let Some(header) = buf.first_chunk::<HEADER_LEN>() else {
         // Reject a bad type or flags byte as soon as it is in.
         if let Some(&ty) = buf.first() {
-            FrameType::from_code(ty)?;
-        }
-        if let Some(&flags) = buf.get(1)
-            && flags != 0
-        {
-            return Err(FrameError::Flags(flags));
+            let ty = FrameType::from_code(ty)?;
+            if let Some(&flags) = buf.get(1) {
+                check_flags(ty, flags)?;
+            }
         }
         return Ok(None);
     };
@@ -506,7 +623,7 @@ pub enum FrameError {
     UnknownType(u8),
     /// A type code reserved for a later version.
     ReservedType(u8),
-    /// The flags byte isn't 0.
+    /// The flags byte has a bit this frame type may not carry.
     Flags(u8),
     /// The type is about a pane, but `pane` is 0.
     MissingPane(FrameType),
@@ -524,6 +641,8 @@ pub enum FrameError {
     Newline,
     /// An ack names a type code that isn't acked.
     Acked(u8),
+    /// A snapshot doesn't start with a valid [`SnapshotHeader`].
+    SnapshotHeader,
 }
 
 impl fmt::Display for FrameError {
@@ -531,7 +650,7 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::UnknownType(c) => write!(f, "unknown frame type 0x{c:02x}"),
             FrameError::ReservedType(c) => write!(f, "frame type 0x{c:02x} is reserved"),
-            FrameError::Flags(b) => write!(f, "frame flags must be 0, not 0x{b:02x}"),
+            FrameError::Flags(b) => write!(f, "frame flags 0x{b:02x} not allowed here"),
             FrameError::MissingPane(t) => write!(f, "{t} frame without a pane"),
             FrameError::UnexpectedPane(t) => write!(f, "{t} frame with a pane"),
             FrameError::UnexpectedSeq(t) => write!(f, "{t} frame with a nonzero seq"),
@@ -552,6 +671,7 @@ impl fmt::Display for FrameError {
             FrameError::NotUtf8 => f.write_str("control frame payload isn't UTF-8"),
             FrameError::Newline => f.write_str("control frame payload has a newline"),
             FrameError::Acked(c) => write!(f, "ack of frame type 0x{c:02x}, which isn't acked"),
+            FrameError::SnapshotHeader => f.write_str("snapshot without a valid header"),
         }
     }
 }

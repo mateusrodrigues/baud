@@ -8,7 +8,7 @@
       "type": "string"
     },
     "offset": {
-      "description": "The output offset the stream starts at: the first output frame's\n`seq`, unless the server had to drop output since.",
+      "description": "The output offset the stream starts at: the snapshot's `seq`, and\nthe first output frame's (unless the server had to drop output\nsince). When resuming, the offset asked for.",
       "type": "integer",
       "format": "uint64",
       "maximum": 18446744073709551615,
@@ -20,12 +20,17 @@
       "format": "uint32",
       "maximum": 4294967295,
       "minimum": 1
+    },
+    "snapshot": {
+      "description": "Whether a snapshot comes first. False only when the stream resumes\nfrom the `resume` offset.",
+      "type": "boolean"
     }
   },
   "additionalProperties": false,
   "required": [
     "block",
     "pane",
-    "offset"
+    "offset",
+    "snapshot"
   ]
 }
