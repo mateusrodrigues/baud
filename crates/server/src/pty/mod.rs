@@ -379,7 +379,13 @@ impl Pty {
             }
         }
         self.child.kill()?;
-        self.wait()
+        // The child may be stuck exiting until its output is read (macOS),
+        // and the reader waiting for room the caller would make once this
+        // returns.
+        self.shared.set_uncapped(true);
+        let status = self.wait();
+        self.shared.set_uncapped(false);
+        status
     }
 }
 
