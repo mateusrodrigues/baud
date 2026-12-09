@@ -33,7 +33,7 @@ Options:
   --check                  With fmt: check formatting without changing files
   --features <FEATURES>    With build, test, lint and ci: features to enable,
                            passed to cargo as is (e.g. baud-server/ghostty);
-                           not to the extra gates
+                           not to the extra gates. Repeatable, as in cargo
   -h, --help               Print this help
 
 Packages a target names that aren't in the workspace yet are skipped, with a
@@ -132,8 +132,8 @@ struct Args {
     cmd: Cmd,
     target: Target,
     check: bool,
-    /// `--features`, passed to cargo as is.
-    features: Option<String>,
+    /// Each `--features`, in order, passed to cargo as is.
+    features: Vec<String>,
 }
 
 /// `Ok(None)` means help was asked for.
@@ -141,18 +141,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     let mut cmd = None;
     let mut target = None;
     let mut check = false;
-    let mut features = None;
+    let mut features = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" if cmd.is_none() || arg.starts_with('-') => return Ok(None),
             "--check" => check = true,
-            "--features" => {
-                let value = args.next().ok_or("`--features` needs a value")?;
-                features = Some(value);
-            }
+            "--features" => features.push(feature_value(args.next())?),
             a if a.starts_with("--features=") => {
-                features = Some(a["--features=".len()..].to_string());
+                features.push(feature_value(Some(a["--features=".len()..].to_string()))?);
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             a if cmd.is_none() => {
@@ -168,13 +165,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
     if check && cmd != Cmd::Fmt {
         return Err("`--check` only applies to `fmt`".into());
     }
-    if let Some(f) = &features {
-        if cmd == Cmd::Fmt {
-            return Err("`--features` doesn't apply to `fmt`".into());
-        }
-        if f.is_empty() || f.starts_with('-') {
-            return Err(format!("`--features` needs a value, got `{f}`"));
-        }
+    if !features.is_empty() && cmd == Cmd::Fmt {
+        return Err("`--features` doesn't apply to `fmt`".into());
     }
     Ok(Some(Args {
         cmd,
@@ -182,6 +174,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
         check,
         features,
     }))
+}
+
+/// Checks one `--features` value: present, not empty, not another option.
+fn feature_value(value: Option<String>) -> Result<String, String> {
+    match value {
+        Some(f) if !f.is_empty() && !f.starts_with('-') => Ok(f),
+        Some(f) => Err(format!("`--features` needs a value, got `{f}`")),
+        None => Err("`--features` needs a value".into()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -230,8 +231,8 @@ struct Workspace {
     cargo: OsString,
     root: PathBuf,
     members: Vec<String>,
-    /// Passed as `--features` to every `cargo_on` command but `fmt`.
-    features: Option<String>,
+    /// Each passed as `--features` to every `cargo_on` command but `fmt`.
+    features: Vec<String>,
 }
 
 impl Workspace {
@@ -271,7 +272,7 @@ impl Workspace {
             cargo,
             root,
             members,
-            features: None,
+            features: Vec::new(),
         })
     }
 
@@ -318,8 +319,10 @@ impl Workspace {
                 return Ok(());
             }
         }
-        if let Some(f) = self.features.as_deref().filter(|_| sub != "fmt") {
-            args.extend(["--features", f]);
+        if sub != "fmt" {
+            for f in &self.features {
+                args.extend(["--features", f]);
+            }
         }
         args.extend(rest);
         self.cargo(&args)
@@ -388,7 +391,7 @@ mod tests {
                 cmd: Cmd::Lint,
                 target: Target::All,
                 check: false,
-                features: None,
+                features: Vec::new(),
             }))
         );
     }
@@ -399,7 +402,7 @@ mod tests {
             cmd: Cmd::Fmt,
             target: Target::Netsim,
             check: true,
-            features: None,
+            features: Vec::new(),
         }));
         assert_eq!(parse(&["fmt", "netsim", "--check"]), want);
         assert_eq!(parse(&["fmt", "--check", "netsim"]), want);
@@ -411,7 +414,7 @@ mod tests {
             cmd: Cmd::Ci,
             target: Target::Server,
             check: false,
-            features: Some("baud-server/ghostty".into()),
+            features: vec!["baud-server/ghostty".into()],
         }));
         assert_eq!(
             parse(&["ci", "server", "--features", "baud-server/ghostty"]),
@@ -424,10 +427,20 @@ mod tests {
     }
 
     #[test]
+    fn keeps_every_features_flag_in_order() {
+        let args = parse(&["test", "--features", "a", "--features=b c"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.features, ["a", "b c"]);
+    }
+
+    #[test]
     fn rejects_bad_features() {
         assert!(parse(&["ci", "server", "--features"]).is_err());
         assert!(parse(&["ci", "server", "--features", "--check"]).is_err());
         assert!(parse(&["ci", "server", "--features="]).is_err());
+        assert!(parse(&["ci", "server", "--features=", "--features", "a"]).is_err());
+        assert!(parse(&["ci", "server", "--features", "a", "--features="]).is_err());
         assert!(parse(&["fmt", "--features", "x"]).is_err());
     }
 
