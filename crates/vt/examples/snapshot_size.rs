@@ -311,14 +311,18 @@ fn report<T: Terminal>(backend: &str, replays: &[(String, Size, Vec<u8>)]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--replay FILE COLSxROWS`, repeated; anything else is an error.
     let replays: Vec<(String, Size, Vec<u8>)> = args
-        .windows(3)
-        .filter(|w| w[0] == "--replay")
-        .map(|w| {
-            let (c, r) = w[2].split_once('x').expect("size is COLSxROWS");
+        .chunks(3)
+        .map(|a| {
+            let [flag, path, size] = a else {
+                panic!("expected `--replay FILE COLSxROWS`, got {a:?}");
+            };
+            assert_eq!(flag, "--replay", "unexpected argument {flag:?}");
+            let (c, r) = size.split_once('x').expect("size is COLSxROWS");
             let size = Size::new(c.parse().unwrap(), r.parse().unwrap());
-            let input = std::fs::read(&w[1]).unwrap_or_else(|e| panic!("{}: {e}", w[1]));
-            let name = std::path::Path::new(&w[1]).file_name().unwrap();
+            let input = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let name = std::path::Path::new(path).file_name().unwrap();
             (name.to_string_lossy().into_owned(), size, input)
         })
         .collect();
