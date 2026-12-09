@@ -1684,12 +1684,15 @@ fn output_past_the_window_waits_for_acks() {
     let mut c = FrameClient::hello(&dirs.socket());
     let (pane, _) = flood_after_subscribe(&mut c);
 
+    // If `yes` outruns the writer, the backlog can pass its cap before the
+    // first window is sent, and a snapshot-on-lag comes among these frames
+    // (the window had room when it was asked for). Only output counts here.
     let unacked = c.read_unacked(pane);
-    assert!(
-        unacked.iter().all(|f| f.frame_type() == FrameType::Output),
-        "nothing is acked, so the window never had room for a snapshot"
-    );
-    let bytes: usize = unacked.iter().map(wire_len).sum();
+    let bytes: usize = unacked
+        .iter()
+        .filter(|f| f.frame_type() == FrameType::Output)
+        .map(wire_len)
+        .sum();
     // The window starts at 32 KiB and may double once, on the snapshot's
     // ack; the last frame can carry 4 KiB of output (plus its header) past
     // it.
@@ -1713,18 +1716,22 @@ fn wire_len(f: &Frame) -> usize {
 }
 
 impl FrameClient {
-    /// Acks the last of `frames` (all output), which covers the rest, and
-    /// returns the offset after them.
+    /// Acks the last of `frames` (output, or the last frame of a snapshot),
+    /// which covers the rest, and returns the offset after them.
     fn ack_all(&mut self, pane: PaneHandle, frames: &[Frame]) -> u64 {
-        let Some(Frame::Output { offset, data, .. }) = frames.last() else {
-            panic!("no output to ack")
+        let (acked, seq, end) = match frames.last() {
+            Some(Frame::Output { offset, data, .. }) => {
+                (FrameType::Output, *offset, offset + data.len() as u64)
+            }
+            Some(Frame::Snapshot {
+                offset,
+                more: false,
+                ..
+            }) => (FrameType::Snapshot, *offset, *offset),
+            other => panic!("nothing to ack at the end: {other:?}"),
         };
-        self.send(&Frame::Ack {
-            pane,
-            acked: FrameType::Output,
-            seq: *offset,
-        });
-        offset + data.len() as u64
+        self.send(&Frame::Ack { pane, acked, seq });
+        end
     }
 }
 

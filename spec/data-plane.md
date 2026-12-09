@@ -120,7 +120,9 @@ When a block closes while a client lags behind it, the server takes that
 client's snapshot right away, before the pane's terminal goes, so the client
 still sees how the pane ended. Its `closed` frame follows the snapshot, at
 the snapshot's offset (which can be past the last output the server
-forwarded, if the program printed while it was being stopped).
+forwarded, if the program printed while it was being stopped). A snapshot
+still on its way when the block closes (the attach snapshot, say) is sent
+whole first; the client acks it before the one taken at the close comes.
 
 ## Single-stream framing
 

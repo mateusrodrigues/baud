@@ -395,8 +395,10 @@ struct PaneOut {
     /// Output may be sent. False until the subscribe response is queued, so
     /// the client learns the handle before it sees a frame for it.
     started: bool,
-    /// A snapshot to send before the output in `chunks`.
-    snapshot: Option<SnapshotOut>,
+    /// Snapshots to send, in order, before the output in `chunks`. One at
+    /// most, but for a block that closes while one is on its way: the
+    /// snapshot-on-lag asked for at the close follows it.
+    snapshots: VecDeque<SnapshotOut>,
     chunks: VecDeque<Chunk>,
     /// Bytes in `chunks` not yet sent.
     queued: usize,
@@ -752,7 +754,7 @@ impl Outbox {
     /// bytes), to go before its output.
     fn set_snapshot(&self, pane: PaneHandle, offset: u64, data: Vec<u8>) {
         if let Some(p) = self.lock().panes.get_mut(&pane) {
-            p.snapshot = Some(SnapshotOut {
+            p.snapshots.push_back(SnapshotOut {
                 offset,
                 data,
                 sent: 0,
@@ -783,7 +785,8 @@ impl Outbox {
         if let Some(end) = &mut p.closed_at {
             *end = (*end).max(offset);
         }
-        p.snapshot = Some(SnapshotOut {
+        // Behind any snapshot still on its way, which may be partly sent.
+        p.snapshots.push_back(SnapshotOut {
             offset,
             data,
             sent: 0,
@@ -944,7 +947,7 @@ impl OutState {
             .collect();
         for pane in order {
             let p = self.panes.get_mut(&pane).expect("listed");
-            if let Some(snap) = &p.snapshot {
+            if let Some(snap) = p.snapshots.front() {
                 // A snapshot waits for room, then goes out whole: it is
                 // acked only once its last frame is in.
                 if snap.sent == 0 {
@@ -997,7 +1000,7 @@ impl OutState {
 /// of it. The snapshot is in flight (one entry, acked once) from its last
 /// frame on.
 fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut, now: Instant) -> Vec<u8> {
-    let snap = p.snapshot.as_mut().expect("has a snapshot");
+    let snap = p.snapshots.front_mut().expect("has a snapshot");
     let rest = &snap.data[snap.sent..];
     let take = rest.len().min(MAX_OUTPUT_FRAME);
     let more = take < rest.len();
@@ -1015,7 +1018,7 @@ fn snapshot_frame(pane: PaneHandle, p: &mut PaneOut, now: Instant) -> Vec<u8> {
     snap.wire_len += frame.len();
     if !more {
         let (offset, wire_len) = (snap.offset, snap.wire_len);
-        p.snapshot = None;
+        p.snapshots.pop_front();
         p.flow.sent(FrameType::Snapshot, offset, wire_len, now);
     }
     frame
@@ -1388,6 +1391,44 @@ mod tests {
             .unwrap();
         assert!(outbox.ack(pane(1), FrameType::Output, first).is_ok());
         assert_eq!(try_next(&outbox), Some(snapshot_of(1, end, b"last screen")));
+        assert_eq!(
+            try_next(&outbox),
+            Some(Frame::Closed {
+                pane: pane(1),
+                offset: end
+            })
+        );
+    }
+
+    #[test]
+    fn a_snapshot_asked_at_the_close_waits_for_one_half_sent() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        let asked = Asked::default();
+        outbox.add_pane(pane(1), Some(asked.snapshotter()));
+        let big: Vec<u8> = (0..MAX_OUTPUT_FRAME + 10).map(|i| i as u8).collect();
+        tap.attach(&outbox, pane(1), None, || big.clone()).unwrap();
+        outbox.start_pane(pane(1));
+        let Some(Frame::Snapshot { more: true, .. }) = try_next(&outbox) else {
+            panic!("expected the attach snapshot's first frame")
+        };
+        // The pane lags, then closes, with the attach snapshot half sent:
+        // the snapshot asked for at the close queues behind it.
+        let end = MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.output(vec![0; end as usize]);
+        tap.close();
+        tap.lag_snapshot(asked.take().remove(0), end, || b"last".to_vec());
+        assert!(matches!(
+            try_next(&outbox),
+            Some(Frame::Snapshot { offset: 0, more: false, data, .. }) if data.len() == 10
+        ));
+        // The new one waits for room, the attach snapshot filling the window.
+        assert_eq!(try_next(&outbox), None);
+        assert!(matches!(
+            outbox.ack(pane(1), FrameType::Snapshot, 0),
+            Ok(Some(_))
+        ));
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, end, b"last")));
         assert_eq!(
             try_next(&outbox),
             Some(Frame::Closed {
