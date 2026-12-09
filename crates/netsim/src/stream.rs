@@ -103,8 +103,9 @@ impl StreamShaper {
         };
         let queue = Duration::from_secs_f64(self.link.queue_ms / 1000.0);
         let segment = Duration::from_secs_f64(SEGMENT as f64 / rate);
-        (self.free_at + segment)
-            .checked_sub(queue)
+        // Never past `free_at`: an empty buffer takes a segment.
+        self.free_at
+            .checked_sub(queue.saturating_sub(segment))
             .unwrap_or(self.free_at)
     }
 
@@ -193,14 +194,15 @@ pub async fn spawn_stream_proxy(
 }
 
 /// Carries `from`'s bytes to `to` through `shaper`, until `from` ends; then
-/// ends `to`'s writing half once everything read has arrived.
+/// ends `to`'s writing half once everything read has arrived. Reading and
+/// delivering run in this one task, so aborting it stops both.
 async fn pump(
     mut from: impl AsyncReadExt + Unpin,
-    mut to: impl AsyncWriteExt + Unpin + Send + 'static,
+    mut to: impl AsyncWriteExt + Unpin,
     mut shaper: StreamShaper,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-    let deliver = tokio::spawn(async move {
+    let deliver = async move {
         while let Some((at, data)) = rx.recv().await {
             tokio::time::sleep_until(at).await;
             if to.write_all(&data).await.is_err() {
@@ -208,43 +210,45 @@ async fn pump(
             }
         }
         let _ = to.shutdown().await;
-    });
-    let mut buf = vec![0u8; READ_MAX];
-    loop {
-        let room = shaper.room(Instant::now());
-        if room == 0 {
-            tokio::time::sleep_until(shaper.room_at()).await;
-            continue;
-        }
-        let n = match from.read(&mut buf[..room]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        // Segments due at the same time (a link with no rate cap or jitter)
-        // go as one write, so a fast link costs the proxy little.
-        let now = Instant::now();
-        let mut run: Option<(Instant, Vec<u8>)> = None;
-        for segment in buf[..n].chunks(SEGMENT) {
-            let at = shaper.admit(segment.len(), now);
-            match &mut run {
-                Some((due, data)) if *due == at => data.extend_from_slice(segment),
-                _ => {
-                    if let Some(done) = run.replace((at, segment.to_vec()))
-                        && tx.send(done).is_err()
-                    {
-                        return;
+    };
+    let read = async move {
+        let mut buf = vec![0u8; READ_MAX];
+        loop {
+            let room = shaper.room(Instant::now());
+            if room == 0 {
+                tokio::time::sleep_until(shaper.room_at()).await;
+                continue;
+            }
+            let n = match from.read(&mut buf[..room]).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            // Segments due at the same time (a link with no rate cap or
+            // jitter) go as one write, so a fast link costs the proxy little.
+            let now = Instant::now();
+            let mut run: Option<(Instant, Vec<u8>)> = None;
+            for segment in buf[..n].chunks(SEGMENT) {
+                let at = shaper.admit(segment.len(), now);
+                match &mut run {
+                    Some((due, data)) if *due == at => data.extend_from_slice(segment),
+                    _ => {
+                        if let Some(done) = run.replace((at, segment.to_vec()))
+                            && tx.send(done).is_err()
+                        {
+                            return;
+                        }
                     }
                 }
             }
+            if let Some(done) = run
+                && tx.send(done).is_err()
+            {
+                return;
+            }
         }
-        if let Some(done) = run
-            && tx.send(done).is_err()
-        {
-            return;
-        }
-    }
-    drop(tx);
-    let _ = deliver.await;
+        // Dropping `tx` here lets `deliver` finish what is queued.
+    };
+    tokio::join!(read, deliver);
 }
 
 #[cfg(test)]
@@ -299,6 +303,17 @@ mod tests {
         );
         let again = s.room_at();
         assert!(s.room(again) >= SEGMENT, "room at {again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_buffer_shorter_than_a_segment_takes_one_as_soon_as_it_empties() {
+        let (mut s, _) = shaper(link(0.0, 0.0, 1.0, 0.0), 200);
+        let now = Instant::now();
+        assert_eq!(s.room(now), SEGMENT);
+        s.admit(SEGMENT, now);
+        assert_eq!(s.room(now), 0);
+        assert_eq!(s.room_at(), s.free_at, "not a segment later");
+        assert_eq!(s.room(s.room_at()), SEGMENT);
     }
 
     #[tokio::test]

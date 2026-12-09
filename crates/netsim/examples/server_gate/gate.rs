@@ -110,7 +110,7 @@ impl Gate {
         let (i50, f50) = (ms(pct(&idle.echo, 0.5)), ms(pct(&flood.echo, 0.5)));
         let limit = FLOOD_ECHO_LIMIT.as_secs_f64() * 1000.0;
         check(
-            f50 - i50 <= limit,
+            i50.is_finite() && f50.is_finite() && f50 - i50 <= limit,
             format!(
                 "3g typing under flood: echo p50 {f50:.0} ms vs idle {i50:.0} ms (limit +{limit:.0} ms)"
             ),
@@ -180,6 +180,7 @@ impl Gate {
         if flood {
             c.input(s, b"\n")?;
             thread::sleep(Duration::from_millis(300));
+            c.flooding(s, 1)?;
         }
         let sent = c.type_keys(e)?;
         thread::sleep(GRACE);
@@ -200,6 +201,7 @@ impl Gate {
         for n in 1..=ROUNDS {
             c.input(s, b"\n")?;
             thread::sleep(FLOOD_FOR);
+            c.flooding(s, n)?;
             let pressed = Instant::now();
             c.input(s, b"\x03")?;
             let shown = loop {
@@ -237,6 +239,7 @@ impl Gate {
         a.wait(sa, "the first prompt", |v| v.prompts.contains_key(&0))?;
         a.input(sa, b"\n")?;
         thread::sleep(Duration::from_millis(300));
+        a.flooding(sa, 1)?;
         let (sent_a, sent_b) = thread::scope(|scope| {
             let ta = scope.spawn(|| a.type_keys(ea));
             let tb = scope.spawn(|| b.type_keys(eb));
@@ -255,12 +258,18 @@ impl Gate {
     fn shell_pane(&self) -> Vec<String> {
         // A trap (not an ignore) on SIGINT: the loop goes on, and the
         // flood, which gets the default action back on exec, dies.
+        // The flood's path and rate go in as $1 and $2, unquoted nowhere.
         let script = format!(
-            "trap : INT; n=0; while :; do printf 'PROMPT%d.\\n' \"$n\"; read x; '{}' {FLOOD_CHILD} {}; n=$((n + 1)); done",
-            self.exe.display(),
-            self.flood_rate
+            "trap : INT; n=0; while :; do printf 'PROMPT%d.\\n' \"$n\"; read x; \"$1\" {FLOOD_CHILD} \"$2\"; n=$((n + 1)); done"
         );
-        vec!["sh".into(), "-c".into(), script]
+        vec![
+            "sh".into(),
+            "-c".into(),
+            script,
+            "sh".into(),
+            self.exe.to_string_lossy().into_owned(),
+            self.flood_rate.to_string(),
+        ]
     }
 
     fn proxy(&self, server: &Server, p: Profile, seed: u64) -> Result<StreamProxy> {
@@ -577,6 +586,16 @@ impl Client {
                 bail!("timed out waiting for {what}");
             }
             thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    /// Fails unless the shell pane `pane` is flooding, waiting for Ctrl-C
+    /// before prompt `next`: if the flood didn't start, the prompt is
+    /// already there, and the run would measure an idle pane.
+    fn flooding(&self, pane: PaneHandle, next: u64) -> Result<()> {
+        if self.view(pane, |v| v.prompts.contains_key(&next)) {
+            bail!("the shell pane's flood didn't start (prompt {next} came without Ctrl-C)");
         }
         Ok(())
     }
