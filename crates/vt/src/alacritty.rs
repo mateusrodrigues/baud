@@ -4,17 +4,35 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use std::io::Write as _;
+use std::time::Duration;
+
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell as GridCell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Timeout};
 
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal,
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
     clamp_range, clamp_size,
 };
+
+/// Turns off synchronized updates (mode 2026) in the parser. With them on,
+/// it holds output back while a program draws a frame, for up to 150 ms,
+/// and applies it later; a server terminal draws nothing, and a snapshot
+/// taken meanwhile would miss output it has already counted.
+#[derive(Default)]
+struct NoSync;
+
+impl Timeout for NoSync {
+    fn set_timeout(&mut self, _: Duration) {}
+    fn clear_timeout(&mut self) {}
+    fn pending_timeout(&self) -> bool {
+        false
+    }
+}
 
 /// Collects engine events; replies are drained after each chunk so they keep
 /// their place in the stream relative to OSC handler calls.
@@ -48,7 +66,7 @@ impl Dimensions for Dims {
 /// [`Terminal`] on `alacritty_terminal`.
 pub struct AlacrittyTerminal {
     term: Term<Listener>,
-    parser: Processor,
+    parser: Processor<NoSync>,
     listener: Listener,
     tap: OscTap,
     osc_handler: Option<OscHandler>,
@@ -91,6 +109,123 @@ impl AlacrittyTerminal {
         Row {
             cells,
             wrapped: line[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
+        }
+    }
+
+    /// The grid line for scrollback line `i` (0 the oldest) or, past the
+    /// scrollback, screen line `i - scrollback_len`.
+    fn line(&self, i: usize) -> Line {
+        Line(i as i32 - self.scrollback_len() as i32)
+    }
+
+    /// Writes lines `range` (numbered as for [`line`](Self::line)): text and
+    /// styles, CR LF after every line that doesn't soft-wrap unless
+    /// `last_crlf` is false for the last one. Leaves the pen in `pen`.
+    fn write_lines(&self, out: &mut Vec<u8>, range: Range<usize>, last_crlf: bool, pen: &mut Pen) {
+        let cols = self.term.grid().columns();
+        let end = range.end;
+        for i in range {
+            let line = &self.term.grid()[self.line(i)];
+            let wrapped = line[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            // A line that wraps is written to its end, so the next character
+            // wraps; others stop at their last cell that isn't a default
+            // blank.
+            let len = if wrapped {
+                cols
+            } else {
+                (0..cols)
+                    .rev()
+                    .find(|&x| !is_blank(&line[Column(x)]))
+                    .map_or(0, |x| x + 1)
+            };
+            for x in 0..len {
+                let cell = &line[Column(x)];
+                // The terminal places a wide character's spacers itself: the
+                // trailing half after it, and the leading one at the end of
+                // a line whose next wide character didn't fit.
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                pen.set(out, cell);
+                write_cell(out, cell);
+            }
+            if !wrapped && (i + 1 < end || last_crlf) {
+                // A line feed at the bottom scrolls in a line erased in the
+                // current background color: make that the default one.
+                pen.reset(out);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+
+    /// The modes that differ from a new terminal's, other than the
+    /// alternate screen, as the sequences that set them.
+    fn write_modes(&self, out: &mut Vec<u8>) {
+        let mode = *self.term.mode();
+        let default = TermMode::default();
+        let private: &[(TermMode, u16)] = &[
+            (TermMode::APP_CURSOR, 1),
+            (TermMode::LINE_WRAP, 7),
+            (TermMode::SHOW_CURSOR, 25),
+            (TermMode::MOUSE_REPORT_CLICK, 1000),
+            (TermMode::MOUSE_DRAG, 1002),
+            (TermMode::MOUSE_MOTION, 1003),
+            (TermMode::FOCUS_IN_OUT, 1004),
+            (TermMode::UTF8_MOUSE, 1005),
+            (TermMode::SGR_MOUSE, 1006),
+            (TermMode::ALTERNATE_SCROLL, 1007),
+            (TermMode::URGENCY_HINTS, 1042),
+            (TermMode::BRACKETED_PASTE, 2004),
+        ];
+        for &(flag, n) in private {
+            if mode.contains(flag) != default.contains(flag) {
+                let set = if mode.contains(flag) { 'h' } else { 'l' };
+                let _ = write!(out, "\x1b[?{n}{set}");
+            }
+        }
+        for (flag, n) in [(TermMode::INSERT, 4), (TermMode::LINE_FEED_NEW_LINE, 20)] {
+            if mode.contains(flag) {
+                let _ = write!(out, "\x1b[{n}h");
+            }
+        }
+        if mode.contains(TermMode::APP_KEYPAD) {
+            out.extend_from_slice(b"\x1b=");
+        }
+        let kitty = (mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
+            / TermMode::DISAMBIGUATE_ESC_CODES.bits();
+        if kitty != 0 {
+            let _ = write!(out, "\x1b[={kitty};1u");
+        }
+        let style = self.term.cursor_style();
+        if style != CursorStyle::default() {
+            use alacritty_terminal::vte::ansi::CursorShape;
+            let n = match (style.shape, style.blinking) {
+                (CursorShape::Underline, true) => 3,
+                (CursorShape::Underline, false) => 4,
+                (CursorShape::Beam, true) => 5,
+                (CursorShape::Beam, false) => 6,
+                (_, true) => 1,
+                (_, false) => 2,
+            };
+            let _ = write!(out, "\x1b[{n} q");
+        }
+    }
+
+    /// Moves the cursor where it is, with a pending wrap if it has one.
+    fn write_cursor(&self, out: &mut Vec<u8>, pen: &mut Pen) {
+        let cursor = &self.term.grid().cursor;
+        let row = cursor.point.line.0.max(0) + 1;
+        let col = cursor.point.column.0 + 1;
+        let _ = write!(out, "\x1b[{row};{col}H");
+        if cursor.input_needs_wrap {
+            // Only printing in the last column sets a pending wrap, and CUP
+            // clears it: print that cell again over itself.
+            let cell = &self.term.grid()[cursor.point];
+            pen.set(out, cell);
+            write_cell(out, cell);
         }
     }
 
@@ -190,11 +325,194 @@ impl Terminal for AlacrittyTerminal {
             .collect()
     }
 
+    fn replay(&self, scrollback: usize) -> Replay {
+        let len = self.scrollback_len();
+        let lines = scrollback.min(len);
+        let rows = self.term.grid().screen_lines();
+        let mut out = Vec::new();
+        let mut pen = Pen::default();
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            // Before the content, so it lands on the alternate screen.
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        self.write_lines(&mut out, len - lines..len + rows, false, &mut pen);
+        self.write_modes(&mut out);
+        self.write_cursor(&mut out, &mut pen);
+        // The style and hyperlink new text gets.
+        pen.set(&mut out, &self.term.grid().cursor.template);
+        out.extend_from_slice(self.tap.pending());
+        Replay {
+            size: self.size,
+            scrollback_lines: lines,
+            scrollback_len: len,
+            bytes: out,
+        }
+    }
+
+    fn scrollback_vt(&self, range: Range<usize>) -> Vec<u8> {
+        let range = clamp_range(range, self.scrollback_len());
+        let mut out = Vec::new();
+        let mut pen = Pen::default();
+        self.write_lines(&mut out, range, true, &mut pen);
+        pen.reset(&mut out);
+        out
+    }
+
     fn set_osc_handler(&mut self, handler: OscHandler) {
         self.osc_handler = Some(handler);
     }
 
     fn set_pty_writer(&mut self, writer: PtyWriter) {
         self.pty_writer = Some(writer);
+    }
+}
+
+/// Whether a cell is blank in the default style: what an erased cell is,
+/// and what a line written short leaves. Anything else is written, even a
+/// space whose style can't be seen, so a replay rebuilds every cell.
+fn is_blank(cell: &GridCell) -> bool {
+    cell.c == ' '
+        && cell.fg == Color::Named(NamedColor::Foreground)
+        && cell.bg == Color::Named(NamedColor::Background)
+        && cell.extra.is_none()
+        && (cell.flags - Flags::WRAPLINE).is_empty()
+}
+
+fn write_cell(out: &mut Vec<u8>, cell: &GridCell) {
+    let mut buf = [0; 4];
+    out.extend_from_slice(cell.c.encode_utf8(&mut buf).as_bytes());
+    for c in cell.zerowidth().into_iter().flatten() {
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+/// The style and hyperlink the replayed terminal writes with, so a cell's
+/// SGR and OSC 8 are written only when they change.
+struct Pen {
+    style: Style,
+    link: Option<Hyperlink>,
+}
+
+impl Default for Pen {
+    /// A new terminal's: the default style, no hyperlink.
+    fn default() -> Self {
+        Pen {
+            style: Style::of(&GridCell::default()),
+            link: None,
+        }
+    }
+}
+
+/// The parts of a cell's look that SGR sets.
+#[derive(Clone, PartialEq, Eq)]
+struct Style {
+    fg: Color,
+    bg: Color,
+    underline: Option<Color>,
+    flags: Flags,
+}
+
+impl Style {
+    fn of(cell: &GridCell) -> Self {
+        Style {
+            fg: cell.fg,
+            bg: cell.bg,
+            underline: cell.underline_color(),
+            flags: cell.flags
+                & (Flags::INVERSE
+                    | Flags::BOLD
+                    | Flags::ITALIC
+                    | Flags::DIM
+                    | Flags::HIDDEN
+                    | Flags::STRIKEOUT
+                    | Flags::ALL_UNDERLINES),
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Style::of(&GridCell::default())
+    }
+
+    /// The SGR that sets this style from scratch.
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"\x1b[0");
+        let attrs = [
+            (Flags::BOLD, "1"),
+            (Flags::DIM, "2"),
+            (Flags::ITALIC, "3"),
+            (Flags::INVERSE, "7"),
+            (Flags::HIDDEN, "8"),
+            (Flags::STRIKEOUT, "9"),
+        ];
+        for (flag, sgr) in attrs {
+            if self.flags.contains(flag) {
+                let _ = write!(out, ";{sgr}");
+            }
+        }
+        let underline = [
+            (Flags::UNDERLINE, "4"),
+            (Flags::DOUBLE_UNDERLINE, "4:2"),
+            (Flags::UNDERCURL, "4:3"),
+            (Flags::DOTTED_UNDERLINE, "4:4"),
+            (Flags::DASHED_UNDERLINE, "4:5"),
+        ];
+        if let Some((_, sgr)) = underline.iter().find(|(f, _)| self.flags.contains(*f)) {
+            let _ = write!(out, ";{sgr}");
+        }
+        write_color(out, self.fg, 30, 90, 38);
+        write_color(out, self.bg, 40, 100, 48);
+        if let Some(c) = self.underline {
+            write_color(out, c, 58, 58, 58);
+        }
+        out.push(b'm');
+    }
+}
+
+/// `;` and the SGR parameters for color `c`: `base + n` for the first eight
+/// named colors, `bright + n` for the next eight, `ext` with an index or
+/// RGB otherwise. The default colors (and the dim and cursor colors, which
+/// cells don't hold) add nothing.
+fn write_color(out: &mut Vec<u8>, c: Color, base: u8, bright: u8, ext: u8) {
+    let _ = match c {
+        Color::Named(n) if (n as usize) < 8 && base != ext => write!(out, ";{}", base + n as u8),
+        Color::Named(n) if (n as usize) < 16 && base != ext => {
+            write!(out, ";{}", bright + n as u8 - 8)
+        }
+        Color::Named(n) if (n as usize) < 16 => write!(out, ";{ext};5;{}", n as u8),
+        Color::Named(_) => Ok(()),
+        Color::Indexed(i) => write!(out, ";{ext};5;{i}"),
+        Color::Spec(rgb) => write!(out, ";{ext};2;{};{};{}", rgb.r, rgb.g, rgb.b),
+    };
+}
+
+impl Pen {
+    /// Writes what it takes for the next character to look like `cell`.
+    fn set(&mut self, out: &mut Vec<u8>, cell: &GridCell) {
+        let style = Style::of(cell);
+        if self.style != style {
+            style.write(out);
+            self.style = style;
+        }
+        let link = cell.hyperlink();
+        if self.link != link {
+            match &link {
+                Some(l) => {
+                    let _ = write!(out, "\x1b]8;id={};{}\x1b\\", l.id(), l.uri());
+                }
+                None => out.extend_from_slice(b"\x1b]8;;\x1b\\"),
+            }
+            self.link = link;
+        }
+    }
+
+    /// Back to the default style and no hyperlink.
+    fn reset(&mut self, out: &mut Vec<u8>) {
+        if !self.style.is_default() {
+            out.extend_from_slice(b"\x1b[0m");
+            self.style = Style::of(&GridCell::default());
+        }
+        if self.link.take().is_some() {
+            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+        }
     }
 }

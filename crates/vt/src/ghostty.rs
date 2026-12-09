@@ -11,11 +11,13 @@ use std::ops::Range;
 
 use libghostty_vt::effect::{self, OnPtyWrite};
 use libghostty_vt::error::Error;
+use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::CellWide;
+use libghostty_vt::selection::Selection;
 
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal,
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
     clamp_range, clamp_size,
 };
 
@@ -70,6 +72,35 @@ impl GhosttyTerminal {
             .and_then(|r| r.is_wrapped())
             .unwrap_or(false);
         Row { cells, wrapped }
+    }
+
+    /// Formats the rows from `start` to the bottom-right of `end` as VT,
+    /// with `extras`. Empty if a point is out of range.
+    fn format(&self, start: Point, end: Point, extras: Extras, trim: bool) -> Vec<u8> {
+        let cols = self.size().cols;
+        let end = match end {
+            Point::Active(c) => Point::Active(Coordinate { x: cols - 1, ..c }),
+            Point::History(c) => Point::History(Coordinate { x: cols - 1, ..c }),
+            p => p,
+        };
+        let (Ok(start), Ok(end)) = (self.term.grid_ref(start), self.term.grid_ref(end)) else {
+            return Vec::new();
+        };
+        let selection = Selection::new(&self.term, start, end, false);
+        let mut formatter = Formatter::new(&self.term).expect("libghostty-vt: formatter");
+        formatter
+            .set_format(Format::Vt)
+            .and_then(|f| f.set_trim(trim))
+            // Soft-wrapped rows run on, without a line break, so they wrap
+            // again where they did.
+            .and_then(|f| f.set_unwrap(true))
+            .and_then(|f| f.set_extras(extras))
+            .and_then(|f| f.set_selection(Some(selection)))
+            .expect("libghostty-vt: formatter options");
+        formatter
+            .format_alloc(None)
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
     }
 
     fn cell_at(&self, point: Point, buf: &mut Vec<char>) -> Cell {
@@ -198,6 +229,69 @@ impl Terminal for GhosttyTerminal {
                 self.row(|x| Point::History(Coordinate { x, y }), cols, &mut buf)
             })
             .collect()
+    }
+
+    fn replay(&self, scrollback: usize) -> Replay {
+        let (len, hidden) = self.scrollback_window();
+        let lines = scrollback.min(len);
+        let size = self.size();
+        let history = |y: usize| {
+            let y = u32::try_from(y).unwrap_or(u32::MAX);
+            Point::History(Coordinate { x: 0, y })
+        };
+        let start = if lines == 0 {
+            Point::Active(Coordinate { x: 0, y: 0 })
+        } else {
+            history(hidden + len - lines)
+        };
+        let end = Point::Active(Coordinate {
+            x: 0,
+            y: u32::from(size.rows - 1),
+        });
+        // Untrimmed, so the output fills every row of the screen and the
+        // scrollback lines above it scroll off into the scrollback. The
+        // palette is the client's own.
+        let mut bytes = self.format(start, end, Extras::ALL - Extras::PALETTE, false);
+        bytes.extend_from_slice(self.tap.pending());
+        Replay {
+            size,
+            scrollback_lines: lines,
+            scrollback_len: len,
+            bytes,
+        }
+    }
+
+    fn scrollback_vt(&self, range: Range<usize>) -> Vec<u8> {
+        let (len, hidden) = self.scrollback_window();
+        let range = clamp_range(range, len);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let history = |y: usize| {
+            let y = u32::try_from(hidden + y).unwrap_or(u32::MAX);
+            Point::History(Coordinate { x: 0, y })
+        };
+        // Untrimmed, so blank lines at the end of the range are kept.
+        let mut bytes = self.format(
+            history(range.start),
+            history(range.end - 1),
+            Extras::NONE,
+            false,
+        );
+        // Back to the default style, whatever the last cell had. The
+        // formatter puts line breaks between lines; the last one gets its
+        // own unless it wraps into the line after the range.
+        bytes.extend_from_slice(b"\x1b[0m");
+        let last_wraps = self
+            .term
+            .grid_ref(history(range.end - 1))
+            .and_then(|r| r.row())
+            .and_then(|r| r.is_wrapped())
+            .unwrap_or(false);
+        if !last_wraps {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes
     }
 
     fn set_osc_handler(&mut self, handler: OscHandler) {

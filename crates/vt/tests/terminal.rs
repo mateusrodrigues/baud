@@ -222,6 +222,147 @@ fn scrollback_limit_trims_the_oldest_lines<T: Terminal>() {
     assert_eq!(texts(&t.scrollback(0..len)), names(4998 - len..4998));
 }
 
+/// Output that exercises what a replay carries: styles (SGR, underline
+/// styles and colors), a hyperlink, wide characters, a soft wrap, a
+/// background-colored line, modes, a C0 control inside a CSI, and a pen
+/// left set.
+fn sample() -> Vec<u8> {
+    let s = "plain \x1b[1;31mbold red\x1b[0m \x1b[4:3;58;5;9;38;2;1;2;3munder\x1b[0m\r\n\
+             \x1b]8;id=a;https://example.com/\x1b\\link\x1b]8;;\x1b\\ 漢字 wide\r\n\
+             0123456789abcdefghijklmnopqrstuvwxyz wraps\r\n\
+             \x1b]2;title\x07\x1b[?2004h\x1b[?1h\x1b[44m\x1b[2K blue\x1b[0m\r\n\
+             \x1b[3;5H\x1b[7mmid\x1b[1\r;3m é";
+    s.as_bytes().to_vec()
+}
+
+/// Asserts that `a` and `b` show the same screen and cursor, and write
+/// their state the same way (styles and modes included).
+fn assert_same<T: Terminal>(a: &T, b: &T, scrollback: usize) {
+    let (sa, sb) = (a.snapshot(), b.snapshot());
+    assert_eq!(texts(&sa.rows), texts(&sb.rows));
+    assert_eq!(sa.rows, sb.rows);
+    assert_eq!(sa.cursor, sb.cursor);
+    let (ra, rb) = (a.replay(scrollback), b.replay(scrollback));
+    assert_eq!(
+        String::from_utf8_lossy(&ra.bytes),
+        String::from_utf8_lossy(&rb.bytes)
+    );
+}
+
+fn replay_rebuilds_screen_and_scrollback<T: Terminal>() {
+    let mut t: T = term(20, 5);
+    t.feed(&numbered(0..10));
+    t.feed(&sample());
+    let len = t.scrollback_len();
+    let r = t.replay(3);
+    assert_eq!(
+        (r.size, r.scrollback_lines, r.scrollback_len),
+        (t.size(), 3, len)
+    );
+
+    let mut u: T = term(20, 5);
+    u.feed(&r.bytes);
+    assert_same(&t, &u, 3);
+    assert_eq!(u.scrollback_len(), 3);
+    assert_eq!(u.scrollback(0..3), t.scrollback(len - 3..len));
+
+    // Without scrollback, and with more asked for than there is.
+    let r = t.replay(0);
+    assert_eq!(r.scrollback_lines, 0);
+    let mut u: T = term(20, 5);
+    u.feed(&r.bytes);
+    assert_eq!(u.scrollback_len(), 0);
+    assert_eq!(u.snapshot().rows, t.snapshot().rows);
+    assert_eq!(t.replay(1000).scrollback_lines, len);
+
+    // Both carry on the same way.
+    let more = b"\x1b[Bnext\r\nline\x1b[?2004l";
+    t.feed(more);
+    let mut u: T = term(20, 5);
+    u.feed(&t.replay(3).bytes);
+    let mut v: T = term(20, 5);
+    v.feed(&r.bytes);
+    v.feed(more);
+    assert_eq!(v.snapshot().rows, t.snapshot().rows);
+    assert_same(&t, &u, 3);
+}
+
+/// A replay taken anywhere in the stream, even inside an escape sequence
+/// or a UTF-8 character, then followed by the rest of the stream, ends
+/// where the stream itself ends.
+fn replay_mid_sequence<T: Terminal>() {
+    let s = sample();
+    for k in 0..=s.len() {
+        let mut a: T = term(20, 5);
+        a.feed(&s[..k]);
+        let mut b: T = term(20, 5);
+        b.feed(&a.replay(100).bytes);
+        a.feed(&s[k..]);
+        b.feed(&s[k..]);
+        assert_same(&a, &b, 100);
+    }
+}
+
+fn replay_of_the_alternate_screen<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    t.feed(b"primary\r\n\x1b[?1049h\x1b[2;3Halt");
+    let r = t.replay(100);
+    assert_eq!(r.scrollback_lines, 0);
+    let mut u: T = term(10, 3);
+    u.feed(&r.bytes);
+    assert_same(&t, &u, 100);
+    // It is the alternate screen: leaving it shows the primary screen, which
+    // the replay leaves blank.
+    u.feed(b"\x1b[?1049l");
+    assert_eq!(texts(&u.snapshot().rows), ["", "", ""]);
+}
+
+fn replay_keeps_a_pending_wrap<T: Terminal>() {
+    let mut t: T = term(5, 3);
+    t.feed(b"abcde");
+    let mut u: T = term(5, 3);
+    u.feed(&t.replay(0).bytes);
+    t.feed(b"f");
+    u.feed(b"f");
+    assert_eq!(texts(&u.snapshot().rows), ["abcde", "f", ""]);
+    assert_same(&t, &u, 0);
+}
+
+fn scrollback_vt_rebuilds_lines<T: Terminal>() {
+    let mut t: T = term(10, 2);
+    t.feed(b"\x1b[1mbold\x1b[0m\r\n\x1b[41mred bg    \x1b[0m\r\n");
+    t.feed(b"a line long enough to wrap twice\r\n");
+    t.feed(&numbered(0..4));
+    let len = t.scrollback_len();
+    assert!(len >= 8, "{len}");
+    let lines = |range: Range<usize>| {
+        let mut u: T = term(10, 20);
+        u.feed(&t.scrollback_vt(range.clone()));
+        u.snapshot().rows[..range.len()].to_vec()
+    };
+    assert_eq!(lines(0..len), t.scrollback(0..len));
+    // Ranges that split the wrapped line join up again.
+    for k in 0..len {
+        let mut u: T = term(10, 20);
+        u.feed(&t.scrollback_vt(0..k));
+        u.feed(&t.scrollback_vt(k..len));
+        assert_eq!(
+            u.snapshot().rows[..len],
+            t.scrollback(0..len)[..],
+            "split at {k}"
+        );
+    }
+    // Styles come through: lines scrolled into another terminal's
+    // scrollback write the same bytes.
+    // Every line ends in CR LF, so on a one-line screen each one scrolls
+    // off as the next starts.
+    let mut u: T = term(10, 1);
+    u.feed(&t.scrollback_vt(0..len));
+    assert_eq!(u.scrollback_len(), len);
+    assert_eq!(u.scrollback_vt(0..len), t.scrollback_vt(0..len));
+    assert!(t.scrollback_vt(len..len + 5).is_empty());
+}
+
 macro_rules! suite {
     ($module:ident, $backend:ty) => {
         mod $module {
@@ -261,6 +402,26 @@ macro_rules! suite {
             fn scrollback_limit_trims_the_oldest_lines() {
                 super::scrollback_limit_trims_the_oldest_lines::<$backend>();
             }
+            #[test]
+            fn replay_rebuilds_screen_and_scrollback() {
+                super::replay_rebuilds_screen_and_scrollback::<$backend>();
+            }
+            #[test]
+            fn replay_mid_sequence() {
+                super::replay_mid_sequence::<$backend>();
+            }
+            #[test]
+            fn replay_of_the_alternate_screen() {
+                super::replay_of_the_alternate_screen::<$backend>();
+            }
+            #[test]
+            fn replay_keeps_a_pending_wrap() {
+                super::replay_keeps_a_pending_wrap::<$backend>();
+            }
+            #[test]
+            fn scrollback_vt_rebuilds_lines() {
+                super::scrollback_vt_rebuilds_lines::<$backend>();
+            }
         }
     };
 }
@@ -269,3 +430,31 @@ macro_rules! suite {
 suite!(alacritty, baud_vt::AlacrittyTerminal);
 #[cfg(feature = "ghostty")]
 suite!(ghostty, baud_vt::GhosttyTerminal);
+
+/// The server and a client may run different backends: each one's replay
+/// must load into the other.
+#[cfg(all(feature = "alacritty", feature = "ghostty"))]
+#[test]
+fn replays_load_across_backends() {
+    use baud_vt::{AlacrittyTerminal, GhosttyTerminal};
+
+    fn check<A: Terminal, B: Terminal>() {
+        let mut a: A = term(20, 5);
+        a.feed(&numbered(0..10));
+        a.feed(&sample());
+        let mut b: B = term(20, 5);
+        b.feed(&a.replay(3).bytes);
+        let (sa, sb) = (a.snapshot(), b.snapshot());
+        assert_eq!(texts(&sa.rows), texts(&sb.rows));
+        assert_eq!(sa.cursor, sb.cursor);
+        let wrapped = |rows: &[Row]| rows.iter().map(|r| r.wrapped).collect::<Vec<_>>();
+        assert_eq!(wrapped(&sa.rows), wrapped(&sb.rows));
+        let len = a.scrollback_len();
+        assert_eq!(
+            texts(&b.scrollback(0..3)),
+            texts(&a.scrollback(len - 3..len))
+        );
+    }
+    check::<AlacrittyTerminal, GhosttyTerminal>();
+    check::<GhosttyTerminal, AlacrittyTerminal>();
+}
