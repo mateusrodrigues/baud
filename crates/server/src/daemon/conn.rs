@@ -603,7 +603,7 @@ impl Conn<'_> {
         let Out::Frames(outbox) = &self.out else {
             unreachable!("frames are only read after switching")
         };
-        // The write-to-ack time feeds the window once #27 adds it.
+        // The outbox times the ack and adjusts the pane's window.
         match outbox.ack(pane, acked, seq) {
             Ok(_rtt) => Step::Continue,
             Err(_) => self.protocol_error(

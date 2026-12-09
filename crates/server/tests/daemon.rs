@@ -1505,3 +1505,75 @@ fn a_client_that_stops_reading_doesnt_hold_its_connection_open() {
         });
     }
 }
+
+impl FrameClient {
+    /// Reads `pane`'s output frames without acking them until none comes
+    /// for a while; returns each frame's offset and wire length.
+    fn read_unacked(&mut self, pane: PaneHandle) -> Vec<(u64, usize)> {
+        let socket = self.reader.get_ref();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut frames = Vec::new();
+        loop {
+            match frame::read_frame(&mut self.reader) {
+                Ok(Some(Frame::Output {
+                    pane: p,
+                    offset,
+                    data,
+                })) if p == pane => frames.push((offset, frame::HEADER_LEN + data.len())),
+                Ok(other) => panic!("expected output of {pane}, got {other:?}"),
+                // Frames are written whole, so a timeout falls between two.
+                Err(frame::ReadError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        self.reader.get_ref().set_read_timeout(None).unwrap();
+        frames
+    }
+}
+
+/// Flow control (#27): a pane sends only while its unacked output fits in
+/// its window, so a client that stops acking gets about one window of a
+/// flood, and an ack lets more through.
+#[test]
+fn output_past_the_window_waits_for_acks() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
+    let (pane, _) = c.subscribe(&new.block);
+
+    let unacked = c.read_unacked(pane);
+    let bytes: usize = unacked.iter().map(|f| f.1).sum();
+    // The window starts at 32 KiB and may double once, on the snapshot's
+    // ack; the last frame can go up to 4 KiB past it.
+    assert!(
+        bytes > 0 && bytes <= 68 * 1024,
+        "{bytes} bytes in {} frames before any ack",
+        unacked.len()
+    );
+    // An ack for the last frame covers all of them, and opens the window.
+    let (last, _) = *unacked.last().unwrap();
+    c.send(&Frame::Ack {
+        pane,
+        acked: FrameType::Output,
+        seq: last,
+    });
+    let more = c.read_unacked(pane);
+    assert!(!more.is_empty(), "nothing after the ack");
+    let (first, _) = more[0];
+    let (end, len) = *unacked.last().unwrap();
+    assert!(
+        first >= end + (len - frame::HEADER_LEN) as u64,
+        "output frames go on after the acked ones"
+    );
+}
