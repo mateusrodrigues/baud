@@ -150,6 +150,10 @@ impl Watchdog {
 }
 
 fn dump_stacks_and_abort(test: &str) -> ! {
+    // Only the first test to hang dumps and aborts: another one's dump would
+    // race it for the same process, and could abort before it is printed.
+    static DUMPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = DUMPING.lock().unwrap_or_else(|e| e.into_inner());
     // Straight to stderr: the test harness captures `eprintln!`, and the
     // abort below would lose what it captured.
     let mut err = std::io::stderr();
