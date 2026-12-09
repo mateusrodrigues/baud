@@ -459,36 +459,42 @@ impl Flow {
         }
     }
 
-    /// At most once per RTT: shrinks the window by a quarter if the RTT is
-    /// more than [`QUEUE_TARGET`] above its minimum, else grows it if it was
-    /// the limit, doubling in slow start and by an eighth after. Only an ack
-    /// (`acked`) grows it: without one, nothing shows the output got through.
+    /// Changes the window at most once per RTT: shrinks it by a quarter if
+    /// the RTT is more than [`QUEUE_TARGET`] above its minimum, else grows it
+    /// if it was the limit, doubling in slow start and by an eighth after.
+    ///
+    /// Only an ack (`acked`) grows it: without one, nothing shows the output
+    /// got through. Without one, only an unacked frame's age shrinks it: the
+    /// latest ack's RTT already had its say when that ack came.
     fn adjust(&mut self, now: Instant, acked: bool) {
-        let (Some(rtt), Some(min_rtt)) = (self.rtt, self.min_rtt.get()) else {
+        let (Some(last_rtt), Some(min_rtt)) = (self.rtt, self.min_rtt.get()) else {
             return;
         };
         // An old unacked frame shows a queue before its ack comes back.
-        let rtt = match self.in_flight.front() {
-            Some(f) => rtt.max(now.saturating_duration_since(f.sent_at)),
-            None => rtt,
-        };
+        let unacked_age = self
+            .in_flight
+            .front()
+            .map(|f| now.saturating_duration_since(f.sent_at));
+        let rtt = unacked_age.map_or(last_rtt, |age| last_rtt.max(age));
         if let Some(last) = self.last_adjust
             && now.saturating_duration_since(last) < rtt.max(MIN_ADJUST_INTERVAL)
         {
             return;
         }
-        if rtt > min_rtt + QUEUE_TARGET {
+        let queue = if acked { Some(rtt) } else { unacked_age };
+        if queue.is_some_and(|rtt| rtt > min_rtt + QUEUE_TARGET) {
             self.window = (self.window - self.window / 4).max(MIN_WINDOW);
             self.slow_start = false;
-        } else if !acked {
-            return;
-        } else if self.limited {
+        } else if acked && self.limited {
             let grow = if self.slow_start {
                 self.window
             } else {
                 self.window / 8
             };
             self.window = (self.window + grow).min(MAX_WINDOW);
+        } else {
+            // Nothing changed, so the next RTT's evidence isn't held back.
+            return;
         }
         self.limited = false;
         self.last_adjust = Some(now);
@@ -722,8 +728,10 @@ impl OutState {
                 // A snapshot waits for room, then goes out whole: it is
                 // acked only once its last frame is in.
                 if snap.sent == 0 {
+                    // room() first: it may shrink the window want() checks.
+                    let room = p.flow.room(now);
                     p.flow.want((snap.data.len() + HEADER_LEN) as u64);
-                    if p.flow.room(now) == 0 {
+                    if room == 0 {
                         continue;
                     }
                 }
@@ -731,8 +739,8 @@ impl OutState {
                 return Some(snapshot_frame(pane, p, now));
             }
             if !p.chunks.is_empty() {
-                p.flow.want((p.queued + HEADER_LEN) as u64);
                 let room = p.flow.room(now);
+                p.flow.want((p.queued + HEADER_LEN) as u64);
                 if room == 0 {
                     continue;
                 }
@@ -1220,6 +1228,40 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_ack_shrinks_the_window_once_not_again_without_new_evidence() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        round(&mut flow, t + 20 * MS, 200 * MS);
+        let window = flow.window();
+        // Long after, with nothing in flight (an idle pane), and then with a
+        // young frame out: the old 200 ms sample shrinks nothing more.
+        assert!(flow.room(t + 2000 * MS) > 0);
+        let seq = send(&mut flow, 100, t + 2000 * MS);
+        assert!(flow.room(t + 2030 * MS) > 0);
+        assert_eq!(flow.window(), window);
+        flow.ack(FrameType::Output, seq, t + 2040 * MS);
+        assert_eq!(flow.window(), window);
+    }
+
+    #[test]
+    fn an_ack_that_changes_nothing_doesnt_hold_back_the_next() {
+        let t = Instant::now();
+        let mut flow = Flow::default();
+        round(&mut flow, t, 20 * MS);
+        let window = flow.window();
+        // Two frames, the window not the limit; the first ack changes nothing.
+        let first = send(&mut flow, 100, t + 100 * MS);
+        let second = send(&mut flow, 100, t + 101 * MS);
+        flow.ack(FrameType::Output, first, t + 120 * MS);
+        assert_eq!(flow.window(), window);
+        // The second's ack, within an RTT of the first, shows a queue: 79 ms,
+        // over 50 ms above the 20 ms minimum.
+        flow.ack(FrameType::Output, second, t + 180 * MS);
+        assert_eq!(flow.window(), window * 3 / 4);
+    }
+
+    #[test]
     fn a_window_the_program_leaves_unused_stays() {
         let t = Instant::now();
         let mut flow = Flow::default();
@@ -1245,11 +1287,16 @@ mod tests {
         round(&mut flow, t + 40 * MS, 71 * MS);
         assert_eq!(flow.window(), 3 * INITIAL_WINDOW);
         // Up to 50 ms above is near enough: it grows, by an eighth.
-        round(&mut flow, t + 120 * MS, 70 * MS);
-        assert_eq!(flow.window(), 3 * INITIAL_WINDOW * 9 / 8);
-        // Not more than once per RTT (70 ms now): 10 ms on, it stays.
         flow.want(u64::MAX / 2);
-        flow.room(t + 200 * MS);
+        let room = flow.room(t + 120 * MS);
+        let first = send(&mut flow, room / 2, t + 120 * MS);
+        let second = send(&mut flow, room / 2, t + 130 * MS);
+        assert!(flow.ack(FrameType::Output, first, t + 190 * MS).is_some());
+        assert_eq!(flow.window(), 3 * INITIAL_WINDOW * 9 / 8);
+        // Not more than once per RTT (70 ms now): another ack 10 ms on, with
+        // the window still the limit, leaves it.
+        flow.want(u64::MAX / 2);
+        assert!(flow.ack(FrameType::Output, second, t + 200 * MS).is_some());
         assert_eq!(flow.window(), 3 * INITIAL_WINDOW * 9 / 8);
     }
 

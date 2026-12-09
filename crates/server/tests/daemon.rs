@@ -1555,9 +1555,10 @@ fn output_past_the_window_waits_for_acks() {
     let unacked = c.read_unacked(pane);
     let bytes: usize = unacked.iter().map(|f| f.1).sum();
     // The window starts at 32 KiB and may double once, on the snapshot's
-    // ack; the last frame can go up to 4 KiB past it.
+    // ack; the last frame can carry 4 KiB of output (plus its header) past
+    // it.
     assert!(
-        bytes > 0 && bytes <= 68 * 1024,
+        bytes > 0 && bytes <= 68 * 1024 + frame::HEADER_LEN,
         "{bytes} bytes in {} frames before any ack",
         unacked.len()
     );

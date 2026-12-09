@@ -225,8 +225,10 @@ In detail (the server's choices; a client sees only their effect):
   had acks, so that after the path gets slower (a laptop moving from Wi-Fi
   to a phone's hotspot) the old minimum ages out within two minutes.
 - **Adjusting.** The window changes at most once per RTT, and at most once
-  per 16 ms. Shrinking needs no ack (an unacked frame's age is enough);
-  growing does, since only an ack shows that output got through.
+  per 16 ms; an ack that changes nothing doesn't count. An ack's RTT can
+  shrink it once, when the ack arrives. Between acks, only an unacked
+  frame's age can shrink it. Growing needs an ack, since only an ack shows
+  that output got through.
 
 ### 3. Send right away after input
 
