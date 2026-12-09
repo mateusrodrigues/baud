@@ -1338,6 +1338,31 @@ fn term_of(header: &SnapshotHeader) -> DefaultTerminal {
 }
 
 #[test]
+fn a_snapshot_is_the_screen_unless_asked_for_scrollback() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let (_c, _, block, out) = sixty_lines(&dirs);
+
+    // Without `scrollback`, the snapshot rebuilds the screen and no lines
+    // above it (issue #154); its header still counts the pane's scrollback,
+    // for `block.scrollback`.
+    let mut late = FrameClient::hello(&dirs.socket());
+    let (r, snapshot) = late.attach(json!({"block": block}));
+    let snapshot = snapshot.unwrap();
+    let (header, vt) = SnapshotHeader::parse(&snapshot).unwrap();
+    let mut whole = term_of(&header);
+    whole.feed(&out);
+    assert_eq!(r.offset, out.len() as u64);
+    assert_eq!(header.lines, 0);
+    assert!(header.scrollback > 0);
+    assert_eq!(header.scrollback as usize, whole.scrollback_len());
+    let mut rebuilt = term_of(&header);
+    rebuilt.feed(vt);
+    assert_same_screen(&rebuilt, &whole);
+    assert_eq!(rebuilt.scrollback_len(), 0);
+}
+
+#[test]
 fn a_snapshot_rebuilds_the_terminal() {
     let dirs = Dirs::new();
     let _server = Server::start(dirs.config());

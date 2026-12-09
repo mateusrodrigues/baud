@@ -19,8 +19,9 @@ use super::Method;
 pub struct Subscribe;
 
 /// Lines of scrollback a snapshot carries when `block.subscribe` doesn't
-/// say.
-pub const DEFAULT_SNAPSHOT_SCROLLBACK: u32 = 1000;
+/// say: none, so the snapshot is the screen and stays within the size
+/// budget (issue #154); the client reads scrollback with `block.scrollback`.
+pub const DEFAULT_SNAPSHOT_SCROLLBACK: u32 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,8 +29,8 @@ pub struct SubscribeParams {
     /// The block: a target, resolved like `session.close_block`'s.
     pub block: String,
     /// Lines of scrollback the snapshot carries above the screen, at most:
-    /// the newest ones. Default 1000. The rest can be read with
-    /// `block.scrollback`.
+    /// the newest ones. Default 0, the screen only. The rest can be read
+    /// with `block.scrollback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = u32::MAX))]
     pub scrollback: Option<u32>,

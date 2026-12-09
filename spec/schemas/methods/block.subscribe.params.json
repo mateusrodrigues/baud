@@ -18,7 +18,7 @@
       "minimum": 0
     },
     "scrollback": {
-      "description": "Lines of scrollback the snapshot carries above the screen, at most:\nthe newest ones. Default 1000. The rest can be read with\n`block.scrollback`.",
+      "description": "Lines of scrollback the snapshot carries above the screen, at most:\nthe newest ones. Default 0, the screen only. The rest can be read\nwith `block.scrollback`.",
       "type": [
         "integer",
         "null"

@@ -95,7 +95,12 @@ fn start_server(v: Variant, certs: &Certs, metrics: Arc<Metrics>, flood_rate: f6
 
 struct Client {
     input: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+    conn: quinn::Connection,
     endpoint: quinn::Endpoint,
+    /// When the handshake finished, and when the first snapshot had fully
+    /// arrived (the attach's first screen).
+    connected_at: Instant,
+    snapshot_at: Arc<std::sync::Mutex<Option<Instant>>>,
     metrics: Arc<Metrics>,
     bytes_rx: Arc<AtomicU64>,
     tasks: Vec<JoinHandle<()>>,
@@ -162,6 +167,8 @@ async fn connect(
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     endpoint.set_default_client_config(cc);
     let conn = endpoint.connect(proxy.addr, "localhost")?.await?;
+    let connected_at = Instant::now();
+    let snapshot_at = Arc::new(std::sync::Mutex::new(None));
     let bytes_rx = Arc::new(AtomicU64::new(0));
     let mut tasks = vec![];
     let input;
@@ -194,8 +201,10 @@ async fn connect(
             let inp = input.clone();
             let ack = v.mode == Mode::Baud;
             let conn2 = conn.clone();
+            let snap = snapshot_at.clone();
             tasks.push(tokio::spawn(async move {
                 while let Ok(mut recv) = conn2.accept_uni().await {
+                    let snap = snap.clone();
                     let m = m.clone();
                     let rx = rx.clone();
                     let inp = inp.clone();
@@ -210,6 +219,7 @@ async fn connect(
                             rx.fetch_add(f.wire_len as u64, Ordering::Relaxed);
                             if f.t == T_SNAPSHOT {
                                 sc.carry.clear();
+                                snap.lock().unwrap().get_or_insert_with(Instant::now);
                             }
                             sc.scan(&f.payload, &m);
                             if ack {
@@ -227,7 +237,10 @@ async fn connect(
     }
     Ok(Client {
         input,
+        conn,
         endpoint,
+        connected_at,
+        snapshot_at,
         metrics,
         bytes_rx,
         tasks,
@@ -246,6 +259,23 @@ impl Client {
             .await
             .write_all(&frame(t, pane, id, &[]))
             .await;
+    }
+
+    /// Reads `total` bytes of scrollback, `per_read` at a time, one read in
+    /// flight, the way a client pages through `block.scrollback`.
+    async fn read_history(&self, total: usize, per_read: usize) -> Result<()> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let mut left = total;
+        while left > 0 {
+            let n = left.min(per_read);
+            send.write_all(&frame(T_HISTORY_READ, 1, n as u64, &[]))
+                .await?;
+            let f = read_frame(&mut recv)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("history stream ended"))?;
+            left -= f.payload.len().min(left);
+        }
+        Ok(())
     }
 }
 
@@ -390,6 +420,138 @@ async fn scenario_interrupt(
     Ok((line, res, peak))
 }
 
+/// One way to attach: the snapshot's size, then what the client reads with
+/// `block.scrollback` once the first screen is up.
+struct Attach {
+    name: &'static str,
+    snapshot: usize,
+    /// (total, per read) bytes of scrollback read after the snapshot.
+    history: Option<(usize, usize)>,
+}
+
+/// Sizes from `crates/vt/README.md` ("Snapshot sizes"), the largest real
+/// program measured: `git log --graph --stat` at 240x67, whose attach with
+/// 1,000 lines of scrollback is 116.8 KB raw and 19.0 KB with zstd. The
+/// screen alone is 5 KB; 16 KB is the snapshot budget's target, as a
+/// worst case.
+const ATTACH_FULL: usize = 117 * 1024;
+const ATTACH_FULL_ZSTD: usize = 19 * 1024;
+const ATTACH_SCREEN: usize = 16 * 1024;
+const ATTACHES: &[Attach] = &[
+    Attach {
+        name: "1,000 lines, raw",
+        snapshot: ATTACH_FULL,
+        history: None,
+    },
+    Attach {
+        name: "1,000 lines, zstd",
+        snapshot: ATTACH_FULL_ZSTD,
+        history: None,
+    },
+    Attach {
+        name: "screen only",
+        snapshot: ATTACH_SCREEN,
+        history: None,
+    },
+    Attach {
+        name: "screen only, 5 KB",
+        snapshot: 5 * 1024,
+        history: None,
+    },
+    Attach {
+        name: "screen, then 1,000 lines in 4 KB reads",
+        snapshot: ATTACH_SCREEN,
+        history: Some((ATTACH_FULL, 4 * 1024)),
+    },
+    Attach {
+        name: "screen, then 1,000 lines in 1 read",
+        snapshot: ATTACH_SCREEN,
+        history: Some((ATTACH_FULL, ATTACH_FULL)),
+    },
+    Attach {
+        name: "screen, then 1,000 lines in 16 KB reads",
+        snapshot: ATTACH_SCREEN,
+        history: Some((ATTACH_FULL, 16 * 1024)),
+    },
+];
+const ATTACH_ROUNDS: u64 = 5;
+const ATTACH_KEYS: u64 = 30;
+
+struct AttachResult {
+    first_screen: Vec<Option<Duration>>,
+    /// Echo of keys typed from the first screen on, while any history loads.
+    echo: Vec<Option<Duration>>,
+}
+
+/// Attach to a quiet pane: time from the end of the handshake to the whole
+/// snapshot on the client (its first screen), then type 30 keys at 20/s
+/// while the client reads the scrollback the snapshot left out. Five
+/// rounds, each on a fresh connection with its own loss pattern.
+async fn scenario_attach(p: Profile, a: &Attach, certs: &Certs) -> Result<(String, AttachResult)> {
+    let v = Variant {
+        mode: Mode::Baud,
+        bbr: false,
+    };
+    let timeout = Duration::from_secs(15);
+    let mut first_screen = vec![];
+    let mut echo = vec![];
+    for round in 0..ATTACH_ROUNDS {
+        let m = Arc::new(Metrics::default());
+        let run = start_server(v, certs, m.clone(), 0.0)?;
+        run.server.attach_bytes.store(a.snapshot, Ordering::Relaxed);
+        let owner = 100 + round;
+        let c = connect(v, &run, p, certs, m.clone(), owner).await?;
+        let shown = loop {
+            if let Some(t) = *c.snapshot_at.lock().unwrap() {
+                break Some(t - c.connected_at);
+            }
+            if c.connected_at.elapsed() > timeout {
+                break None;
+            }
+            sleep(Duration::from_millis(1)).await;
+        };
+        first_screen.push(shown);
+        if shown.is_none() {
+            continue;
+        }
+        let keys = async {
+            let mut ids = vec![];
+            let mut tick = tokio::time::interval(KEY_GAP);
+            for n in 0..ATTACH_KEYS {
+                tick.tick().await;
+                let id = (owner << 32) | n;
+                c.send(T_CHAR, 1, id).await;
+                ids.push(id);
+            }
+            sleep(Duration::from_secs(1)).await;
+            ids
+        };
+        let history = async {
+            if let Some((total, per_read)) = a.history {
+                c.read_history(total, per_read).await?;
+            }
+            anyhow::Ok(())
+        };
+        let (ids, h) = tokio::join!(keys, history);
+        h?;
+        for id in ids {
+            let r = m.get(id);
+            echo.push(r.shown.map(|t| t - r.sent.unwrap()));
+        }
+    }
+    let line = format!(
+        "| {} | {} | {:.1} | {} | {} | {} | {} |",
+        p.name,
+        a.name,
+        a.snapshot as f64 / 1024.0,
+        fmt(pct(&first_screen, 0.5), timeout),
+        fmt(pct(&first_screen, 1.0), timeout),
+        fmt(pct(&echo, 0.5), timeout),
+        fmt(pct(&echo, 0.99), timeout),
+    );
+    Ok((line, AttachResult { first_screen, echo }))
+}
+
 /// A LAN client and a 3G client type into the same server while pane 0 floods.
 async fn scenario_mixed(
     v: Variant,
@@ -532,6 +694,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+    if want("attach") {
+        println!("\n## Attach to a quiet pane: first screen, then typing while scrollback loads\n");
+        println!(
+            "| link | attach | snapshot KB | first screen p50 | first screen max | echo p50 | echo p99 |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        for p in &profiles {
+            for a in ATTACHES {
+                println!("{}", scenario_attach(*p, a, &certs).await?.0);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -585,6 +759,28 @@ async fn gate(certs: &Certs, flood_rate: f64) -> Result<()> {
     check(
         peak < 1.0,
         format!("mixed clients: server backlog peak {peak:.2} MB (limit 1 MB)"),
+    );
+
+    // Attach (#154): the snapshot is the screen, so it shows quickly; the
+    // scrollback read after it, a few KB at a time, doesn't slow typing.
+    let screen = ATTACHES.iter().find(|a| a.name == "screen only").unwrap();
+    let paged = ATTACHES
+        .iter()
+        .find(|a| a.history.is_some_and(|(_, n)| n == 4 * 1024))
+        .unwrap();
+    let (_, s) = scenario_attach(g3, screen, certs).await?;
+    let (_, h) = scenario_attach(g3, paged, certs).await?;
+    let first = ms(pct(&s.first_screen, 0.5));
+    check(
+        first < 750.0,
+        format!("3g attach: first screen p50 {first:.0} ms (limit 750 ms)"),
+    );
+    let (i50, h50) = (ms(pct(&s.echo, 0.5)), ms(pct(&h.echo, 0.5)));
+    check(
+        h50 - i50 <= 50.0,
+        format!(
+            "3g typing while scrollback loads in 4 KB reads: p50 {h50:.0} ms vs {i50:.0} ms without (limit +50 ms)"
+        ),
     );
 
     if failures.is_empty() {

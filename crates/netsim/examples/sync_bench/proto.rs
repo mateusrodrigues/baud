@@ -8,12 +8,14 @@ pub const HDR: usize = 14;
 // server -> client
 pub const T_DATA: u8 = 1; // a = pane byte offset of payload start
 pub const T_SNAPSHOT: u8 = 2; // a = pane byte offset the screen is current to
+pub const T_HISTORY: u8 = 3; // answers T_HISTORY_READ: `a` bytes of scrollback
 // client -> server
 pub const T_HELLO: u8 = 9;
 pub const T_CHAR: u8 = 10; // a = key id; pane echoes a marker
 pub const T_INTERRUPT: u8 = 11; // a = key id; pane stops flooding, prints prompt marker
 pub const T_FLOOD: u8 = 12; // pane starts flooding
 pub const T_ACK: u8 = 20; // a = cumulative wire bytes received on that pane's stream
+pub const T_HISTORY_READ: u8 = 21; // a = bytes of scrollback wanted (stands in for block.scrollback)
 
 /// The three designs compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

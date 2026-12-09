@@ -77,3 +77,50 @@ flood rate 10 MB/s, 200 keys at 50 ms intervals, 16 KB snapshots
 | 3g (with lan peer) | baud | 296ms | 568ms | 699ms | 94ms | 413ms | 200/200 | 0.7 | 0.3 |
 | lan (with 3g peer) | baud+bbr | 3ms | 5ms | 6ms | 1ms | 3ms | 200/200 | 130.4 | 0.6 |
 | 3g (with lan peer) | baud+bbr | 260ms | 575ms | 726ms | 94ms | 441ms | 200/200 | 0.7 | 0.6 |
+
+## Attach to a quiet pane: first screen, then typing while scrollback loads
+
+Run on its own (`--scenario attach`), five rounds per row. The snapshot is
+the attach's: 117 KB is `git log --graph --stat` at 240x67 with 1,000 lines
+of scrollback, 19 KB the same with zstd, 16 KB the budget's target for a
+screen, 5 KB that program's real screen. Echo is for 30 keys typed from the
+first screen on, while the client reads the 1,000 lines afterwards (117 KB)
+in the reads shown.
+
+| link | attach | snapshot KB | first screen p50 | first screen max | echo p50 | echo p99 |
+|---|---|---|---|---|---|---|
+| lan | 1,000 lines, raw | 117.0 | 19ms | 19ms | 4ms | 6ms |
+| lan | 1,000 lines, zstd | 19.0 | 8ms | 10ms | 4ms | 6ms |
+| lan | screen only | 16.0 | 7ms | 33ms | 4ms | 8ms |
+| lan | screen only, 5 KB | 5.0 | 4ms | 5ms | 4ms | 5ms |
+| lan | screen, then 1,000 lines in 4 KB reads | 16.0 | 7ms | 8ms | 4ms | 8ms |
+| lan | screen, then 1,000 lines in 1 read | 16.0 | 7ms | 9ms | 4ms | 6ms |
+| lan | screen, then 1,000 lines in 16 KB reads | 16.0 | 7ms | 8ms | 4ms | 6ms |
+| wifi | 1,000 lines, raw | 117.0 | 86ms | 206ms | 16ms | 19ms |
+| wifi | 1,000 lines, zstd | 19.0 | 38ms | 57ms | 16ms | 30ms |
+| wifi | screen only | 16.0 | 37ms | 56ms | 16ms | 19ms |
+| wifi | screen only, 5 KB | 5.0 | 20ms | 20ms | 16ms | 28ms |
+| wifi | screen, then 1,000 lines in 4 KB reads | 16.0 | 36ms | 55ms | 16ms | 26ms |
+| wifi | screen, then 1,000 lines in 1 read | 16.0 | 37ms | 57ms | 16ms | 34ms |
+| wifi | screen, then 1,000 lines in 16 KB reads | 16.0 | 36ms | 57ms | 16ms | 33ms |
+| lte | 1,000 lines, raw | 117.0 | 351ms | 890ms | 64ms | 126ms |
+| lte | 1,000 lines, zstd | 19.0 | 154ms | 219ms | 64ms | 159ms |
+| lte | screen only | 16.0 | 149ms | 272ms | 64ms | 216ms |
+| lte | screen only, 5 KB | 5.0 | 78ms | 86ms | 65ms | 178ms |
+| lte | screen, then 1,000 lines in 4 KB reads | 16.0 | 146ms | 278ms | 65ms | 151ms |
+| lte | screen, then 1,000 lines in 1 read | 16.0 | 145ms | 283ms | 67ms | 179ms |
+| lte | screen, then 1,000 lines in 16 KB reads | 16.0 | 148ms | 231ms | 65ms | 150ms |
+| 3g | 1,000 lines, raw | 117.0 | 2424ms | 3303ms | 188ms | 432ms |
+| 3g | 1,000 lines, zstd | 19.0 | 588ms | 860ms | 185ms | 413ms |
+| 3g | screen only | 16.0 | 490ms | 862ms | 189ms | 447ms |
+| 3g | screen only, 5 KB | 5.0 | 272ms | 284ms | 189ms | 416ms |
+| 3g | screen, then 1,000 lines in 4 KB reads | 16.0 | 490ms | 813ms | 190ms | 429ms |
+| 3g | screen, then 1,000 lines in 1 read | 16.0 | 492ms | 761ms | 275ms | 624ms |
+| 3g | screen, then 1,000 lines in 16 KB reads | 16.0 | 490ms | 864ms | 273ms | 623ms |
+| lossy | 1,000 lines, raw | 117.0 | 2093ms | 2943ms | 136ms | 415ms |
+| lossy | 1,000 lines, zstd | 19.0 | 317ms | 1700ms | 129ms | 338ms |
+| lossy | screen only | 16.0 | 310ms | 1638ms | 135ms | 511ms |
+| lossy | screen only, 5 KB | 5.0 | 210ms | 1511ms | 101ms | 334ms |
+| lossy | screen, then 1,000 lines in 4 KB reads | 16.0 | 302ms | 1645ms | 143ms | 338ms |
+| lossy | screen, then 1,000 lines in 1 read | 16.0 | 312ms | 1633ms | 179ms | 1093ms |
+| lossy | screen, then 1,000 lines in 16 KB reads | 16.0 | 313ms | 1622ms | 177ms | 422ms |

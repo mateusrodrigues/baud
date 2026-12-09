@@ -105,6 +105,10 @@ pub struct Server {
     pub snapshots: AtomicU64,
     pub flood_rate: f64,
     flood: Bytes,
+    /// Bytes of the snapshot a client gets when it attaches to pane 1, the
+    /// pane it types into (0: none). Stands in for `block.subscribe`'s
+    /// snapshot: the screen, plus any scrollback it carries.
+    pub attach_bytes: AtomicUsize,
 }
 
 impl Server {
@@ -137,6 +141,7 @@ impl Server {
             snapshots: AtomicU64::new(0),
             flood_rate,
             flood: Bytes::from(text),
+            attach_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -245,6 +250,28 @@ impl Server {
                 }
             }
             Mode::Streams | Mode::Baud => {
+                // Scrollback reads (block.scrollback) on a bidirectional
+                // stream, like the control plane on QUIC: one answer per read.
+                let c = conn.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = c.accept_bi().await {
+                        tokio::spawn(async move {
+                            while let Ok(Some(f)) = read_frame(&mut recv).await {
+                                if f.t != T_HISTORY_READ {
+                                    continue;
+                                }
+                                let lines = vec![b'.'; f.a as usize];
+                                if send
+                                    .write_all(&frame(T_HISTORY, 1, 0, &lines))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
                 let mut input = conn.accept_uni().await?;
                 let flows: Arc<Vec<Flow>> = Arc::new((0..PANES).map(|_| Flow::default()).collect());
                 for pane in 0..PANES {
@@ -299,6 +326,15 @@ impl Server {
         // which the transport's own RTT does not see.
         let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
         let mut rtt = Duration::from_millis(100);
+        let attach = self.attach_bytes.load(Ordering::Relaxed);
+        if pane == 1 && attach > 0 {
+            let off = self.panes.lock().unwrap()[pane].offset;
+            let f = frame(T_SNAPSHOT, pane as u8, off, &vec![b'.'; attach]);
+            send.write_all(&f).await?;
+            wire_sent += f.len() as u64;
+            last_send = Instant::now();
+            pending.push_back((wire_sent, last_send));
+        }
         loop {
             sub.set_limit((2 * cap as usize).max(4 * snap_bytes()));
             sub.wait_nonempty().await;
