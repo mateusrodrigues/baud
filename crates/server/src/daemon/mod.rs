@@ -70,12 +70,13 @@
 //! then on the pane's output. The connection's writer thread sends them as
 //! snapshot and output frames, and the connection thread matches the
 //! client's acks to them; each pane sends only while its unacked output fits
-//! in its window, which the acks time and size. `block.scrollback` reads
+//! in its window, which the acks time and size, and a client that falls more
+//! than about two windows behind gets a snapshot of the screen, taken on the
+//! pane thread, instead of the output it missed. `block.scrollback` reads
 //! older lines the same way, on the pane thread. Input frames go
 //! straight from the connection thread to the pane's input queue. When a
 //! block closes, the main loop closes its tap, which ends each subscriber's
-//! stream with a closed frame. The `data` module has the details, and the
-//! hook snapshot-on-lag (#28) will use.
+//! stream with a closed frame. The `data` module has the details.
 //!
 //! # Shutdown
 //!

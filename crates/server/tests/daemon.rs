@@ -1507,9 +1507,9 @@ fn a_client_that_stops_reading_doesnt_hold_its_connection_open() {
 }
 
 impl FrameClient {
-    /// Reads `pane`'s output frames without acking them until none comes
-    /// for a while; returns each frame's offset and wire length.
-    fn read_unacked(&mut self, pane: PaneHandle) -> Vec<(u64, usize)> {
+    /// Reads `pane`'s output and snapshot frames without acking them until
+    /// none comes for a while.
+    fn read_unacked(&mut self, pane: PaneHandle) -> Vec<Frame> {
         let socket = self.reader.get_ref();
         socket
             .set_read_timeout(Some(Duration::from_millis(500)))
@@ -1517,11 +1517,11 @@ impl FrameClient {
         let mut frames = Vec::new();
         loop {
             match frame::read_frame(&mut self.reader) {
-                Ok(Some(Frame::Output {
-                    pane: p,
-                    offset,
-                    data,
-                })) if p == pane => frames.push((offset, frame::HEADER_LEN + data.len())),
+                Ok(Some(f @ (Frame::Output { pane: p, .. } | Frame::Snapshot { pane: p, .. })))
+                    if p == pane =>
+                {
+                    frames.push(f)
+                }
                 Ok(other) => panic!("expected output of {pane}, got {other:?}"),
                 // Frames are written whole, so a timeout falls between two.
                 Err(frame::ReadError::Io(e))
@@ -1553,7 +1553,11 @@ fn output_past_the_window_waits_for_acks() {
     let (pane, _) = c.subscribe(&new.block);
 
     let unacked = c.read_unacked(pane);
-    let bytes: usize = unacked.iter().map(|f| f.1).sum();
+    assert!(
+        unacked.iter().all(|f| f.frame_type() == FrameType::Output),
+        "nothing is acked, so the window never had room for a snapshot"
+    );
+    let bytes: usize = unacked.iter().map(wire_len).sum();
     // The window starts at 32 KiB and may double once, on the snapshot's
     // ack; the last frame can carry 4 KiB of output (plus its header) past
     // it.
@@ -1563,18 +1567,80 @@ fn output_past_the_window_waits_for_acks() {
         unacked.len()
     );
     // An ack for the last frame covers all of them, and opens the window.
-    let (last, _) = *unacked.last().unwrap();
-    c.send(&Frame::Ack {
-        pane,
-        acked: FrameType::Output,
-        seq: last,
-    });
+    let end = c.ack_all(pane, &unacked);
     let more = c.read_unacked(pane);
     assert!(!more.is_empty(), "nothing after the ack");
-    let (first, _) = more[0];
-    let (end, len) = *unacked.last().unwrap();
+    let (Frame::Output { offset: at, .. } | Frame::Snapshot { offset: at, .. }) = more[0] else {
+        unreachable!("read_unacked reads only these")
+    };
+    assert!(at >= end, "the stream goes on after the acked frames");
+}
+
+fn wire_len(f: &Frame) -> usize {
+    f.to_bytes().unwrap().len()
+}
+
+impl FrameClient {
+    /// Acks the last of `frames` (all output), which covers the rest, and
+    /// returns the offset after them.
+    fn ack_all(&mut self, pane: PaneHandle, frames: &[Frame]) -> u64 {
+        let Some(Frame::Output { offset, data, .. }) = frames.last() else {
+            panic!("no output to ack")
+        };
+        self.send(&Frame::Ack {
+            pane,
+            acked: FrameType::Output,
+            seq: *offset,
+        });
+        offset + data.len() as u64
+    }
+}
+
+/// Snapshot-on-lag (#28): a client that falls more than two windows behind
+/// a flood gets a snapshot of the screen in place of the output it missed,
+/// then output from the snapshot's offset on, with no gap.
+#[test]
+fn a_client_that_falls_behind_gets_a_snapshot_instead_of_the_backlog() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["yes"]}))).unwrap();
+    let (pane, _) = c.subscribe(&new.block);
+    // The window fills, and while the client doesn't ack, the backlog goes
+    // past its cap: `yes` writes far more than 64 KiB in the half second
+    // read_unacked waits.
+    let unacked = c.read_unacked(pane);
+    let end = c.ack_all(pane, &unacked);
+
+    let frames = c.read_unacked(pane);
+    let Some(Frame::Snapshot {
+        offset: at,
+        more: false,
+        data,
+        ..
+    }) = frames.first()
+    else {
+        panic!("expected a snapshot first, got {:?}", frames.first())
+    };
+    assert!(*at > end, "the snapshot skips the backlog: {at} vs {end}");
+    let (header, vt) = SnapshotHeader::parse(data).unwrap();
+    assert_eq!((header.cols, header.rows), (80, 24));
+    assert_eq!(header.lines, 0, "a snapshot-on-lag is the screen only");
     assert!(
-        first >= end + (len - frame::HEADER_LEN) as u64,
-        "output frames go on after the acked ones"
+        header.scrollback > 0,
+        "it says how much scrollback there is"
     );
+    assert!(String::from_utf8_lossy(vt).contains("y\r\ny"));
+    // Output follows from the snapshot's offset, each frame where the last
+    // one ended.
+    let mut next = *at;
+    for f in &frames[1..] {
+        let Frame::Output { offset, data, .. } = f else {
+            panic!("expected output after the snapshot, got {f:?}")
+        };
+        assert_eq!(*offset, next, "a gap after the snapshot");
+        next += data.len() as u64;
+    }
+    assert!(next > *at, "no output after the snapshot");
 }

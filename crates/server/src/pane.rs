@@ -289,6 +289,13 @@ impl Jobs {
         self.requests.send(Msg::Run(job)).map_err(|_| stopped())?;
         rx.recv().map_err(|_| stopped())
     }
+
+    /// Queues `f` to run on the pane thread and returns without waiting, so
+    /// any thread may call it, the pane thread included. If the thread has
+    /// stopped, or stops before it gets to `f`, `f` is dropped unrun.
+    fn post(&self, f: impl FnOnce(&mut PaneState) + Send + 'static) {
+        let _ = self.requests.send(Msg::Run(Box::new(f)));
+    }
 }
 
 impl Pane {
@@ -541,6 +548,15 @@ impl PaneReader {
         f: impl FnOnce(u64, &dyn Terminal) -> R + Send + 'static,
     ) -> io::Result<R> {
         self.0.call(move |s| f(s.fed, &s.terminal))
+    }
+
+    /// Like [`at_offset`](Self::at_offset), but returns at once instead of
+    /// waiting for `f`, so it may be called from anywhere, the pane's own
+    /// sinks included (`f` then runs after the current chunk). If the pane
+    /// thread has stopped, or stops first, `f` is dropped without running:
+    /// whatever it owns is dropped then, on whichever thread that happens.
+    pub fn post_at_offset(&self, f: impl FnOnce(u64, &dyn Terminal) + Send + 'static) {
+        self.0.post(move |s| f(s.fed, &s.terminal));
     }
 }
 
