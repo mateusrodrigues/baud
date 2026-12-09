@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use baud_proto::methods::block::{Subscribe, Unsubscribe};
+use baud_proto::methods::block::{Scrollback, Subscribe, Unsubscribe};
 use baud_proto::methods::{
     ApiDescribe, ApiDescribeParams, ApiList, ApiListResult, Framing, Hello, HelloParams,
     HelloResult, MethodSummary, NoParams, Software, UnsupportedVersionData,
@@ -237,12 +237,37 @@ fn method_params_and_results_validate() {
     );
     assert_valid(&method_file::<Subscribe>("params"), &json!({"block": "1"}));
     assert_valid(
+        &method_file::<Subscribe>("params"),
+        &json!({"block": "1", "scrollback": 0, "resume": 4096}),
+    );
+    assert_invalid(
+        &method_file::<Subscribe>("params"),
+        &json!({"block": "1", "scrollback": -1}),
+    );
+    assert_valid(
         &method_file::<Subscribe>("result"),
-        &json!({"block": "block:x", "pane": 1, "offset": 0}),
+        &json!({"block": "block:x", "pane": 1, "offset": 0, "snapshot": true}),
     );
     assert_invalid(
         &method_file::<Subscribe>("result"),
-        &json!({"block": "block:x", "pane": 0, "offset": 0}),
+        &json!({"block": "block:x", "pane": 0, "offset": 0, "snapshot": true}),
+    );
+    assert_invalid(
+        &method_file::<Subscribe>("result"),
+        &json!({"block": "block:x", "pane": 1, "offset": 0}),
+    );
+    assert_valid(
+        &method_file::<Scrollback>("params"),
+        &json!({"block": "1", "start": 0, "count": 1000}),
+    );
+    assert_invalid(
+        &method_file::<Scrollback>("params"),
+        &json!({"block": "1", "start": 0, "count": 1001}),
+    );
+    assert_valid(
+        &method_file::<Scrollback>("result"),
+        &json!({"offset": 9, "scrollback": 20, "start": 18, "lines": 2,
+                "vt": "\x1b[1ma\x1b[0m\r\nb\r\n"}),
     );
     assert_valid(&method_file::<Unsubscribe>("params"), &json!({"pane": 3}));
     assert_invalid(&method_file::<Unsubscribe>("params"), &json!({"pane": 0}));

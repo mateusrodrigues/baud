@@ -1,7 +1,7 @@
 # Data plane
 
-Status: **draft**. Frames and acks are settled for protocol version 0;
-attach and flow control are still open. See [protocol.md](protocol.md) for
+Status: **draft**. Frames, acks and attach are settled for protocol
+version 0; flow control is still open. See [protocol.md](protocol.md) for
 transports and the handshake.
 
 The data plane carries terminal I/O as binary frames: output from server to
@@ -20,7 +20,7 @@ little-endian.
 | Bytes | Field | Meaning |
 |---|---|---|
 | 0 | `type` | the frame type (table below) |
-| 1 | `flags` | 0; reserved |
+| 1 | `flags` | bit 0 is `more` on a snapshot frame ([Snapshots](#snapshots)); every other bit, and every bit on other types, is 0 |
 | 2–5 | `pane` | u32: the pane handle, or 0 for a frame that isn't about a pane |
 | 6–13 | `seq` | u64: the sequence number; its meaning depends on the type |
 | 14–17 | `len` | u32: the payload's length in bytes, at most 1 MiB (1,048,576) |
@@ -36,18 +36,18 @@ Frame types:
 |---|---|---|---|---|---|
 | `0x01` | control | both | 0 | 0 | one JSON-RPC message: UTF-8 JSON text with no newline, not empty |
 | `0x10` | output | server | handle | pane output offset of the payload's first byte | PTY output, not empty |
-| `0x11` | snapshot | — | | | reserved (#26, #28) |
+| `0x11` | snapshot | server | handle | pane output offset the snapshot was taken at | a part of the snapshot ([Snapshots](#snapshots)), not empty |
 | `0x12` | closed | server | handle | pane output offset the stream ended at | empty |
 | `0x20` | input | client | handle | input offset of the payload's first byte | keystrokes or pasted text, not empty |
 | `0x21` | resize | — | | | reserved (#30) |
 | `0x22` | ack | client | handle | the acked frame's `seq` | 1 byte: the acked frame's type code |
 
 A receiver MUST reject a frame that breaks any of these rules: an unknown or
-reserved type, nonzero `flags`, a `pane` of 0 where the table names a handle
+reserved type, a `flags` bit the type doesn't define, a `pane` of 0 where the table names a handle
 or nonzero where it says 0, a nonzero `seq` on a control frame, a `len` over
 1 MiB or outside what the type allows, a control payload that isn't UTF-8 or
 holds a newline, an ack whose payload names a type that isn't acked (only
-output, so far), or a frame from the wrong side. A stream can't be
+output and snapshot), or a frame from the wrong side. A stream can't be
 resynchronized after a bad frame, so the receiver closes the connection; a
 server first sends a control frame with a JSON-RPC error response (`null`
 id): `parse_error` for bytes that aren't a valid frame, `invalid_request` for
@@ -56,14 +56,6 @@ input offset out of step, a handle never given out).
 
 Because decoding is strict, every valid frame has exactly one encoding.
 
-- **TODO**: the snapshot frame's payload: what it carries from the server's
-  terminal state (screen, styles, cursor, modes, images). (#26) libghostty-vt's
-  own snapshot, up to its READY record, carries all of that; see
-  [crates/vt/README.md](../crates/vt/README.md#snapshot-sizes-issue-33).
-- **Proposed** size budget (#33), from measured libghostty-vt snapshots and
-  the sync simulator: a snapshot frame's payload is compressed and aims at
-  16 KB, at most 32 KB; image pixels and scrollback aren't part of it and
-  follow it. Details and numbers in the same README.
 - **TODO**: whether resize is a frame or a control plane call. (#30)
 
 ### Panes and offsets
@@ -89,9 +81,10 @@ Because decoding is strict, every valid frame has exactly one encoding.
 
 ### Subscribing
 
-After `block.subscribe` answers, output frames for the new handle follow on
-the same connection, starting at the result's `offset`; none comes before the
-response. After `block.unsubscribe` answers, none follows. When the block
+After `block.subscribe` answers, frames for the new handle follow on the
+same connection: the snapshot frames if the result says `"snapshot": true`,
+then output frames starting at the result's `offset` ([Attach](#attach));
+none comes before the response. After `block.unsubscribe` answers, none follows. When the block
 closes (its program exited, or a client closed it), the server sends the rest
 of its output, then a `closed` frame, and retires the handle.
 
@@ -161,8 +154,11 @@ per-pane transport stream to lean on, so:
 
 Tracked in #25 and #27.
 
-The client acks every output frame, per pane: an ack frame with the output
-frame's handle, its type code as the payload, and its `seq`. An ack also
+The client acks every output frame, and every snapshot once, per pane: an
+ack frame with the frame's handle, its type code as the payload, and its
+`seq`. A snapshot sent in several frames is acked once, after its last frame
+(the one without `more`), with the snapshot's `seq`; the server counts it in
+flight, all its frames' bytes, from when it writes that last frame. An ack also
 covers every earlier frame of that pane, so a client MAY ack only the last of
 several frames it read together; the server matches an ack to the oldest
 unacked frame of that pane with that type and `seq`. An ack that matches no
@@ -228,29 +224,99 @@ growing with the flood, and the PTY reader never blocks on a client.
 
 Tracked in #26.
 
-On attach, the server sends a snapshot of the pane's visible screen plus
-recent scrollback, serialized from its own terminal state, then streams output
-frames with byte offsets that continue from the snapshot's.
+On attach (`block.subscribe`, see [control-plane.md](control-plane.md)), the
+server sends a snapshot of the pane: its screen plus recent scrollback,
+serialized from its own terminal state. Output frames follow, with byte
+offsets that continue from the snapshot's. A client that resumes from an
+offset its terminal is already at gets the output from there instead, if the
+server still has it ([Resuming](#resuming)).
 
 A pane's byte offset counts the bytes of PTY output the server has fed to its
 terminal, from 0 when the program starts. A snapshot at offset `n` reflects
 output bytes `0..n` and nothing after, so the output frames that follow it
 start at `n`. An offset is wherever a PTY read ended, so it can fall inside an
-escape sequence or a UTF-8 character.
+escape sequence or a UTF-8 character; the snapshot carries that state too.
 
-After a snapshot-on-lag the client has skipped output it never saw. It fetches
-the skipped scrollback from the server on demand. The server reads scrollback
-as a range of lines numbered from the oldest it still keeps, so numbers shift
-as old lines are trimmed; each read reports the offset it was taken at and how
-many lines there were.
+### Snapshots
 
-- **TODO**: the attach and detach calls (control plane), how much scrollback
-  an attach sends, and the scrollback fetch call. (#26)
-- **TODO**: how a snapshot whose offset falls inside an escape sequence or a
-  UTF-8 character carries the parser state, or whether the server only
-  snapshots between sequences. (#26)
-- **TODO**: how a client that reconnects resumes from its last offset instead
-  of a full snapshot. (#26)
+A snapshot is one message, sent in snapshot frames of at most 64 KiB of
+payload each, like output. Every frame has the snapshot's offset as its
+`seq`, and every frame but the last sets `more` (flags bit 0). The client
+joins the payloads in order; once a frame without `more` arrives it has the
+whole snapshot, and acks it once. No other frame for that pane comes between
+a snapshot's frames.
+
+The joined payload is a 12-byte header, then VT bytes. Integers are
+little-endian.
+
+| Bytes | Field | Meaning |
+|---|---|---|
+| 0–1 | `cols` | u16: the pane's width in cells, not 0 |
+| 2–3 | `rows` | u16: the pane's height in cells, not 0 |
+| 4–7 | `lines` | u32: lines of scrollback the VT bytes rebuild above the screen |
+| 8–11 | `scrollback` | u32: lines of scrollback the pane held at the snapshot's offset, `lines` of them included |
+| 12– | VT bytes | the terminal's state, as bytes to feed a terminal |
+
+Fed to a new terminal of `cols` by `rows` (with room for at least `lines`
+lines of scrollback), the VT bytes rebuild the pane's terminal as of the
+snapshot's offset:
+
+- the newest `lines` lines of scrollback, then the screen, with their text,
+  styles, hyperlinks and soft wraps;
+- the cursor (position, style, visibility, and a pending wrap at the right
+  margin);
+- the terminal modes (application cursor keys and keypad, bracketed paste,
+  mouse reporting, auto-wrap, focus reporting and the like), including the
+  alternate screen;
+- the parser's state: if the offset falls inside an escape sequence or a
+  UTF-8 character, the bytes of it received so far come last, so the output
+  frames that follow finish it. A sequence that is still open past 64 KiB is
+  cut back to its introducer.
+
+What isn't rebuilt yet: the palette (OSC 4/10/11 changes) and the window
+title, images, and while the alternate screen is active, the primary screen
+behind it (only the alternate screen and its cursor are rebuilt). Exactly
+which minor state (scroll region, tab stops, character sets) a snapshot
+carries can differ between server builds; a client MUST NOT depend on more
+than the list above.
+
+The VT bytes are ordinary terminal output, so a client feeds them to the same
+terminal engine as output frames, and needs no parser of its own. They
+carry no title or OSC 7501/7577 sequences; the control plane reports those.
+
+`block.subscribe` takes `scrollback`, the most lines the snapshot carries
+(default 1,000). Lines it leaves out, numbered `0..scrollback - lines` from
+the oldest the server keeps, can be read later with `block.scrollback`.
+
+### Scrollback on demand
+
+A client fetches scrollback the snapshot left out with `block.scrollback`,
+also after a snapshot-on-lag (#28), when it has skipped output it never saw.
+The server reads scrollback as a range of lines numbered from the oldest it
+still keeps, so numbers shift as old lines are trimmed; each read reports the
+offset it was taken at and how many lines there were. A read returns up to
+1,000 lines, and stops early rather than return more than 128 KiB, so the
+response fits in one control frame; a client reads on from where it stopped.
+It returns the lines as VT bytes (in a JSON string) that, fed to a new
+terminal of the pane's width, write them one per line, styles included,
+starting at the cursor; the lines' order and soft wraps are kept.
+
+### Resuming
+
+A client that already has the pane's terminal up to offset `k` (it lost its
+connection, or unsubscribed for a while) passes `resume: k` to
+`block.subscribe`. If the server still has the pane's output from `k` on, the
+result says `"snapshot": false` and `offset: k`, and output frames follow
+from `k`: the client's terminal carries on as if it had never left. Otherwise
+the server sends a snapshot as on any attach, and the result's `offset` is
+the snapshot's. A `resume` past the pane's current offset is an error
+(`invalid_params`).
+
+The server keeps at least the last 256 KiB of each pane's output for this.
+An offset only means something for one run of the block's program: a
+client resumes only from an offset it got from this server since that
+program started. How a client tells runs apart (after a server restart, or
+once a block's program can be restarted) is left to #69.
 
 ## Pane size
 

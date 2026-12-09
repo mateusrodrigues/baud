@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ScrollbackResult",
+  "type": "object",
+  "properties": {
+    "lines": {
+      "description": "How many lines were read: at most `count`, fewer at the end of the\nscrollback or when they would have taken more than 128 KiB of VT\ntext.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 1000,
+      "minimum": 0
+    },
+    "offset": {
+      "description": "The output offset the lines were read at: they reflect the pane's\noutput before it and none after.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
+    "scrollback": {
+      "description": "Lines of scrollback the pane held at that offset.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "start": {
+      "description": "The number of the first line read: `start`, or `scrollback` if that\nwas past the end.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "vt": {
+      "description": "The lines as VT text, oldest first: their text, styles and\nhyperlinks, as printed from the start of an empty line in the default\nstyle. A line that soft-wraps runs on into the next; every other\nline ends with CR LF. It ends in the default style, so the text of\nconsecutive reads joins up. Printed to a terminal as wide as the\npane, it shows the lines as the pane did.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "offset",
+    "scrollback",
+    "start",
+    "lines",
+    "vt"
+  ]
+}

@@ -20,7 +20,11 @@ every packaging target have Zig.
 - `Terminal` trait: `new`, `feed`, `resize`, `size`, `cursor`, `snapshot`
   (rows of cells: grapheme, width, soft-wrap flag), `scrollback_len` and
   `scrollback` (a range of scrollback lines, oldest first, in the same
-  rows), `set_osc_handler`, `set_pty_writer`. Not `Send`, because
+  rows), `replay` (the terminal's state as VT bytes that rebuild it in a new
+  terminal: the screen, the newest scrollback lines, styles, hyperlinks,
+  cursor, modes and the parser's pending bytes; the server's attach
+  snapshot), `scrollback_vt` (scrollback lines as VT bytes),
+  `set_osc_handler`, `set_pty_writer`. Not `Send`, because
   libghostty-vt isn't thread-safe: keep each terminal on one thread.
   libghostty-vt trims scrollback a whole page at a time (a few hundred lines
   at 80 columns), so it holds from about a page fewer than the configured
@@ -37,7 +41,9 @@ every packaging target have Zig.
   OSC). It splits the stream at each terminator, so when the handler runs the
   engine has processed exactly the bytes up to the end of that OSC. One
   deliberate difference: CAN and SUB abort an OSC without reporting it.
-  Bodies over 64 KiB are dropped. It scans at about 1.3 GiB/s: small next
+  Bodies over 64 KiB are dropped. It also keeps the bytes of an unfinished
+  escape sequence or UTF-8 character (`pending`, up to 64 KiB), which
+  `replay` appends last. It scans at about 1.3 GiB/s: small next
   to `alacritty_terminal`, but about a fifth on top of libghostty-vt's own
   parse time.
 - `GhosttyTerminal::encode_snapshot`: libghostty-vt's own snapshot of the
@@ -46,8 +52,10 @@ every packaging target have Zig.
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
   OSC 7501 reaching the handler (split across two reads), 7577 and known OSCs,
   ordering against engine replies, text, cursor, resize, wide characters,
-  wrapping, DSR replies, and scrollback reads (ranges past the end, the
-  alternate screen, trimming at the limit). `src/ghostty.rs` also tests libghostty-vt's
+  wrapping, DSR replies, scrollback reads (ranges past the end, the
+  alternate screen, trimming at the limit), and replays (split at every byte
+  of a sample, the alternate screen, a pending wrap; with both backends on,
+  each one's replay loads in the other). `src/ghostty.rs` also tests libghostty-vt's
   native hooks directly.
 
 ```sh
@@ -93,6 +101,15 @@ directory. `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides the Zig optimize mode
 (debug profiles default to `Debug`, release to `ReleaseFast`), and
 `LIBGHOSTTY_VT_SYS_CPU` the CPU model.
 
+**Test with `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe`**, as CI does. A
+`Debug` libghostty-vt takes about 1.7 ms per line of plain output, whatever
+the scrollback size: feeding 131,072 lines of `y` (one 256 KiB PTY buffer)
+takes about 3.5 minutes. `ReleaseSafe` does it in about 13 ms and keeps
+Zig's safety checks. Under `Debug`, server tests that run `yes` in a pane
+take minutes or time out, because stopping a pane waits for the feed in
+progress (#136). The first `ReleaseSafe` build of libghostty-vt is slower
+(about 4.5 minutes on 4 threads).
+
 Build time on an 8-thread x86_64 Linux machine (cold, including the clone):
 
 | Build | Wall time |
@@ -133,12 +150,18 @@ What needs more than Zig:
   needs the Windows SDK and MSVC headers, so build on Windows (or use the GNU
   ABI).
 - **The bindings' `build.rs` maps only some Rust targets to Zig targets**
-  (Linux gnu/musl, macOS, Windows, Android, wasm). Cross builds to
-  `aarch64-apple-ios*` or `*-freebsd` panic in `build.rs`, even on a macOS
-  host for iOS. Fix upstream (a few lines), or build libghostty-vt ourselves
-  and point the bindings at it.
-- A native FreeBSD build needs Zig on FreeBSD (Zig ships FreeBSD binaries);
-  not tried.
+  (Linux gnu/musl, macOS, Windows, Android, wasm), and only uses that map
+  when cross-compiling: a native build lets Zig detect the host. Cross
+  builds to `*-freebsd` panic in `build.rs` with "unsupported Rust target";
+  adding `x86_64-unknown-freebsd => x86_64-freebsd` and
+  `aarch64-unknown-freebsd => aarch64-freebsd` to the map fixes them (tried:
+  `cargo build -p baud-vt --features ghostty --target
+  x86_64-unknown-freebsd` on Linux then builds). iOS goes through
+  ghostty's xcframework instead and needs a macOS host.
+- **FreeBSD builds natively** with Zig's official FreeBSD binaries (FreeBSD's
+  own `lang/zig` port can lag behind 0.17.x) and git, which the bindings'
+  `build.rs` uses to clone ghostty. The `freebsd` CI job builds and tests
+  the server and this crate this way on FreeBSD 15.1, x86_64.
 
 ## Does libghostty-vt expose a hook for custom OSC?
 
@@ -189,11 +212,11 @@ structs), and says CI checks it. Before 1.0 the header said the API "is not
 yet stable and is definitely going to change", which matches what the plan
 assumed.
 
-The snapshot byte format (`ghostty_snapshot_encode` and the decoder, useful
-for attach)
-is versioned separately and may change in any release. If the server sends
-ghostty snapshots to clients, version them, or keep server and clients on the
-same libghostty-vt.
+The snapshot byte format (`ghostty_snapshot_encode` and the decoder) is
+versioned separately and may change in any release, and only libghostty-vt
+reads it. So attach doesn't use it: the server's snapshots are VT bytes
+(`replay`, built on libghostty-vt's VT formatter), which any terminal engine
+reads and which don't tie clients to the server's libghostty-vt.
 
 The Rust bindings are the less stable part: third-party, pre-1.0, and they
 changed a lot between 0.2.2 and master (one terminal lifetime instead of two,
@@ -407,7 +430,8 @@ Open points for attach (#26) and snapshot-on-lag (#28):
 - **Third-party bindings.** `libghostty-rs` is not part of ghostty; we pin an
   unreleased revision. If it stalls, maintaining our own thin `-sys` over the
   stable C ABI is feasible (bindgen over `ghostty/vt.h`).
-- **Target gaps in the bindings' `build.rs`** (iOS, FreeBSD); see above.
+- **Target gap in the bindings' `build.rs`**: cross builds to FreeBSD
+  (native ones work); see above.
 - **Not thread-safe.** One terminal per thread. The server needs a per-pane
   thread or a local executor.
 - **Panics in effect callbacks abort.** Any native-hook code must not panic.

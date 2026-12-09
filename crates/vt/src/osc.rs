@@ -10,9 +10,18 @@
 //! One deliberate difference: CAN and SUB abort an OSC without reporting it.
 //! Ghostty still dispatches the partial OSC there; aborting is what ECMA-48
 //! asks for and is the safer choice for OSC 7577.
+//!
+//! The tap also keeps the bytes the parser is in the middle of
+//! ([`OscTap::pending`]): an unfinished escape sequence or UTF-8 character
+//! at the end of what it was fed. A snapshot taken there replays them last,
+//! so the terminal that loads it is mid-sequence exactly where this one is.
 
 /// Default upper bound on an OSC body, in bytes. Longer OSCs are dropped.
 pub const DEFAULT_MAX_OSC_LEN: usize = 64 * 1024;
+
+/// The most bytes of an unfinished sequence [`OscTap::pending`] keeps. Past
+/// it, only the sequence's introducer is kept; see there.
+pub const MAX_PENDING: usize = 64 * 1024;
 
 /// How an OSC sequence ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,22 @@ pub struct OscTap {
     buf: Vec<u8>,
     overflow: bool,
     max_len: usize,
+    /// The unfinished escape sequence, from its ESC (or 8-bit C1
+    /// introducer), without the C0 controls executed inside it. Empty in
+    /// the ground state.
+    seq: Vec<u8>,
+    /// How much of `seq` is the introducer: everything up to the state the
+    /// sequence is in now (`ESC ]` for an OSC, `ESC P 1 q` for a DCS).
+    intro: usize,
+    /// `seq` went past [`MAX_PENDING`] and was cut back to its introducer;
+    /// the rest of the sequence isn't kept.
+    seq_over: bool,
+    /// An unfinished UTF-8 character in the ground state: its bytes so far,
+    /// and the range the next byte must fall in to continue it.
+    utf8: [u8; 4],
+    utf8_len: usize,
+    utf8_need: usize,
+    utf8_next: (u8, u8),
 }
 
 impl Default for OscTap {
@@ -105,6 +130,35 @@ impl OscTap {
             buf: Vec::new(),
             overflow: false,
             max_len,
+            seq: Vec::new(),
+            intro: 0,
+            seq_over: false,
+            utf8: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+            utf8_next: (0x80, 0xbf),
+        }
+    }
+
+    /// The bytes the parser is in the middle of: an unfinished escape
+    /// sequence or UTF-8 character at the end of everything fed so far, or
+    /// nothing if the parser is in its ground state.
+    ///
+    /// They are kept so a snapshot can carry the parser's state: replayed
+    /// into a fresh parser after a state that ends in ground, they leave it
+    /// mid-sequence exactly where this one is, so the bytes that follow are
+    /// read the same way by both. C0 controls the parser executed inside the
+    /// sequence (a CR inside a CSI, say) are left out, since they already
+    /// took effect. A sequence longer than [`MAX_PENDING`] (a large OSC 52
+    /// or image, still arriving) is cut back to its introducer, such as
+    /// `ESC ]`: the parser that replays it is in the same kind of string,
+    /// so it still finds the end where this one does, but it misses the
+    /// start of the string's content.
+    pub fn pending(&self) -> &[u8] {
+        if self.state == State::Ground {
+            &self.utf8[..self.utf8_len]
+        } else {
+            &self.seq
         }
     }
 
@@ -128,6 +182,7 @@ impl OscTap {
                         start = i + 1;
                         self.dispatch(OscTerminator::St, &mut on_osc);
                         self.state = State::Ground;
+                        self.end_seq();
                         i += 1;
                     } else {
                         // The ESC ended the OSC and starts a new sequence;
@@ -135,7 +190,7 @@ impl OscTap {
                         engine(&bytes[start..i]);
                         start = i;
                         self.dispatch(OscTerminator::Esc, &mut on_osc);
-                        self.state = State::Escape;
+                        self.start_seq(State::Escape, 0x1b);
                     }
                     continue;
                 }
@@ -145,20 +200,30 @@ impl OscTap {
                         start = i + 1;
                         self.dispatch(OscTerminator::Bel, &mut on_osc);
                         self.state = State::Ground;
+                        self.end_seq();
                     }
-                    0x1b => self.state = State::OscEscape,
+                    0x1b => {
+                        self.state = State::OscEscape;
+                        // Kept even past the cap: without it, a replay would
+                        // read the `\` of an ST as part of the string.
+                        if self.seq_over || self.seq.len() >= MAX_PENDING {
+                            self.seq.truncate(self.intro);
+                            self.seq_over = true;
+                        }
+                        self.seq.push(b);
+                    }
                     0x18 | 0x1a => {
                         self.reset_buf();
                         self.state = State::Ground;
+                        self.end_seq();
                     }
-                    0x20.. => self.put(b),
+                    0x20.. => {
+                        self.put(b);
+                        self.push_seq(b);
+                    }
                     _ => {} // other C0 controls are ignored inside an OSC
                 },
-                State::Ground => {
-                    if b == 0x1b {
-                        self.state = State::Escape;
-                    }
-                }
+                State::Ground => self.step_ground(b),
                 _ => self.step_escape_states(b),
             }
             i += 1;
@@ -168,52 +233,141 @@ impl OscTap {
         }
     }
 
+    /// One byte in the ground state, where bytes are UTF-8 text.
+    fn step_ground(&mut self, b: u8) {
+        if self.utf8_need > 0 {
+            let (lo, hi) = self.utf8_next;
+            if (lo..=hi).contains(&b) {
+                self.utf8[self.utf8_len] = b;
+                self.utf8_len += 1;
+                self.utf8_need -= 1;
+                self.utf8_next = (0x80, 0xbf);
+                if self.utf8_need == 0 {
+                    self.utf8_len = 0;
+                }
+                return;
+            }
+            // Not a continuation: the decoder replaces the partial character
+            // and reads this byte afresh.
+            self.utf8_len = 0;
+            self.utf8_need = 0;
+        }
+        // The ranges of well-formed UTF-8 (Unicode table 3-7): what the
+        // second byte may be depends on the first.
+        let (need, next) = match b {
+            0x1b => return self.start_seq(State::Escape, b),
+            0xc2..=0xdf => (1, (0x80, 0xbf)),
+            0xe0 => (2, (0xa0, 0xbf)),
+            0xe1..=0xec | 0xee..=0xef => (2, (0x80, 0xbf)),
+            0xed => (2, (0x80, 0x9f)),
+            0xf0 => (3, (0x90, 0xbf)),
+            0xf1..=0xf3 => (3, (0x80, 0xbf)),
+            0xf4 => (3, (0x80, 0x8f)),
+            _ => return,
+        };
+        self.utf8[0] = b;
+        self.utf8_len = 1;
+        self.utf8_need = need;
+        self.utf8_next = next;
+    }
+
     fn step_escape_states(&mut self, b: u8) {
         // "Anywhere" transitions (every state but ground and OSC).
         match b {
-            0x1b => return self.state = State::Escape,
+            0x1b => return self.start_seq(State::Escape, b),
             0x18 | 0x1a | 0x9c | 0x80..=0x8f | 0x91..=0x97 | 0x99 | 0x9a => {
-                return self.state = State::Ground;
+                self.state = State::Ground;
+                return self.end_seq();
             }
-            0x9d => return self.enter_osc(),
-            0x9b => return self.state = State::Csi,
-            0x90 => return self.state = State::DcsHeader,
-            0x98 | 0x9e | 0x9f => return self.state = State::String,
+            0x9d => {
+                self.start_seq(State::Osc, b);
+                return self.reset_buf();
+            }
+            0x9b => return self.start_seq(State::Csi, b),
+            0x90 => return self.start_seq(State::DcsHeader, b),
+            0x98 | 0x9e | 0x9f => return self.start_seq(State::String, b),
             _ => {}
         }
-        match self.state {
+        // C0 controls inside an escape sequence are executed (or ignored)
+        // as they come, not kept as part of it; inside a string they are
+        // its content.
+        if b < 0x20 && self.state != State::String {
+            return;
+        }
+        let next = match self.state {
             State::Escape => match b {
-                b'[' => self.state = State::Csi,
-                b']' => self.enter_osc(),
-                b'P' => self.state = State::DcsHeader,
-                b'X' | b'^' | b'_' => self.state = State::String,
-                0x20..=0x2f => self.state = State::EscapeIntermediate,
-                0x30..=0x7e => self.state = State::Ground,
-                _ => {}
+                b'[' => State::Csi,
+                b']' => {
+                    self.reset_buf();
+                    State::Osc
+                }
+                b'P' => State::DcsHeader,
+                b'X' | b'^' | b'_' => State::String,
+                0x20..=0x2f => State::EscapeIntermediate,
+                0x30..=0x7e => State::Ground,
+                _ => State::Escape,
             },
-            State::EscapeIntermediate => {
-                if (0x30..=0x7e).contains(&b) {
-                    self.state = State::Ground;
+            State::EscapeIntermediate | State::Csi if (0x30..=0x7e).contains(&b) => {
+                if self.state == State::Csi && b < 0x40 {
+                    State::Csi
+                } else {
+                    State::Ground
                 }
             }
-            State::Csi => {
-                if (0x40..=0x7e).contains(&b) {
-                    self.state = State::Ground;
-                }
-            }
-            State::DcsHeader => {
-                if (0x40..=0x7e).contains(&b) {
-                    self.state = State::String;
-                }
-            }
-            State::String => {}
-            State::Ground | State::Osc | State::OscEscape => unreachable!(),
+            State::DcsHeader if (0x40..=0x7e).contains(&b) => State::String,
+            state => state,
+        };
+        if next == State::Ground {
+            self.state = next;
+            return self.end_seq();
+        }
+        self.push_seq(b);
+        if next != self.state {
+            // The bytes so far introduce the part of the sequence this
+            // state reads.
+            self.state = next;
+            self.intro = self.seq.len();
         }
     }
 
-    fn enter_osc(&mut self) {
-        self.reset_buf();
-        self.state = State::Osc;
+    /// Starts a new sequence at `b`, an ESC or an 8-bit C1 introducer,
+    /// dropping any unfinished one. A C1 introducer is kept as its 7-bit
+    /// form: a replay feeds the pending bytes from the ground state, where
+    /// bytes are UTF-8 and a C1 byte isn't an introducer.
+    fn start_seq(&mut self, state: State, b: u8) {
+        self.state = state;
+        self.seq.clear();
+        match b {
+            0x80..=0x9f => self.seq.extend_from_slice(&[0x1b, b - 0x40]),
+            _ => self.seq.push(b),
+        }
+        self.intro = self.seq.len();
+        self.seq_over = false;
+        self.utf8_len = 0;
+        self.utf8_need = 0;
+    }
+
+    /// Keeps `b` as part of the unfinished sequence, up to [`MAX_PENDING`].
+    fn push_seq(&mut self, b: u8) {
+        if self.seq_over {
+            return;
+        }
+        if self.seq.len() >= MAX_PENDING {
+            self.seq.truncate(self.intro);
+            self.seq_over = true;
+            return;
+        }
+        self.seq.push(b);
+    }
+
+    /// The sequence ended: back to the ground state.
+    fn end_seq(&mut self) {
+        self.seq.clear();
+        if self.seq.capacity() > 4096 {
+            self.seq.shrink_to(4096);
+        }
+        self.intro = 0;
+        self.seq_over = false;
     }
 
     fn put(&mut self, b: u8) {
@@ -357,6 +511,80 @@ mod tests {
         let mut tap = OscTap::new(8);
         let (got, _) = run(&mut tap, &[b"\x1b]7501;0123456789\x07\x1b]7501;ok\x07"]);
         assert_eq!(got, vec![("7501;ok".into(), OscTerminator::Bel)]);
+    }
+
+    /// Feeds `chunks` to a fresh tap and returns what it has pending.
+    fn pending(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut tap = OscTap::default();
+        run(&mut tap, chunks);
+        tap.pending().to_vec()
+    }
+
+    #[test]
+    fn nothing_pending_in_ground() {
+        assert_eq!(
+            pending(&[b"plain \x1b[1mbold\x1b[0m \x1b]2;t\x07 \xc3\xa9"]),
+            b""
+        );
+        assert_eq!(
+            pending(&[b"\x1bPq#0\x1b\\", b"\x1b_Gx\x1b\\", b"\x1b(0"]),
+            b""
+        );
+    }
+
+    #[test]
+    fn unfinished_sequences_are_pending() {
+        assert_eq!(pending(&[b"abc\x1b[1;3"]), b"\x1b[1;3");
+        assert_eq!(pending(&[b"abc\x1b"]), b"\x1b");
+        assert_eq!(pending(&[b"\x1b]2;ti", b"tle"]), b"\x1b]2;title");
+        assert_eq!(pending(&[b"\x1b]2;t\x1b"]), b"\x1b]2;t\x1b");
+        assert_eq!(pending(&[b"\x1bP1$", b"qm"]), b"\x1bP1$qm");
+        assert_eq!(pending(&[b"\x1b(", b""]), b"\x1b(");
+        // An 8-bit C1 introducer starts a sequence inside another one. It is
+        // kept in its 7-bit form, which a replay from the ground state reads.
+        assert_eq!(pending(&[b"\x1b[\x9b2"]), b"\x1b[2");
+        assert_eq!(pending(&[b"\x1b[\x9d2;t"]), b"\x1b]2;t");
+        assert_eq!(pending(&[b"\x1b[\x90q"]), b"\x1bPq");
+    }
+
+    #[test]
+    fn executed_controls_and_cancelled_sequences_are_not_pending() {
+        // The CR ran when it arrived; replaying it would run it again.
+        assert_eq!(pending(&[b"\x1b[1\r;3"]), b"\x1b[1;3");
+        // ESC starts over; CAN and SUB cancel.
+        assert_eq!(pending(&[b"\x1b[12\x1b[3"]), b"\x1b[3");
+        assert_eq!(pending(&[b"\x1b[12\x18"]), b"");
+        assert_eq!(pending(&[b"\x1b]2;t\x1a"]), b"");
+    }
+
+    #[test]
+    fn unfinished_utf8_is_pending() {
+        assert_eq!(pending(&[b"a\xe2\x9c"]), b"\xe2\x9c");
+        assert_eq!(pending(&[b"a\xe2", b"\x9c", b"\x93"]), b"");
+        assert_eq!(pending(&[b"\xf0\x9f\x98"]), b"\xf0\x9f\x98");
+        // Not a valid second byte after E0: the decoder already replaced
+        // the E0, and 0x80 on its own is no lead byte.
+        assert_eq!(pending(&[b"\xe0\x80"]), b"");
+        // A new lead byte replaces the partial character and starts its own.
+        assert_eq!(pending(&[b"\xe2\xc3"]), b"\xc3");
+        assert_eq!(pending(&[b"\xc3\x1b["]), b"\x1b[");
+    }
+
+    #[test]
+    fn long_strings_are_cut_back_to_their_introducer() {
+        let body = vec![b'A'; MAX_PENDING + 10];
+        let osc = [b"\x1b]52;c;".as_slice(), &body].concat();
+        assert_eq!(pending(&[&osc]), b"\x1b]");
+        let dcs = [b"\x1bP0;1q".as_slice(), &body].concat();
+        assert_eq!(pending(&[&dcs]), b"\x1bP0;1q");
+        // The cut sequence still ends normally, and the next one is kept.
+        let after = [osc.as_slice(), b"\x07x\x1b["].concat();
+        assert_eq!(pending(&[&after]), b"\x1b[");
+        // The ESC that may start its ST is kept, past the cap too.
+        let esc = [osc.as_slice(), b"\x1b"].concat();
+        assert_eq!(pending(&[&esc]), b"\x1b]\x1b");
+        let full = [b"\x1b]".as_slice(), &vec![b'A'; MAX_PENDING - 2], b"\x1b"].concat();
+        assert_eq!(pending(&[&full]), b"\x1b]\x1b");
     }
 
     #[test]

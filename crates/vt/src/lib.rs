@@ -14,6 +14,11 @@
 //! OSC to the handler set with [`Terminal::set_osc_handler`]. The tap splits
 //! the stream at each OSC terminator, so when the handler runs the engine has
 //! processed exactly the bytes up to and including that OSC.
+//!
+//! A terminal's state also comes out as VT bytes ([`Terminal::replay`]):
+//! fed to a new terminal, they rebuild it. The server sends them to a client
+//! that attaches to a pane, and the client's own terminal parses them like
+//! any other output.
 
 mod osc;
 
@@ -24,7 +29,16 @@ mod alacritty;
 #[cfg(feature = "ghostty")]
 mod ghostty;
 
-pub use osc::{DEFAULT_MAX_OSC_LEN, Osc, OscTap, OscTerminator};
+pub use osc::{DEFAULT_MAX_OSC_LEN, MAX_PENDING, Osc, OscTap, OscTerminator};
+
+/// Replay bytes that wrap a line ending in the spacer a wide character that
+/// didn't fit leaves, from that line's last column, when the next line
+/// doesn't start with a wide character: print one (the terminal puts the
+/// spacer there and wraps), then erase the line it went to, which is written
+/// next. Not with ECH: erasing just the character takes the spacer away
+/// too in libghostty-vt.
+#[cfg(any(feature = "alacritty", feature = "ghostty"))]
+const WIDE_WRAP: &[u8] = "\u{4e2d}\r\x1b[K".as_bytes();
 
 #[cfg(feature = "alacritty")]
 pub use alacritty::AlacrittyTerminal;
@@ -110,19 +124,9 @@ impl Row {
     }
 }
 
-/// The visible (active) screen at one point in time.
-///
-/// Text, layout and the cursor only. Still missing, for attach to send a
-/// screen a client can render as the server sees it:
-///
-/// - styles and colors (SGR attributes, the palette and default colors),
-/// - hyperlinks (OSC 8),
-/// - terminal modes (alternate screen, cursor keys, bracketed paste, mouse
-///   reporting and the like) and the cursor's shape,
-/// - the title and working directory,
-/// - images,
-/// - the parser's state, when the snapshot falls inside an escape sequence
-///   or a UTF-8 character.
+/// The visible (active) screen at one point in time: text, layout and the
+/// cursor, for tests and tools that read a screen. Styles, modes and the
+/// rest of the state are in a [`Replay`].
 ///
 /// The scrollback above the screen is read separately, a range at a time,
 /// with [`Terminal::scrollback`]; [`scrollback_len`](Self::scrollback_len)
@@ -136,6 +140,22 @@ pub struct Snapshot {
     /// Lines of scrollback above the screen: [`Terminal::scrollback_len`]
     /// at the time of the snapshot.
     pub scrollback_len: usize,
+}
+
+/// A terminal's state as VT bytes, from [`Terminal::replay`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replay {
+    /// The terminal's size: what the terminal that replays `bytes` must
+    /// have.
+    pub size: Size,
+    /// Lines of scrollback `bytes` rebuild above the screen: the newest
+    /// ones, as many as asked for and the terminal had.
+    pub scrollback_lines: usize,
+    /// Lines of scrollback the terminal held ([`Terminal::scrollback_len`]),
+    /// `scrollback_lines` of them included.
+    pub scrollback_len: usize,
+    /// The VT bytes. See [`Terminal::replay`] for what they rebuild.
+    pub bytes: Vec<u8>,
 }
 
 /// Receives every complete OSC sequence; see [`Terminal::set_osc_handler`].
@@ -190,6 +210,43 @@ pub trait Terminal {
     /// The part of `range` past the end is ignored, so the result may be
     /// shorter than the range, or empty. Rows have the screen's width.
     fn scrollback(&self, range: Range<usize>) -> Vec<Row>;
+
+    /// The terminal's state as VT bytes, with the newest `scrollback` lines
+    /// of scrollback (or all there are, if fewer).
+    ///
+    /// Fed to a new terminal of the same size (one that keeps at least that
+    /// much scrollback), the bytes rebuild:
+    ///
+    /// - the scrollback lines, which scroll off the top into its
+    ///   scrollback, then the screen: text, styles and colors (SGR),
+    ///   hyperlinks (OSC 8), and which lines soft-wrap;
+    /// - the cursor: position (a pending wrap included), visibility, the
+    ///   style and hyperlink new text gets;
+    /// - the modes that differ from their defaults: the alternate screen,
+    ///   cursor keys, keypad, mouse reporting, bracketed paste, focus
+    ///   reports, autowrap and the like;
+    /// - the parser's state: the unfinished escape sequence or UTF-8
+    ///   character at the end of the output, if any ([`OscTap::pending`]).
+    ///   The bytes end with it, so the output that follows parses the same
+    ///   way in both terminals.
+    ///
+    /// Not included: the palette (the client keeps its own theme), the
+    /// title, and images. While the alternate screen is active only it is
+    /// rebuilt: the primary screen comes back blank, without scrollback.
+    /// Each backend writes the state it has its own way, so the bytes
+    /// differ between backends; on the alacritty fallback the scrolling
+    /// region, origin mode, tab stops and character sets are left out too.
+    fn replay(&self, scrollback: usize) -> Replay;
+
+    /// The scrollback lines in `range` as VT bytes: their text, styles and
+    /// hyperlinks, oldest first, as printed from the start of an empty line
+    /// in the default style. A line that soft-wraps runs on into the next
+    /// one; every other line ends with CR LF. The bytes end in the default
+    /// style, so the bytes of consecutive ranges join up.
+    ///
+    /// Lines are numbered as for [`scrollback`](Self::scrollback), and the
+    /// part of `range` past the end is ignored.
+    fn scrollback_vt(&self, range: Range<usize>) -> Vec<u8>;
 
     /// Sets the handler for OSC sequences.
     ///

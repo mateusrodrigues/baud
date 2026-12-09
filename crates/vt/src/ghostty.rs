@@ -11,12 +11,14 @@ use std::ops::Range;
 
 use libghostty_vt::effect::{self, OnPtyWrite};
 use libghostty_vt::error::Error;
+use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::CellWide;
+use libghostty_vt::selection::Selection;
 
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Row, Size, Snapshot, Terminal,
-    clamp_range, clamp_size,
+    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
+    WIDE_WRAP, clamp_range, clamp_size,
 };
 
 type Engine = libghostty_vt::Terminal<'static>;
@@ -72,22 +74,120 @@ impl GhosttyTerminal {
         Row { cells, wrapped }
     }
 
-    /// Appends libghostty-vt's own snapshot of the whole terminal to `out`:
-    /// both screens with styles, hyperlinks, modes, the cursor and Kitty
-    /// images, then all of the scrollback the engine holds (which can be up
-    /// to a page more than [`Config::scrollback_lines`]).
+    /// Formats the rows from `start` to the bottom-right of `end` as VT,
+    /// with `extras`. Empty if a point is out of range.
+    fn format(&self, start: Point, end: Point, extras: Extras, trim: bool) -> Vec<u8> {
+        let cols = self.size().cols;
+        let end = match end {
+            Point::Active(c) => Point::Active(Coordinate { x: cols - 1, ..c }),
+            Point::History(c) => Point::History(Coordinate { x: cols - 1, ..c }),
+            Point::Screen(c) => Point::Screen(Coordinate { x: cols - 1, ..c }),
+            p => p,
+        };
+        let (Ok(start), Ok(end)) = (self.term.grid_ref(start), self.term.grid_ref(end)) else {
+            return Vec::new();
+        };
+        let selection = Selection::new(&self.term, start, end, false);
+        let mut formatter = Formatter::new(&self.term).expect("libghostty-vt: formatter");
+        formatter
+            .set_format(Format::Vt)
+            .and_then(|f| f.set_trim(trim))
+            // Soft-wrapped rows run on, without a line break, so they wrap
+            // again where they did.
+            .and_then(|f| f.set_unwrap(true))
+            .and_then(|f| f.set_extras(extras))
+            .and_then(|f| f.set_selection(Some(selection)))
+            .expect("libghostty-vt: formatter options");
+        formatter
+            .format_alloc(None)
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Formats screen rows `first..=last` (counted from the oldest row the
+    /// engine holds, scrollback first) as VT, with `extras`, untrimmed.
     ///
-    /// The format and its layout are in libghostty-vt's snapshot guide; the
-    /// part up to its READY record is enough to render the terminal, and
-    /// history and image pixels follow it. The format is versioned apart
-    /// from the library and carries no compatibility promise yet, so both
-    /// ends must run the same libghostty-vt.
-    ///
-    /// Fails with [`Error::InvalidValue`] if the last bytes fed stopped
-    /// inside an escape sequence or a UTF-8 character: this terminal doesn't
-    /// keep the unfinished input a snapshot would need to carry.
-    pub fn encode_snapshot(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.term.encode_snapshot(out)
+    /// The formatter writes nothing for a blank row, so a soft-wrapped row
+    /// before one would leave its pending wrap for the blank row's line
+    /// break, whose CR cancels it: every row after would land one row up.
+    /// So the rows are formatted in parts that end at such a wrapped row,
+    /// joined by a space that takes the wrap, a CR back to the start of the
+    /// next row, and an erase of the space (an erased cell isn't a space to
+    /// libghostty-vt); the next part then writes that row. A row that wraps
+    /// with the spacer a wide character that didn't fit leaves has no wrap
+    /// pending (the spacer isn't written): unless the next row starts with a
+    /// wide character, which puts the spacer back, it ends a part too, and a
+    /// wide character printed and erased takes its wrap.
+    fn format_rows(&self, first: u32, last: u32, extras: Extras) -> Vec<u8> {
+        let screen = |y: u32| Point::Screen(Coordinate { x: 0, y });
+        let mut buf = Vec::new();
+        let cols = self.size().cols;
+        let wide = |x: u16, y: u32| {
+            self.term
+                .grid_ref(Point::Screen(Coordinate { x, y }))
+                .and_then(|r| r.cell())
+                .and_then(|c| c.wide())
+                .ok()
+        };
+        // Each split: the last row of a part, and what takes the wrap after
+        // it.
+        let splits: Vec<(u32, &[u8])> = (first..last)
+            .filter_map(|y| {
+                let wraps = self
+                    .term
+                    .grid_ref(screen(y))
+                    .and_then(|r| r.row())
+                    .and_then(|r| r.is_wrapped())
+                    .unwrap_or(false);
+                if !wraps {
+                    return None;
+                }
+                if wide(cols - 1, y) == Some(CellWide::SpacerHead) {
+                    // The formatter leaves the spacer out, so no wrap is
+                    // pending: only a wide character takes it.
+                    return (wide(0, y + 1) != Some(CellWide::Wide)).then_some((y, WIDE_WRAP));
+                }
+                (0..cols)
+                    .all(|x| {
+                        let at = Point::Screen(Coordinate { x, y: y + 1 });
+                        self.cell_at(at, &mut buf).text.is_empty()
+                    })
+                    .then_some((y, b" \r\x1b[X".as_slice()))
+            })
+            .collect();
+        let whole = self.format(screen(first), screen(last), extras, false);
+        if splits.is_empty() {
+            return whole;
+        }
+        let mut rows = Vec::new();
+        let mut from = first;
+        let mut join: &[u8] = b"";
+        for &(y, next) in splits.iter().chain([&(last, b"".as_slice())]) {
+            if from > first {
+                // Default style and no link, so the erased cells have
+                // neither.
+                rows.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\");
+                rows.extend_from_slice(join);
+            }
+            rows.extend(self.format(screen(from), screen(y), Extras::NONE, false));
+            from = y + 1;
+            join = next;
+        }
+        if extras == Extras::NONE {
+            return rows;
+        }
+        // The extras (modes, cursor, tab stops and the like) come before
+        // and after the rows: keep them around the rows written in parts.
+        let plain = self.format(screen(first), screen(last), Extras::NONE, false);
+        match whole.windows(plain.len().max(1)).position(|w| w == plain) {
+            Some(at) if !plain.is_empty() => {
+                let mut out = whole[..at].to_vec();
+                out.extend(rows);
+                out.extend_from_slice(&whole[at + plain.len()..]);
+                out
+            }
+            _ => whole,
+        }
     }
 
     fn cell_at(&self, point: Point, buf: &mut Vec<char>) -> Cell {
@@ -216,6 +316,56 @@ impl Terminal for GhosttyTerminal {
                 self.row(|x| Point::History(Coordinate { x, y }), cols, &mut buf)
             })
             .collect()
+    }
+
+    fn replay(&self, scrollback: usize) -> Replay {
+        let (len, hidden) = self.scrollback_window();
+        let lines = scrollback.min(len);
+        let size = self.size();
+        let held = u32::try_from(hidden + len).unwrap_or(u32::MAX);
+        let first = held - u32::try_from(lines).unwrap_or(0);
+        let last = held + u32::from(size.rows) - 1;
+        // Untrimmed, so the output fills every row of the screen and the
+        // scrollback lines above it scroll off into the scrollback. The
+        // palette is the client's own.
+        let mut bytes = self.format_rows(first, last, Extras::ALL - Extras::PALETTE);
+        bytes.extend_from_slice(self.tap.pending());
+        Replay {
+            size,
+            scrollback_lines: lines,
+            scrollback_len: len,
+            bytes,
+        }
+    }
+
+    fn scrollback_vt(&self, range: Range<usize>) -> Vec<u8> {
+        let (len, hidden) = self.scrollback_window();
+        let range = clamp_range(range, len);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let history = |y: usize| {
+            let y = u32::try_from(hidden + y).unwrap_or(u32::MAX);
+            Point::History(Coordinate { x: 0, y })
+        };
+        // Scrollback rows come first in screen rows. Untrimmed, so blank
+        // lines at the end of the range are kept.
+        let row = |y: usize| u32::try_from(hidden + y).unwrap_or(u32::MAX);
+        let mut bytes = self.format_rows(row(range.start), row(range.end - 1), Extras::NONE);
+        // Back to the default style, whatever the last cell had. The
+        // formatter puts line breaks between lines; the last one gets its
+        // own unless it wraps into the line after the range.
+        bytes.extend_from_slice(b"\x1b[0m");
+        let last_wraps = self
+            .term
+            .grid_ref(history(range.end - 1))
+            .and_then(|r| r.row())
+            .and_then(|r| r.is_wrapped())
+            .unwrap_or(false);
+        if !last_wraps {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes
     }
 
     fn set_osc_handler(&mut self, handler: OscHandler) {
