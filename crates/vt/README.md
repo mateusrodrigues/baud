@@ -245,8 +245,8 @@ snapshots.
 
 The sync prototype (`crates/netsim`) stood in for a snapshot with 8 KB.
 `examples/snapshot_size.rs` measures the real thing: the VT bytes `replay`
-writes for an attach, for the screen alone and with the 1,000 lines of
-scrollback `block.subscribe` carries by default, on each enabled backend. It
+writes for an attach, for the screen alone and with 1,000 lines of
+scrollback (`block.subscribe`'s default until #154), on each enabled backend. It
 runs built-in workloads (1,500 lines printed above the screen) and replays
 of real programs' PTY output.
 
@@ -302,7 +302,8 @@ so a screen brought up to a few hundred lines of scrollback with it (up to
 ### Budget
 
 What a snapshot's size puts at risk is recovery after snapshot-on-lag (#28):
-on a slow link a snapshot competes with the output that follows it.
+on a slow link a snapshot competes with the output that follows it. On an
+attach, it is the time to the first screen (#154, item 3).
 `sync_bench` (in `crates/netsim`) takes the snapshot size as `--snap-kb`.
 Its gate, run once per size (one seed), has one check that moves with the
 size: Ctrl-C to prompt in the flooding pane on 3G (1 Mbit/s down), limit 1 s
@@ -330,14 +331,18 @@ The budget (decided 2026-12-09; the plan's Decisions record it):
    workload fits the ceiling (29.7 KB at most), so no compression is needed
    for them. The client reads the scrollback it skipped with
    `block.scrollback`, which isn't in the budget.
-3. **An attach with the default 1,000 lines is over the ceiling**: 55-207 KB
-   raw, 62-117 KB for the real programs. Attach isn't recovery, so this is
-   about time to first paint, not the gate: the screen comes last in a
-   replay, after the scrollback, so on 3G a client waits about 1 s for its
-   first screen. Either lower the default, or let a client on a slow link
-   ask for less and fetch the rest with `block.scrollback`, or compress
-   snapshot frames (1,000 real lines compress to 9-19 KB). That choice is
-   still open (#154).
+3. **An attach carries the screen only too** (decided 2026-12-09, #154):
+   `block.subscribe`'s `scrollback` defaults to 0. With 1,000 lines an
+   attach is 55-207 KB raw (62-117 KB for the real programs), and the
+   screen comes last in a replay, so the client shows nothing until all of
+   it is in: on 3G, `sync_bench`'s `attach` scenario shows the first
+   screen after about 2 s, against 0.3-0.5 s for the screen alone. The
+   client reads the scrollback afterwards with `block.scrollback`, a few KB
+   at a time on a slow link, which leaves typing echo as it was; on the
+   local socket it may ask for lines at subscribe. Compressing snapshot
+   frames (1,000 real lines compress to 9-19 KB) got the first screen in
+   about 0.6 s, no faster than the screen alone, for a codec in every
+   client; it stays an option for later.
 4. **Known exception: a truecolor colour per cell** (image previews drawn
    with half blocks, `chafa`, `timg`) is 73-665 KB raw for the screen alone
    and still 19-163 KB compressed, so recovery from lag on 3G takes seconds

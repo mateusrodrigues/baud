@@ -1,6 +1,6 @@
 //! Sizes of attach snapshots (issue #33): the VT bytes [`Terminal::replay`]
-//! writes, for the screen alone and with the 1,000 lines of scrollback an
-//! attach carries by default, on every enabled backend.
+//! writes, for the screen alone and with 1,000 lines of scrollback (what an
+//! attach carried by default until #154), on every enabled backend.
 //!
 //! cargo run --release -p baud-vt [--features ghostty] --example snapshot_size
 //! cargo run --release -p baud-vt [--features ghostty] --example snapshot_size -- \
@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use baud_vt::{Config, Size, Terminal};
 
 const SIZES: [Size; 3] = [Size::new(80, 24), Size::new(120, 40), Size::new(240, 67)];
-/// Lines of scrollback an attach snapshot carries by default
-/// (`block.subscribe`'s `scrollback`).
+/// Lines of scrollback measured with the screen: `block.subscribe`'s
+/// default `scrollback` until #154 (now 0), and the most one
+/// `block.scrollback` call reads.
 const ATTACH_LINES: usize = 1_000;
 /// Lines the workloads print above the screen, so there are
 /// [`ATTACH_LINES`] to carry.

@@ -149,7 +149,7 @@ block (input, capture, title).
 frames in the handshake; on a line-framed connection they fail with
 `method_not_found`. `block.subscribe` takes a block target, and optionally
 `scrollback` (the most lines of scrollback the snapshot carries, default
-1,000) and `resume` (an output offset the client's terminal is already at).
+0: the screen only) and `resume` (an output offset the client's terminal is already at).
 It answers with the block's ID, a pane handle for data plane frames, the
 output offset the stream starts at, and `snapshot`: whether a snapshot
 comes first (it does unless the server could resume from `resume`).

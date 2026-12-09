@@ -256,8 +256,9 @@ growing with the flood, and the PTY reader never blocks on a client.
 Tracked in #26.
 
 On attach (`block.subscribe`, see [control-plane.md](control-plane.md)), the
-server sends a snapshot of the pane: its screen plus recent scrollback,
-serialized from its own terminal state. Output frames follow, with byte
+server sends a snapshot of the pane: its screen, plus as much recent
+scrollback as the client asks for (none by default), serialized from its
+own terminal state. Output frames follow, with byte
 offsets that continue from the snapshot's. A client that resumes from an
 offset its terminal is already at gets the output from there instead, if the
 server still has it ([Resuming](#resuming)).
@@ -316,17 +317,27 @@ terminal engine as output frames, and needs no parser of its own. They
 carry no title or OSC 7501/7577 sequences; the control plane reports those.
 
 `block.subscribe` takes `scrollback`, the most lines the snapshot carries
-(default 1,000). Lines it leaves out, numbered `0..scrollback - lines` from
-the oldest the server keeps, can be read later with `block.scrollback`.
+(default 0: the screen only). Lines it leaves out, numbered
+`0..scrollback - lines` from the oldest the server keeps, can be read later
+with `block.scrollback`.
 
-- Size budget (#33): 16 KB per snapshot, at most 32 KB, so that
-  recovery from snapshot-on-lag (#28) stays fast on slow links. A
-  snapshot-on-lag carries the screen only (`scrollback` 0), which for real
-  programs measured is at most about 16 KB without compression. An attach
-  with the default 1,000 lines is 55-207 KB, over the budget; whether to
-  lower the default, size it to the link or compress snapshot frames is
-  open (#154). Measurements in
+- Size budget (#33): 16 KB per snapshot, at most 32 KB, so that a
+  snapshot shows quickly on a slow link, whether it is an attach or a
+  recovery from snapshot-on-lag (#28). Snapshots are not compressed. The
+  screen alone fits: real programs measured at most about 16 KB, text
+  workloads under 30 KB; truecolor art drawn with a colour per cell (up to
+  665 KB) is an accepted exception. Scrollback doesn't fit: 1,000 lines are
+  55-207 KB (62-117 KB for real programs). Measurements in
   [crates/vt/README.md](../crates/vt/README.md#snapshot-sizes-issue-33).
+- Screen first (#154). Scrollback comes before the screen in a snapshot's
+  VT bytes, so a client can show nothing until the whole snapshot is in:
+  on a 3G link (1 Mbit/s down), the network simulator (`crates/netsim`)
+  shows the first screen after about 2 s with 1,000 lines and 0.3-0.5 s
+  with the screen alone. So an attach carries the screen only unless the
+  client asks for more, and the client reads the scrollback afterwards
+  with `block.scrollback` ([Scrollback on demand](#scrollback-on-demand)).
+  A client on a fast link (the local socket) MAY pass a `scrollback` at
+  subscribe instead.
 
 ### Scrollback on demand
 
@@ -340,6 +351,16 @@ response fits in one control frame; a client reads on from where it stopped.
 It returns the lines as VT bytes (in a JSON string) that, fed to a new
 terminal of the pane's width, write them one per line, styles included,
 starting at the cursor; the lines' order and soft wraps are kept.
+
+A read's answer takes the link while it is in flight, and on the
+single-stream transports a control frame goes ahead of output, so a large
+read delays echo. On a slow link a client SHOULD read a few KB at a time (a
+`count` of a few dozen lines: a real line is 60-110 bytes of VT text), one
+read in flight, newest lines first, or only as the user scrolls toward
+them. On 3G, reading 1,000 lines in 4 KB reads left typing echo as it was
+without them; in 16 KB reads, or in one read of all of them (117 KB), echo
+was 50-90 ms slower at p50 while they loaded. On the local socket, reads of 1,000 lines are
+fine.
 
 ### Resuming
 
