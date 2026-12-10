@@ -437,8 +437,7 @@ fn exit_is_reported_as_soon_as_output_ends() {
 #[test]
 fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     // No EOF (the background `sleep` holds the PTY), so the exit is reported
-    // once output goes quiet; everything the shell printed comes first. A
-    // short scrollback keeps debug builds of the engine fast.
+    // once output goes quiet; everything the shell printed comes first.
     //
     // FreeBSD revokes the controlling terminal when the session leader (the
     // shell) exits, which ends the PTY (EOF) whatever holds it and discards
@@ -449,11 +448,8 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     } else {
         ""
     };
-    let config = PaneConfig {
-        scrollback_lines: 100,
-    };
     let script = format!(r"sleep 100 & seq 1 2000; printf '\033]7501;state=done\007'{tail}");
-    let (pane, events) = spawn_with(&sh(&script), config);
+    let (pane, events) = spawn(&sh(&script));
     let mut oscs = 0;
     let status = loop {
         match next_event(&events) {
@@ -473,16 +469,12 @@ fn large_input_and_output_do_not_deadlock() {
     // 512 KiB in through cat and back out: more than the PTY layer's 256 KiB
     // output buffer plus the kernel's, so writing input on the pane thread
     // would deadlock here (cat blocks on output while the pane blocks on
-    // input). No echo, so cat's whole-line writes are all the output. A
-    // short scrollback keeps debug builds of the engine fast.
+    // input). No echo, so cat's whole-line writes are all the output.
     //
     // Lines are numbered, and the highest number on screen is sampled, so a
     // failure shows whether output was slow or stuck.
     const LINES: usize = 512 * 1024 / 64;
-    let config = PaneConfig {
-        scrollback_lines: 100,
-    };
-    let (pane, events) = spawn_with(&sh("stty -echo; echo ready; exec cat"), config);
+    let (pane, events) = spawn(&sh("stty -echo; echo ready; exec cat"));
     wait_screen(&pane, "ready", |s| lines(s)[0] == "ready");
     let paste: String = (0..LINES).map(|n| format!("{n:>63}\n")).collect();
 
