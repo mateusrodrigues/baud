@@ -1,0 +1,20 @@
+# The local socket of the default Baud server, bound by the user's service
+# manager so the server starts on the first connection. See README.md.
+[Unit]
+Description=Baud terminal server socket
+Documentation=https://github.com/mateusrodrigues/baud/tree/main/packaging/systemd
+# A per-user server. Root's user manager doesn't get one.
+ConditionUser=!root
+
+[Socket]
+# Must be the path baud-server would bind itself: <runtime dir>/baud/NAME.sock
+# (%t is $XDG_RUNTIME_DIR). The server refuses a socket anywhere else.
+ListenStream=%t/baud/default.sock
+# The server refuses a baud/ directory others can enter, and keeps the
+# socket owner-only.
+DirectoryMode=0700
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

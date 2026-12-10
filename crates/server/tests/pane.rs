@@ -349,6 +349,57 @@ fn engine_replies_reach_the_program() {
 }
 
 #[test]
+fn the_osc_7501_query_gets_exactly_one_reply() {
+    // The reply ends the way the query did: ST for ST, BEL for BEL.
+    for (query_end, reply_end) in [(r"\033\\", b"\x1b\\".as_slice()), (r"\007", b"\x07")] {
+        let input = osc_7501_query_input(query_end);
+        let text = String::from_utf8_lossy(&input);
+        let reply = [baud_server::pane::OSC_7501_SUPPORT_REPLY, reply_end].concat();
+        assert_eq!(
+            &reply[..reply.len() - reply_end.len()],
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
+        );
+        assert_eq!(text.matches("\x1b]7501;").count(), 1, "input: {text:?}");
+        // First, ahead of the DA1 reply (CSI ? ... c), as feature detection
+        // needs; then the cursor position.
+        assert!(input.starts_with(&reply), "input: {text:?}");
+        let rest = &text[reply.len()..];
+        assert!(
+            rest.starts_with("\x1b[?") && rest.ends_with("\x1b[1;1R"),
+            "input: {text:?}"
+        );
+    }
+}
+
+/// Runs a program that sends the OSC 7501 support query ended with
+/// `query_end` (in `printf` notation), DA1 (CSI c) and a cursor position
+/// request (DSR 6), and returns its input up to the DSR reply's final R,
+/// which neither of the other replies contains.
+fn osc_7501_query_input(query_end: &str) -> Vec<u8> {
+    let out = std::env::temp_dir().join(format!(
+        "baud-pane-osc7501-{}-{:?}",
+        std::process::id(),
+        thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&out);
+    let script = format!(
+        concat!(
+            "f='{}'; : > \"$f\"; stty raw -echo; ",
+            "printf '\\033]7501;?{}\\033[c\\033[6n'; ",
+            "while :; do dd bs=1 count=1 2>/dev/null >> \"$f\"; ",
+            "[ \"$(tail -c 1 \"$f\")\" = R ] && break; done; stty sane",
+        ),
+        out.display(),
+        query_end
+    );
+    let (_pane, events) = spawn(&sh(&script));
+    assert!(wait_exit(&events).success());
+    let input = std::fs::read(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    input
+}
+
+#[test]
 fn exit_status_is_reported() {
     let (_pane, events) = spawn(&sh("exit 7"));
     assert_eq!(wait_exit(&events).code(), Some(7));
@@ -437,8 +488,7 @@ fn exit_is_reported_as_soon_as_output_ends() {
 #[test]
 fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     // No EOF (the background `sleep` holds the PTY), so the exit is reported
-    // once output goes quiet; everything the shell printed comes first. A
-    // short scrollback keeps debug builds of the engine fast.
+    // once output goes quiet; everything the shell printed comes first.
     //
     // FreeBSD revokes the controlling terminal when the session leader (the
     // shell) exits, which ends the PTY (EOF) whatever holds it and discards
@@ -449,11 +499,8 @@ fn exit_comes_after_the_last_output_while_the_pty_is_held_open() {
     } else {
         ""
     };
-    let config = PaneConfig {
-        scrollback_lines: 100,
-    };
     let script = format!(r"sleep 100 & seq 1 2000; printf '\033]7501;state=done\007'{tail}");
-    let (pane, events) = spawn_with(&sh(&script), config);
+    let (pane, events) = spawn(&sh(&script));
     let mut oscs = 0;
     let status = loop {
         match next_event(&events) {
@@ -473,16 +520,12 @@ fn large_input_and_output_do_not_deadlock() {
     // 512 KiB in through cat and back out: more than the PTY layer's 256 KiB
     // output buffer plus the kernel's, so writing input on the pane thread
     // would deadlock here (cat blocks on output while the pane blocks on
-    // input). No echo, so cat's whole-line writes are all the output. A
-    // short scrollback keeps debug builds of the engine fast.
+    // input). No echo, so cat's whole-line writes are all the output.
     //
     // Lines are numbered, and the highest number on screen is sampled, so a
     // failure shows whether output was slow or stuck.
     const LINES: usize = 512 * 1024 / 64;
-    let config = PaneConfig {
-        scrollback_lines: 100,
-    };
-    let (pane, events) = spawn_with(&sh("stty -echo; echo ready; exec cat"), config);
+    let (pane, events) = spawn(&sh("stty -echo; echo ready; exec cat"));
     wait_screen(&pane, "ready", |s| lines(s)[0] == "ready");
     let paste: String = (0..LINES).map(|n| format!("{n:>63}\n")).collect();
 

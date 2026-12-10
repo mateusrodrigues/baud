@@ -47,7 +47,8 @@ Push relay and distro packaging live in separate repos.
 
 - `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
   panes (`pane`: a PTY plus its `baud-vt` terminal on a pane thread), the
-  local Unix socket listener (`listener`), the object model (`model`), its
+  local Unix socket listener (`listener`; it binds the socket or takes
+  over one passed by systemd socket activation), the object model (`model`), its
   persistence across restarts (`persist`), the event bus (`events`), and the
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
@@ -89,7 +90,8 @@ Outside the crates:
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
-- `packaging/`: build recipes only.
+- `packaging/`: build recipes only; `systemd/` has the server's user units
+  (service and socket activation) and the linger guidance.
 - `spikes/`: throwaway prototypes that answer a question with tests, each its
   own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
   QUIC and WebSocket). See each one's README.

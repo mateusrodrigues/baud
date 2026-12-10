@@ -30,6 +30,13 @@
 //!
 //! Dropping the [`Listener`] removes the socket and releases the lock.
 //!
+//! Under socket activation (a systemd `.socket` unit),
+//! [`Listener::from_activated`] takes over the socket the service manager
+//! bound instead: the same directory checks and lock, plus checks that the
+//! inherited descriptor is a listening Unix stream socket at the path above
+//! (never a network socket). That socket belongs to the service manager, so
+//! dropping the listener leaves it in place. See [`activation`].
+//!
 //! ```no_run
 //! use std::ops::ControlFlow;
 //! use baud_server::listener::{Listener, ListenerConfig};
@@ -42,6 +49,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod activation;
 mod error;
 mod peer;
 mod runtime_dir;
@@ -140,6 +148,9 @@ pub struct Listener {
     _lock: OwnedFd,
     /// The only uid let in.
     allowed_uid: u32,
+    /// Whether dropping the listener removes the socket: false for one a
+    /// service manager bound, which keeps listening on it.
+    owns_socket: bool,
 }
 
 impl fmt::Debug for Listener {
@@ -183,6 +194,43 @@ impl Listener {
             path,
             _lock: lock,
             allowed_uid: uid,
+            owns_socket: true,
+        };
+        listener.check_bound(uid)?;
+        Ok(listener)
+    }
+
+    /// Takes over a socket a service manager bound and passed in (see
+    /// [`activation`]), instead of binding one.
+    ///
+    /// The runtime directory gets the same checks as in [`bind`](Self::bind)
+    /// and the same lock is taken, so a server started by hand and one
+    /// started by the service manager can't both run. Then `fd` must be a
+    /// listening Unix stream socket bound at
+    /// [`config.socket_path()`](ListenerConfig::socket_path) (directly or
+    /// through a symlink to the runtime directory), owned by the server's
+    /// uid. Its mode is set to 0600 and it is marked close-on-exec. Anything else, a network socket above all, is refused with
+    /// [`BindError::InheritedSocket`].
+    pub fn from_activated(fd: OwnedFd, config: &ListenerConfig) -> Result<Self, BindError> {
+        let uid = rustix::process::geteuid().as_raw();
+        let dir = runtime_dir::open(&config.runtime_dir, uid)?;
+        let socket_name = format!("{}.sock", config.name);
+        let lock_name = format!("{}.lock", config.name);
+        let path = dir.path.join(&socket_name);
+        check_inherited(&fd, &path)?;
+        // Programs started in panes must not inherit the socket, whoever
+        // passed it in.
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
+            .map_err(|e| BindError::io("cannot set close-on-exec on", &path, e.into()))?;
+        let lock = take_lock(&dir, &lock_name, uid, &path)?;
+        let listener = Self {
+            inner: UnixListener::from(fd),
+            dir,
+            socket_name,
+            path,
+            _lock: lock,
+            allowed_uid: uid,
+            owns_socket: false,
         };
         listener.check_bound(uid)?;
         Ok(listener)
@@ -305,9 +353,77 @@ impl AsFd for Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        if !self.owns_socket {
+            return;
+        }
         // We still hold the lock, so whatever socket has this name in the
         // directory we hold is ours. Best effort: nothing to do on failure.
         let _ = rfs::unlinkat(&self.dir.fd, &self.socket_name, AtFlags::empty());
+    }
+}
+
+/// Checks that an inherited descriptor is a listening Unix stream socket
+/// bound at `path`.
+fn check_inherited(fd: &OwnedFd, path: &Path) -> Result<(), BindError> {
+    let refuse = |reason: String| BindError::InheritedSocket { reason };
+    let st = rfs::fstat(fd).map_err(|e| refuse(format!("cannot stat it: {e}")))?;
+    if file_type(&st) != FileType::Socket {
+        return Err(refuse("it is not a socket".into()));
+    }
+    let addr = rnet::getsockname(fd).map_err(|e| refuse(format!("getsockname failed: {e}")))?;
+    let family = addr.address_family();
+    if family != AddressFamily::UNIX {
+        // The local listener trusts peer credentials only; a socket other
+        // machines could reach would be a network listener without key
+        // authentication.
+        return Err(refuse(format!(
+            "it is not a Unix socket (address family {}); baud-server only takes \
+             over its local socket, never a network one",
+            family.as_raw()
+        )));
+    }
+    let ty = rnet::sockopt::socket_type(fd).map_err(|e| refuse(format!("SO_TYPE failed: {e}")))?;
+    if ty != SocketType::STREAM {
+        return Err(refuse("it is not a stream socket (ListenStream=)".into()));
+    }
+    // Apple platforms don't implement SO_ACCEPTCONN; there, a socket that
+    // isn't listening fails at the first accept instead.
+    #[cfg(not(target_vendor = "apple"))]
+    if !rnet::sockopt::socket_acceptconn(fd)
+        .map_err(|e| refuse(format!("SO_ACCEPTCONN failed: {e}")))?
+    {
+        return Err(refuse("it is not listening".into()));
+    }
+    let local = UnixListener::from(fd.try_clone().map_err(|e| refuse(e.to_string()))?)
+        .local_addr()
+        .map_err(|e| refuse(format!("cannot read its address: {e}")))?;
+    // `path` is under the canonical runtime directory, while the address is
+    // the path the manager bound through, which may cross a symlink (a
+    // `/var/run` that points at `/run`, say). Same name in a directory that
+    // resolves to ours is a match; `check_bound` then checks the entry
+    // through the directory we hold.
+    let matches = |bound: &Path| {
+        bound == path
+            || (bound.is_absolute()
+                && bound.file_name() == path.file_name()
+                && bound
+                    .parent()
+                    .and_then(|dir| std::fs::canonicalize(dir).ok())
+                    .as_deref()
+                    == path.parent())
+    };
+    match local.as_pathname() {
+        Some(bound) if matches(bound) => Ok(()),
+        Some(bound) => Err(refuse(format!(
+            "it is bound at {}, but this server's socket is {}; \
+             fix ListenStream= or the server's --name and --runtime-dir",
+            bound.display(),
+            path.display()
+        ))),
+        None => Err(refuse(format!(
+            "it has no path (unnamed or abstract); it must be bound at {}",
+            path.display()
+        ))),
     }
 }
 

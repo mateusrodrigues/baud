@@ -3,7 +3,9 @@
 //! `baud` CLI talks to it over its socket.
 //!
 //! All the work is in [`baud_server::daemon`]; this only reads the command
-//! line and the environment.
+//! line and the environment, including the socket a service manager may
+//! have passed (socket activation, see
+//! [`baud_server::listener::activation`]).
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -19,18 +21,23 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod unix {
     use std::ffi::OsString;
+    use std::os::fd::OwnedFd;
     use std::path::PathBuf;
     use std::process::ExitCode;
 
     use baud_proto::local;
     use baud_server::daemon::{Daemon, DaemonConfig};
-    use baud_server::listener::DEFAULT_NAME;
+    use baud_server::listener::{DEFAULT_NAME, activation};
     use baud_server::persist::paths;
 
     const USAGE: &str = "\
 Usage: baud-server [OPTIONS]
 
 Runs a Baud server in the foreground until SIGTERM or SIGINT.
+
+Under socket activation (LISTEN_PID and LISTEN_FDS, as systemd sets them),
+it serves on the socket passed in, which must be the Unix socket it would
+otherwise bind itself: <runtime dir>/baud/NAME.sock.
 
 Options:
   --name NAME         Server name: the socket is <runtime dir>/baud/NAME.sock
@@ -100,6 +107,15 @@ Options:
     }
 
     pub fn main() -> ExitCode {
+        // SAFETY: first thing in main: no other thread exists yet, and
+        // nothing has touched descriptor 3.
+        let activated = match unsafe { activation::take_from_env() } {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("baud-server: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let args = match parse(std::env::args_os().skip(1)) {
             Ok(Parsed::Run(args)) => args,
             Ok(Parsed::Exit(code)) => return code,
@@ -108,7 +124,7 @@ Options:
                 return ExitCode::from(2);
             }
         };
-        match run(args) {
+        match run(args, activated) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("baud-server: {e}");
@@ -117,7 +133,7 @@ Options:
         }
     }
 
-    fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(args: Args, activated: Option<OwnedFd>) -> Result<(), Box<dyn std::error::Error>> {
         // $XDG_RUNTIME_DIR, /run/user/<uid>, then a directory under the
         // state directory (containers, FreeBSD, macOS): the same chain the
         // clients follow to find the socket. Nothing is created until every
@@ -143,7 +159,9 @@ Options:
         }
         let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
-        if let Some(found) = &found {
+        // A socket handed over by systemd already exists where systemd made
+        // it, so there is nothing to create.
+        if let (Some(found), None) = (&found, &activated) {
             paths::create_runtime_dir(found).map_err(|e| {
                 format!(
                     "cannot create runtime directory {}: {e}",
@@ -152,7 +170,15 @@ Options:
             })?;
         }
         let server_dir = config.state_dir.clone();
-        let daemon = Daemon::start(config)?;
+        let how = if activated.is_some() {
+            " (socket activation)"
+        } else {
+            ""
+        };
+        let daemon = match activated {
+            Some(socket) => Daemon::start_activated(config, socket)?,
+            None => Daemon::start(config)?,
+        };
         let r = daemon.recovery();
         if r.created {
             eprintln!("baud-server: new state in {}", server_dir.display());
@@ -165,7 +191,7 @@ Options:
             );
         }
         eprintln!(
-            "baud-server: listening on {}",
+            "baud-server: listening on {}{how}",
             daemon.socket_path().display()
         );
         daemon.run()?;

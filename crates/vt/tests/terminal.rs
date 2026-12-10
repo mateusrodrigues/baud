@@ -140,6 +140,22 @@ fn replies_go_to_pty_writer<T: Terminal>() {
     assert_eq!(&*out.borrow(), b"\x1b[1;3R");
 }
 
+/// Neither engine answers the OSC 7501 support query: the server does, from
+/// the OSC handler, so a pane answers it once on either backend.
+fn engine_leaves_the_osc_7501_query_unanswered<T: Terminal>() {
+    let mut t: T = term(80, 24);
+    let out = Rc::new(RefCell::new(Vec::new()));
+    let o = Rc::clone(&out);
+    t.set_pty_writer(Box::new(move |b| o.borrow_mut().extend_from_slice(b)));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = Rc::clone(&seen);
+    t.set_osc_handler(Box::new(move |osc| s.borrow_mut().push(osc.data.to_vec())));
+    t.feed(b"\x1b]7501;?\x1b\\\x1b]7501;?\x07\x1b[6n");
+    assert_eq!(*seen.borrow(), [b"7501;?".to_vec(), b"7501;?".to_vec()]);
+    // Only the cursor position report.
+    assert_eq!(&*out.borrow(), b"\x1b[1;1R");
+}
+
 fn scrollback_ranges<T: Terminal>() {
     let mut t: T = term(10, 3);
     assert_eq!(t.scrollback_len(), 0);
@@ -459,6 +475,10 @@ macro_rules! suite {
             #[test]
             fn replies_go_to_pty_writer() {
                 super::replies_go_to_pty_writer::<$backend>();
+            }
+            #[test]
+            fn engine_leaves_the_osc_7501_query_unanswered() {
+                super::engine_leaves_the_osc_7501_query_unanswered::<$backend>();
             }
             #[test]
             fn scrollback_ranges() {
