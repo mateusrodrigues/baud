@@ -59,7 +59,9 @@ Push relay and distro packaging live in separate repos.
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the first `session.*` methods and the `block.*` attach methods), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
-  local socket's path (`local`), which server and clients share. The data
+  local socket's path and the per-machine state directory (`local`: the
+  `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
+  the machine key for NFS homes), which server and clients share. The data
   plane's binary frames, snapshot header included (`frame`, spec in
   `spec/data-plane.md`).
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.

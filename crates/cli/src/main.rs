@@ -87,7 +87,8 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Which server: its socket is <runtime dir>/baud/NAME.sock
         #[arg(long, global = true, value_name = "NAME", default_value = local::DEFAULT_SERVER)]
         server: String,
-        /// Where the server's socket directory is [default: $XDG_RUNTIME_DIR]
+        /// Where the server's socket directory is [default: $XDG_RUNTIME_DIR,
+        /// else /run/user/<uid>, else <state dir>/hosts/<machine key>/run]
         #[arg(long, global = true, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
     }
@@ -314,9 +315,12 @@ With --json, a result is one line of JSON on stdout, shaped as
                     dir.display()
                 )));
             }
-            None => local::runtime_dir_from_env().ok_or_else(|| {
+            // The server's own chain: $XDG_RUNTIME_DIR, /run/user/<uid>,
+            // then the per-machine directory under the state directory.
+            None => local::runtime_dir().map(|d| d.path).ok_or_else(|| {
                 Failure::Unreachable(format!(
-                    "{} is not set, so the server's socket can't be found; pass --runtime-dir",
+                    "{} is not set, /run/user/<uid> is missing, and home or the machine ID \
+                     can't be found, so the server's socket can't be found; pass --runtime-dir",
                     local::RUNTIME_DIR_VAR
                 ))
             })?,

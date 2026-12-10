@@ -11,7 +11,18 @@ publish = false
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Hashing the machine ID into the per-machine directory name (`local`).
+sha2 = "0.11.3"
 
 [dev-dependencies]
 jsonschema = { version = "0.64.1", default-features = false }
 proptest = "1.12.0"
+
+# The effective uid and the host name, for finding the local socket
+# (`local`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "system"] }
+
+# gethostuuid(2): the machine ID on macOS (`local`).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"

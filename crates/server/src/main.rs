@@ -36,11 +36,15 @@ Options:
   --name NAME         Server name: the socket is <runtime dir>/baud/NAME.sock
                       and the state is in <state dir>/servers/NAME
                       (default: default)
-  --runtime-dir DIR   Where the socket's directory goes
-                      (default: $XDG_RUNTIME_DIR)
-  --state-dir DIR     Where saved state goes (default: $XDG_STATE_HOME/baud,
-                      ~/.local/state/baud, or ~/Library/Application
-                      Support/baud on macOS)
+  --runtime-dir DIR   Where the socket's directory goes (default:
+                      $XDG_RUNTIME_DIR, else /run/user/<uid>, else
+                      <state base>/hosts/<machine key>/run)
+  --state-dir DIR     Where saved state goes (default: <state base>/hosts/
+                      <machine key>, where the state base is
+                      $XDG_STATE_HOME/baud, ~/.local/state/baud, or
+                      ~/Library/Application Support/baud on macOS, and the
+                      machine key is a hash of /etc/machine-id or the like,
+                      so hosts sharing a home over NFS don't collide)
   -h, --help          Print this help
   -V, --version       Print the version
 ";
@@ -116,13 +120,28 @@ Options:
     fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let runtime_dir = match args.runtime_dir {
             Some(dir) => dir,
-            // Relative or empty values are ignored, as the XDG spec asks.
-            None => local::runtime_dir_from_env()
-                .ok_or("XDG_RUNTIME_DIR is not set; pass --runtime-dir")?,
+            // $XDG_RUNTIME_DIR, /run/user/<uid>, then a directory under the
+            // state directory (containers, FreeBSD, macOS): the same chain
+            // the clients follow to find the socket.
+            None => {
+                let dir = local::runtime_dir().ok_or(
+                    "no runtime directory: XDG_RUNTIME_DIR is not set, \
+                     /run/user/<uid> is missing, and home or the machine ID \
+                     can't be found; pass --runtime-dir",
+                )?;
+                paths::create_runtime_dir(&dir).map_err(|e| {
+                    format!(
+                        "cannot create runtime directory {}: {e}",
+                        dir.path.display()
+                    )
+                })?;
+                dir.path
+            }
         };
         let state_dir = match args.state_dir {
             Some(dir) => dir,
-            None => paths::state_dir().ok_or("cannot tell where home is; pass --state-dir")?,
+            None => paths::state_dir()
+                .ok_or("cannot tell where home is or which machine this is; pass --state-dir")?,
         };
         if !runtime_dir.is_absolute() || !state_dir.is_absolute() {
             return Err("--runtime-dir and --state-dir must be absolute paths".into());

@@ -131,8 +131,13 @@ impl Run {
 
 fn baud() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_baud"));
-    // Never reach the real server of whoever runs the tests.
+    // Never reach the real server of whoever runs the tests: no
+    // $XDG_RUNTIME_DIR, and no home to find a state directory in. (A real
+    // /run/user/<uid> is still found; tests that rely on its absence check
+    // with `has_run_user`.)
     c.env_remove("XDG_RUNTIME_DIR");
+    c.env_remove("XDG_STATE_HOME");
+    c.env_remove("HOME");
     c.stdin(Stdio::null());
     c
 }
@@ -443,9 +448,11 @@ fn unreachable_server() {
     );
 
     // No runtime directory to look in.
-    let r = Run::from(baud().args(["--json", "api", "list"]).output().unwrap());
-    let e = r.json_error(4);
-    assert!(str_of(&e["message"]).contains("XDG_RUNTIME_DIR"), "{e}");
+    if !has_run_user() {
+        let r = Run::from(baud().args(["--json", "api", "list"]).output().unwrap());
+        let e = r.json_error(4);
+        assert!(str_of(&e["message"]).contains("XDG_RUNTIME_DIR"), "{e}");
+    }
 
     // A server under another name isn't the default one.
     let _other = Server::start(&dirs, "other");
@@ -503,6 +510,58 @@ fn runtime_dir_from_the_environment() {
     let r = Run::from(
         baud()
             .env("XDG_RUNTIME_DIR", dirs.runtime())
+            .args(["--json", "session", "list"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(r.json(), json!({"sessions": []}));
+}
+
+/// Whether this machine has a usable `/run/user/<uid>`, which the CLI
+/// prefers to the state directory when `$XDG_RUNTIME_DIR` is unset.
+fn has_run_user() -> bool {
+    let uid = euid();
+    baud_proto::local::is_private_dir(&PathBuf::from(format!("/run/user/{uid}")), uid)
+}
+
+fn euid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    // The owner of a directory this process just made is its euid.
+    let dirs = Dirs::new();
+    std::fs::metadata(dirs.runtime()).unwrap().uid()
+}
+
+#[test]
+fn runtime_dir_falls_back_to_the_state_dir() {
+    // A container: no $XDG_RUNTIME_DIR and no /run/user. The server and the
+    // CLI both land on <state home>/baud/hosts/<machine key>/run.
+    if has_run_user() || cfg!(target_os = "macos") {
+        eprintln!("skipped: /run/user/<uid> exists or the state base differs");
+        return;
+    }
+    let dirs = Dirs::new();
+    let state_home = dirs.root.join("state-home");
+    let key = baud_proto::local::machine_key().unwrap();
+    let runtime = baud_proto::local::fallback_runtime_dir(&baud_proto::local::host_dir(
+        &state_home.join("baud"),
+        &key,
+    ));
+    // What baud-server does before binding.
+    baud_server::persist::paths::create_runtime_dir(&baud_proto::local::RuntimeDir {
+        path: runtime.clone(),
+        source: baud_proto::local::RuntimeDirSource::StateDir,
+    })
+    .unwrap();
+    let mut config = DaemonConfig::named("default", &runtime, &dirs.state()).unwrap();
+    config.command = PtyCommand::new("cat");
+    let daemon = Daemon::start(config).unwrap();
+    let _server = Server {
+        shutdown: daemon.shutdown_handle(),
+        thread: Some(thread::spawn(move || daemon.run())),
+    };
+    let r = Run::from(
+        baud()
+            .env("XDG_STATE_HOME", &state_home)
             .args(["--json", "session", "list"])
             .output()
             .unwrap(),

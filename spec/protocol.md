@@ -58,9 +58,22 @@ sketches the WebSocket and QUIC mappings.
 ### Local socket
 
 A server named `NAME` (default `default`) listens on
-`$XDG_RUNTIME_DIR/baud/NAME.sock`; both the server and local clients take
-another runtime directory as an option. The `baud` directory has mode 0700
-and the socket 0600. Each side checks the other's uid from the kernel's
+`<runtime dir>/baud/NAME.sock`; both the server and local clients take
+another runtime directory as an option. Without one, both use the first of:
+
+1. `$XDG_RUNTIME_DIR`, if set to an absolute path;
+2. `/run/user/<uid>`, if it is a directory owned by the user that nobody
+   else can write to (not on macOS);
+3. `<state dir>/hosts/<machine key>/run`, created 0700 by the server, for
+   containers and systems without logind. The state directory is
+   `$XDG_STATE_HOME/baud`, `~/.local/state/baud` or, on macOS,
+   `~/Library/Application Support/baud`. The machine key is the first 16
+   hex digits of SHA-256 of `baud machine key v1\0` followed by the machine
+   ID (`/etc/machine-id`, `/var/lib/dbus/machine-id`, FreeBSD's
+   `/etc/hostid`, macOS's hardware UUID, else `host:` and the host name), so
+   hosts sharing a home over NFS get separate sockets. Never `/tmp`.
+
+The `baud` directory has mode 0700 and the socket 0600. Each side checks the other's uid from the kernel's
 peer credentials and refuses a peer running as another user. Names are 1
 to 64 ASCII letters, digits, `-`, `_` and `.`, not starting with a dot.
 `baud_proto::local` builds the path for both sides.
