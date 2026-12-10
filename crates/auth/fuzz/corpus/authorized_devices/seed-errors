@@ -1,0 +1,3 @@
+restrict,command="/bin/true" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea label="x" scope=full added=2026-12-04
+ssh-rsa AAAAB3NzaC1yc2E= label="old"
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea label="a" scope=readonly added=2026-02-30

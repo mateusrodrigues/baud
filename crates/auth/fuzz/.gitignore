@@ -1,0 +1,7 @@
+/target
+/artifacts
+/coverage
+/Cargo.lock
+# Fuzzing adds inputs to the corpus; only the seeds are committed.
+/corpus/*/*
+!/corpus/*/seed-*
