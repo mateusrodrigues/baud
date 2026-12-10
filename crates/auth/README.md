@@ -25,7 +25,10 @@ ecdsa-sha2-nistp256 AAAAE2Vj... label="iPhone" scope=read-only added=2026-12-05
   that session).
 - `added`: a real `YYYY-MM-DD` date.
 - LF or CRLF line endings; lines up to 4096 bytes; UTF-8 only.
-- A key on two lines loads from neither.
+- A key on two lines loads from neither, even when one of them is rejected
+  for some other reason.
+- Labels are a validated `Label` type, so `Entry::to_line()` always writes
+  one line that parses back to the same entry.
 
 `authorized_devices::parse` takes bytes and returns the valid entries and one
 error per rejected line, with its line number. It never panics and never

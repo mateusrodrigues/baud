@@ -32,7 +32,8 @@
 //! - A key on more than one line is an error on each of those lines and
 //!   none of them is loaded, even if one is otherwise valid, so an edit
 //!   that meant to narrow a device's scope can't leave the old, wider line
-//!   in force.
+//!   in force. A rejected line counts for every key it mentions, whatever
+//!   made it fail, even if it failed before its key was read.
 //! - Lines longer than [`MAX_LINE_LEN`] bytes, lines that aren't UTF-8, and
 //!   control characters (other than tab between fields) are errors.
 //!
@@ -60,7 +61,7 @@ pub struct Entry {
     /// The device's public key.
     pub key: PublicKey,
     /// The name the user gave the device.
-    pub label: String,
+    pub label: Label,
     /// What the device may do.
     pub scope: Scope,
     /// When the key was added.
@@ -73,8 +74,8 @@ impl Entry {
     /// The entry as a line of the file, without a line ending. Parsing the
     /// line gives the entry back.
     pub fn to_line(&self) -> String {
-        let mut label = String::with_capacity(self.label.len() + 2);
-        for c in self.label.chars() {
+        let mut label = String::with_capacity(self.label.as_str().len() + 2);
+        for c in self.label.as_str().chars() {
             if c == '"' || c == '\\' {
                 label.push('\\');
             }
@@ -88,6 +89,63 @@ impl Entry {
         )
     }
 }
+
+/// A device's label: 1 to [`MAX_LABEL_CHARS`] characters, no leading or
+/// trailing whitespace, and no control, text-direction or line-separator
+/// characters. Only [`Label::new`] makes one, so every label can be written
+/// to the file and shown in a list as it is: it can't end a line early or
+/// reorder the text around it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Label(String);
+
+impl Label {
+    /// Checks `label` against the rules above.
+    pub fn new(label: impl Into<String>) -> Result<Self, LabelError> {
+        let label = label.into();
+        check_label(&label)?;
+        Ok(Self(label))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Label {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for Label {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Label {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Why a label was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelError(&'static str);
+
+impl fmt::Display for LabelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LabelError {}
 
 /// A calendar date, as in `added=2026-12-04`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -196,8 +254,8 @@ pub enum ErrorKind {
     DuplicateAttribute(&'static str),
     /// A required attribute is missing.
     MissingAttribute(&'static str),
-    /// The label breaks a rule (see [`MAX_LABEL_CHARS`]).
-    InvalidLabel(&'static str),
+    /// The label breaks a rule (see [`Label`]).
+    InvalidLabel(LabelError),
     /// The scope isn't one of the defined scopes.
     InvalidScope(String),
     /// The date isn't a real `YYYY-MM-DD` date.
@@ -261,25 +319,30 @@ impl Parsed {
 /// Parses an authorized_devices file.
 pub fn parse(input: &[u8]) -> Parsed {
     let mut parsed = Parsed::default();
-    // Every line whose key parsed, valid or not, for duplicate detection.
+    // The lines each key is on, for duplicate detection: a valid line's
+    // key, and every key a rejected line mentions (see `keys_mentioned`).
     let mut key_lines: HashMap<PublicKey, Vec<usize>> = HashMap::new();
 
     for (i, raw) in input.split(|&b| b == b'\n').enumerate() {
         let line = i + 1;
-        let mut key_seen = None;
-        match parse_line(raw, &mut key_seen) {
+        match parse_line(raw) {
             Ok(None) => {}
-            Ok(Some((key, label, scope, added))) => parsed.entries.push(Entry {
-                key,
-                label,
-                scope,
-                added,
-                line,
-            }),
-            Err(kind) => parsed.errors.push(ParseError { line, kind }),
-        }
-        if let Some(key) = key_seen {
-            key_lines.entry(key).or_default().push(line);
+            Ok(Some((key, label, scope, added))) => {
+                key_lines.entry(key.clone()).or_default().push(line);
+                parsed.entries.push(Entry {
+                    key,
+                    label,
+                    scope,
+                    added,
+                    line,
+                });
+            }
+            Err(kind) => {
+                parsed.errors.push(ParseError { line, kind });
+                for key in keys_mentioned(raw) {
+                    key_lines.entry(key).or_default().push(line);
+                }
+            }
         }
     }
 
@@ -313,7 +376,55 @@ pub fn parse_str(input: &str) -> Parsed {
     parse(input.as_bytes())
 }
 
-type Fields = (PublicKey, String, Scope, Date);
+type Fields = (PublicKey, Label, Scope, Date);
+
+/// Every supported key that appears anywhere in a rejected line: a type
+/// name, blanks, then base64 that decodes to a key of that type.
+///
+/// A rejected line still blocks the keys it names. Otherwise an edit that
+/// meant to narrow a device, but broke its line (a stray byte, a BOM, an
+/// OpenSSH option, a line too long), would leave an older, wider line for
+/// the same key in force. Reading the raw bytes this way doesn't depend on
+/// why the line was rejected. At worst it drops a device whose key is
+/// quoted in some broken line, which fails closed.
+fn keys_mentioned(raw: &[u8]) -> Vec<PublicKey> {
+    // Longer than any supported key's base64 (P-256 is 140 characters).
+    const MAX_KEY_B64: usize = 256;
+    let is_b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    let mut keys = Vec::new();
+    for type_name in [crate::key::ED25519, crate::key::ECDSA_P256] {
+        let t = type_name.as_bytes();
+        let mut from = 0;
+        while let Some(at) = raw[from..].windows(t.len()).position(|w| w == t) {
+            let after = &raw[from + at + t.len()..];
+            from += at + 1;
+            let data = after.trim_ascii_start();
+            // At least one separator; any whitespace counts here, as this
+            // line is rejected anyway and a wider match fails closed.
+            if data.len() == after.len() {
+                continue;
+            }
+            let len = data
+                .iter()
+                .take(MAX_KEY_B64 + 1)
+                .take_while(|b| is_b64(b))
+                .count();
+            if len == 0 || len > MAX_KEY_B64 {
+                continue;
+            }
+            // The run is ASCII, so this can't fail.
+            let Ok(b64) = std::str::from_utf8(&data[..len]) else {
+                continue;
+            };
+            if let Ok(key) = PublicKey::from_openssh(type_name, b64)
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
 
 fn is_blank(c: char) -> bool {
     c == ' ' || c == '\t'
@@ -339,9 +450,8 @@ const OPENSSH_FLAG_OPTIONS: &[&str] = &[
 ];
 
 /// Parses one line (without its LF). `Ok(None)` for blank and comment
-/// lines. Sets `key_seen` once the key has parsed, even if a later field
-/// fails.
-fn parse_line(raw: &[u8], key_seen: &mut Option<PublicKey>) -> Result<Option<Fields>, ErrorKind> {
+/// lines.
+fn parse_line(raw: &[u8]) -> Result<Option<Fields>, ErrorKind> {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     if raw.len() > MAX_LINE_LEN {
         return Err(ErrorKind::LineTooLong { len: raw.len() });
@@ -375,7 +485,6 @@ fn parse_line(raw: &[u8], key_seen: &mut Option<PublicKey>) -> Result<Option<Fie
     }
     let (key_data, rest) = rest.split_once(is_blank).unwrap_or((rest, ""));
     let key = PublicKey::from_openssh(key_type, key_data).map_err(ErrorKind::Key)?;
-    *key_seen = Some(key.clone());
 
     let mut label = None;
     let mut scope = None;
@@ -394,10 +503,11 @@ fn parse_line(raw: &[u8], key_seen: &mut Option<PublicKey>) -> Result<Option<Fie
                     return Err(ErrorKind::DuplicateAttribute("label"));
                 }
                 if !quoted {
-                    return Err(ErrorKind::InvalidLabel("must be in double quotes"));
+                    return Err(ErrorKind::InvalidLabel(LabelError(
+                        "must be in double quotes",
+                    )));
                 }
-                check_label(&value)?;
-                label = Some(value);
+                label = Some(Label::new(value).map_err(ErrorKind::InvalidLabel)?);
             }
             "scope" => {
                 if scope.is_some() {
@@ -495,22 +605,22 @@ fn is_display_control(c: char) -> bool {
     )
 }
 
-fn check_label(label: &str) -> Result<(), ErrorKind> {
+fn check_label(label: &str) -> Result<(), LabelError> {
     if label.is_empty() {
-        return Err(ErrorKind::InvalidLabel("empty"));
+        return Err(LabelError("empty"));
     }
     if label.chars().count() > MAX_LABEL_CHARS {
-        return Err(ErrorKind::InvalidLabel("longer than 64 characters"));
+        return Err(LabelError("longer than 64 characters"));
     }
     if label.starts_with(char::is_whitespace) || label.ends_with(char::is_whitespace) {
-        return Err(ErrorKind::InvalidLabel("starts or ends with a space"));
+        return Err(LabelError("starts or ends with whitespace"));
     }
     if label
         .chars()
         .any(|c| c.is_control() || is_display_control(c))
     {
-        return Err(ErrorKind::InvalidLabel(
-            "holds a control or text-direction character",
+        return Err(LabelError(
+            "holds a control, text-direction or line-separator character",
         ));
     }
     Ok(())

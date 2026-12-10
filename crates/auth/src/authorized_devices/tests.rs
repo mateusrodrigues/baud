@@ -420,14 +420,96 @@ fn same_label_on_two_keys_is_allowed() {
 
 #[test]
 fn errors_do_not_echo_control_characters_or_long_text() {
-    let input = format!(
-        "{ED} label=\"a\" scope={}\u{1b}[31m added=2026-12-04",
+    let long = format!(
+        "{ED} label=\"a\" scope={} added=2026-12-04",
         "x".repeat(500)
     );
-    let p = parse_str(&input);
+    let p = parse_str(&long);
+    assert!(matches!(p.errors[0].kind, ErrorKind::InvalidScope(_)));
     let msg = p.errors[0].to_string();
     assert!(msg.len() < 200, "{msg}");
+
+    let ctrl = format!("{ED} label=\"a\" scope=bad\u{1b}[31m added=2026-12-04");
+    let msg = parse_str(&ctrl).errors[0].to_string();
     assert!(!msg.chars().any(char::is_control), "{msg:?}");
+
+    let bidi = format!("{ED} label=\"a\" scope=bad\u{202e}txt added=2026-12-04");
+    let p = parse_str(&bidi);
+    assert!(matches!(p.errors[0].kind, ErrorKind::InvalidScope(_)));
+    let msg = p.errors[0].to_string();
+    assert!(!msg.contains('\u{202e}'), "{msg:?}");
+}
+
+#[test]
+fn label_type_refuses_what_the_parser_refuses() {
+    // A newline would end the line early in `to_line` and inject another.
+    let injection = format!("x\n{ED} label=\"pwn\" scope=full added=2026-12-04\ny");
+    for bad in [
+        injection.as_str(),
+        "",
+        " a",
+        "a ",
+        "a\rb",
+        "a\tb",
+        "a\u{202e}b",
+        "a\u{2028}b",
+        &"a".repeat(65),
+    ] {
+        assert!(Label::new(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(Label::new("Pixel 9").unwrap(), "Pixel 9");
+}
+
+/// A key on a line rejected for any reason, even before its key is
+/// parsed, still keeps an older line for the same key from loading.
+#[test]
+fn a_rejected_line_blocks_its_key_whatever_the_reason() {
+    let wide = line(ED, r#"label="a" scope=full added=2026-01-01"#);
+    let narrow = line(ED, r#"label="a" scope=read-only added=2026-12-04"#);
+    let breakers: Vec<Vec<u8>> = vec![
+        // Latin-1 in the label: InvalidUtf8.
+        format!("{ED} label=\"caf")
+            .into_bytes()
+            .into_iter()
+            .chain(*b"\xe9\" scope=read-only added=2026-12-04")
+            .collect(),
+        // A stray CR: ControlCharacter.
+        format!("{narrow}\r\r").into_bytes(),
+        format!("{ED}\rlabel=\"a\" scope=read-only added=2026-12-04").into_bytes(),
+        // A BOM: ByteOrderMark.
+        format!("\u{feff}{narrow}").into_bytes(),
+        // Too long.
+        format!("{narrow} {}", "x".repeat(MAX_LINE_LEN)).into_bytes(),
+        // OpenSSH options.
+        format!("restrict {narrow}").into_bytes(),
+        format!("from=\"10.0.0.1\",no-pty {narrow}").into_bytes(),
+        // Tabs and several spaces after the type.
+        format!(
+            "{} \t {} scope=bogus",
+            ED.split_once(' ').unwrap().0,
+            ED.split_once(' ').unwrap().1
+        )
+        .into_bytes(),
+    ];
+    for broken in breakers {
+        let mut input = wide.clone().into_bytes();
+        input.push(b'\n');
+        input.extend_from_slice(&broken);
+        let p = parse(&input);
+        assert_eq!(p.entries, [], "{:?}", String::from_utf8_lossy(&broken));
+        assert_eq!(p.errors[0].kind, ErrorKind::DuplicateKey { other_line: 2 });
+        assert_eq!(p.errors[1].line, 2);
+    }
+}
+
+#[test]
+fn a_comment_naming_a_key_blocks_nothing() {
+    let input = format!(
+        "# was: {narrow}\n{wide}\n",
+        narrow = line(ED, ATTRS),
+        wide = line(ED, ATTRS)
+    );
+    assert_eq!(parse_str(&input).into_result().unwrap().len(), 1);
 }
 
 #[test]
@@ -521,7 +603,7 @@ fn arb_scope() -> impl Strategy<Value = Scope> {
 }
 
 fn arb_label() -> impl Strategy<Value = String> {
-    "[a-zA-Z0-9 '\"\\\\é📱-]{1,64}".prop_filter("valid label", |l| check_label(l).is_ok())
+    "[a-zA-Z0-9 '\"\\\\é📱-]{1,64}".prop_filter("valid label", |l| Label::new(l.as_str()).is_ok())
 }
 
 fn arb_entry() -> impl Strategy<Value = Entry> {
@@ -535,7 +617,7 @@ fn arb_entry() -> impl Strategy<Value = Entry> {
     )
         .prop_map(|(key, label, scope, y, m, d)| Entry {
             key,
-            label,
+            label: Label::new(label).unwrap(),
             scope,
             added: Date::new(y, m, d).unwrap(),
             line: 1,
