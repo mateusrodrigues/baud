@@ -25,10 +25,11 @@
 	</array>
 
 	<!--
-	  macOS has no XDG_RUNTIME_DIR. Point it at a private directory (0700)
-	  that the server checks as it would $XDG_RUNTIME_DIR; the socket is
-	  $XDG_RUNTIME_DIR/baud/<name>.sock. Shells in the server's panes
-	  inherit it, so `baud` run inside a pane finds the server.
+	  macOS has no XDG_RUNTIME_DIR. Set it to the directory the server and
+	  its clients fall back to on macOS anyway (run in the state directory,
+	  see baud_proto::local), so the server is where clients look; the
+	  socket is $XDG_RUNTIME_DIR/baud/<name>.sock. Shells in the server's
+	  panes inherit it.
 	-->
 	<key>EnvironmentVariables</key>
 	<dict>

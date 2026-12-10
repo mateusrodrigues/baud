@@ -27,32 +27,26 @@ starts the server now and at every login. Running it again replaces the
 plist and restarts the server, which ends its terminals: there is no live
 upgrade yet.
 
-Then tell clients where the socket is. Add this to `~/.zprofile` (the
-installer prints it with your path):
-
-```sh
-export XDG_RUNTIME_DIR="$HOME/Library/Application Support/baud/run"
-```
-
-or pass `--runtime-dir` to `baud`. Shells inside the server's own panes
-already have it, since the agent sets it for the server.
+Clients need no setup: the socket is where `baud` and every other client
+look on macOS when `XDG_RUNTIME_DIR` is unset.
 
 ## Where things go
 
 | What | Path |
 |---|---|
 | Socket | `~/Library/Application Support/baud/run/baud/<name>.sock` |
-| Saved state | `~/Library/Application Support/baud/servers/<name>` |
+| Saved state | `~/Library/Application Support/baud/hosts/<machine key>/servers/<name>` |
 | Log (stdout and stderr) | `~/Library/Logs/baud/<name>.log` |
 
-macOS has no `XDG_RUNTIME_DIR` and no `/run/user`, so the agent sets
-`XDG_RUNTIME_DIR` to a private directory (0700) inside the server's state
-directory, as FreeBSD does. The server checks it like any runtime
+macOS has no `XDG_RUNTIME_DIR` and no `/run/user`, so the server and its
+clients fall back to `run` in the state directory there (see
+`baud_proto::local`). The agent sets `XDG_RUNTIME_DIR` to that same
+directory, so the server uses it even if the variable is set elsewhere, and
+shells in its panes inherit it. The server checks it like any runtime
 directory: owned by you, not writable by others, `baud/` 0700, socket 0600.
-`$TMPDIR` would also be private, but macOS deletes files there that nobody
-has touched for a few days, which would take the socket away from a
-long-running server. A socket left behind by a crash or a reboot is removed
-when the server next starts.
+A socket left behind by a crash or a reboot is removed when the server next
+starts. Saved state is keyed by machine (a hash of the Mac's hardware
+UUID), so a home shared between machines keeps their servers apart.
 
 ## Manage
 

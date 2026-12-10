@@ -64,9 +64,9 @@ esac
 LABEL=$LABEL_PREFIX.$NAME
 AGENTS_DIR=$HOME/Library/LaunchAgents
 PLIST=$AGENTS_DIR/$LABEL.plist
-# The server's state directory on macOS (see persist::paths::state_dir);
-# the runtime directory sits inside it, like FreeBSD's, since macOS has no
-# /run/user and $TMPDIR is swept of files nobody touched for days.
+# The state directory on macOS, and in it the runtime directory that the
+# server and its clients fall back to there when XDG_RUNTIME_DIR is unset
+# (see baud_proto::local). Saved state is under hosts/<machine key>.
 STATE_DIR="$HOME/Library/Application Support/baud"
 RUNTIME_DIR=$STATE_DIR/run
 LOG_DIR=$HOME/Library/Logs/baud
@@ -161,9 +161,8 @@ install)
 Installed $PLIST and started $LABEL.
   socket: $SOCKET
   log:    $LOG_FILE
-Clients find the server through XDG_RUNTIME_DIR. Add this to your shell
-profile (~/.zprofile), or pass --runtime-dir to baud:
-  export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+Clients find it without setup: it is where they look on macOS when
+XDG_RUNTIME_DIR is unset.
 EOF
 	;;
 uninstall)
@@ -171,6 +170,6 @@ uninstall)
 	bootout
 	rm -f "$PLIST"
 	echo "Stopped $LABEL and removed $PLIST."
-	echo "Saved state in $STATE_DIR/servers/$NAME and logs in $LOG_DIR were kept."
+	echo "Saved state in $STATE_DIR/hosts and logs in $LOG_DIR were kept."
 	;;
 esac
