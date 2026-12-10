@@ -22,7 +22,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 use rustix::io::FdFlags;
 
@@ -119,12 +119,11 @@ pub unsafe fn take_from_env() -> Result<Option<OwnedFd>, ActivationError> {
     match listen_fds(pid.as_deref(), fds.as_deref(), std::process::id())? {
         0 => Ok(None),
         1 => {
-            // SAFETY: descriptor 3 stays open for the duration of this
-            // borrow if it is open at all; F_GETFD on a closed one fails
-            // with EBADF, which is all this asks.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(LISTEN_FDS_START) };
-            rustix::io::fcntl_getfd(borrowed)
-                .map_err(|_| ActivationError::NotOpen(LISTEN_FDS_START))?;
+            // SAFETY: F_GETFD only reads the descriptor's flags; on a
+            // closed descriptor it fails with EBADF, which is all this asks.
+            if unsafe { libc::fcntl(LISTEN_FDS_START, libc::F_GETFD) } < 0 {
+                return Err(ActivationError::NotOpen(LISTEN_FDS_START));
+            }
             // SAFETY: the descriptor is open, the manager passed it for
             // this process, and the caller promises nothing else owns it.
             let fd = unsafe { OwnedFd::from_raw_fd(LISTEN_FDS_START) };

@@ -173,6 +173,41 @@ fn refuses_a_socket_at_another_path() {
     Listener::from_activated(fd, &dirs.config().name("work")).unwrap();
 }
 
+/// systemd binds the path it was given; the server checks the runtime
+/// directory resolved. A runtime directory reached through a symlink is the
+/// same directory.
+#[test]
+fn takes_over_a_socket_bound_through_a_symlinked_runtime_dir() {
+    let dirs = Dirs::new();
+    let link = dirs.0.join("run-link");
+    std::os::unix::fs::symlink(dirs.runtime(), &link).unwrap();
+    let fd: OwnedFd = UnixListener::bind(link.join("baud/default.sock"))
+        .unwrap()
+        .into();
+    let listener = Listener::from_activated(fd, &ListenerConfig::new(&link)).unwrap();
+    assert_eq!(listener.path(), dirs.socket());
+    // A different name through the same link is still refused.
+    let fd: OwnedFd = UnixListener::bind(link.join("baud/other.sock"))
+        .unwrap()
+        .into();
+    refusal(Listener::from_activated(
+        fd,
+        &ListenerConfig::new(&link).name("work"),
+    ));
+}
+
+/// The listener marks the socket close-on-exec itself, so programs in
+/// panes never inherit it, even from a caller that passed it without.
+#[test]
+fn marks_the_socket_close_on_exec() {
+    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+    let dirs = Dirs::new();
+    let fd = dirs.bind();
+    fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+    let listener = Listener::from_activated(fd, &dirs.config()).unwrap();
+    assert!(fcntl_getfd(&listener).unwrap().contains(FdFlags::CLOEXEC));
+}
+
 #[test]
 fn refuses_something_that_is_not_a_socket() {
     let dirs = Dirs::new();

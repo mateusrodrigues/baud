@@ -207,9 +207,9 @@ impl Listener {
     /// and the same lock is taken, so a server started by hand and one
     /// started by the service manager can't both run. Then `fd` must be a
     /// listening Unix stream socket bound at
-    /// [`config.socket_path()`](ListenerConfig::socket_path) (as resolved
-    /// by the directory checks), owned by the server's uid. Its mode is set
-    /// to 0600. Anything else, a network socket above all, is refused with
+    /// [`config.socket_path()`](ListenerConfig::socket_path) (directly or
+    /// through a symlink to the runtime directory), owned by the server's
+    /// uid. Its mode is set to 0600 and it is marked close-on-exec. Anything else, a network socket above all, is refused with
     /// [`BindError::InheritedSocket`].
     pub fn from_activated(fd: OwnedFd, config: &ListenerConfig) -> Result<Self, BindError> {
         let uid = rustix::process::geteuid().as_raw();
@@ -218,6 +218,10 @@ impl Listener {
         let lock_name = format!("{}.lock", config.name);
         let path = dir.path.join(&socket_name);
         check_inherited(&fd, &path)?;
+        // Programs started in panes must not inherit the socket, whoever
+        // passed it in.
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
+            .map_err(|e| BindError::io("cannot set close-on-exec on", &path, e.into()))?;
         let lock = take_lock(&dir, &lock_name, uid, &path)?;
         let listener = Self {
             inner: UnixListener::from(fd),
@@ -393,8 +397,23 @@ fn check_inherited(fd: &OwnedFd, path: &Path) -> Result<(), BindError> {
     let local = UnixListener::from(fd.try_clone().map_err(|e| refuse(e.to_string()))?)
         .local_addr()
         .map_err(|e| refuse(format!("cannot read its address: {e}")))?;
+    // `path` is under the canonical runtime directory, while the address is
+    // the path the manager bound through, which may cross a symlink (a
+    // `/var/run` that points at `/run`, say). Same name in a directory that
+    // resolves to ours is a match; `check_bound` then checks the entry
+    // through the directory we hold.
+    let matches = |bound: &Path| {
+        bound == path
+            || (bound.is_absolute()
+                && bound.file_name() == path.file_name()
+                && bound
+                    .parent()
+                    .and_then(|dir| std::fs::canonicalize(dir).ok())
+                    .as_deref()
+                    == path.parent())
+    };
     match local.as_pathname() {
-        Some(bound) if bound == path => Ok(()),
+        Some(bound) if matches(bound) => Ok(()),
         Some(bound) => Err(refuse(format!(
             "it is bound at {}, but this server's socket is {}; \
              fix ListenStream= or the server's --name and --runtime-dir",

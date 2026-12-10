@@ -88,9 +88,10 @@ under the same name.
 
 For a second server (`baud-server --name work`), copy both units under new
 names (`baud-work.socket`, `baud-work.service`), set
-`ListenStream=%t/baud/work.sock` in the socket, and
-`ExecStart=/usr/bin/baud-server --name work` plus `Requires=`/`After=` on the
-new socket in the service.
+`ListenStream=%t/baud/work.sock` in the socket, and in the service set
+`ExecStart=/usr/bin/baud-server --name work` and point `Requires=`, `After=`
+and `Also=` at the new socket. A copy that keeps `Also=baud-server.socket`
+enables (and disables) the default server's socket with the new service.
 
 ## Root
 
