@@ -202,6 +202,16 @@ fn bad_key_data() {
         one_error(&format!("ssh-ed25519 {p256_data} {ATTRS}")),
         ErrorKind::Key(KeyError::TypeMismatch)
     );
+    // A P-256 point that isn't on the curve.
+    let mut blob = crate::base64::decode(p256_data.as_bytes()).unwrap();
+    *blob.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        one_error(&format!(
+            "ecdsa-sha2-nistp256 {} {ATTRS}",
+            crate::base64::encode(&blob)
+        )),
+        ErrorKind::Key(KeyError::InvalidPoint)
+    );
     // Valid base64, but a truncated key.
     assert!(matches!(
         one_error(&format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 {ATTRS}")),
@@ -794,10 +804,11 @@ fn check_invariants(input: &[u8], p: &Parsed) {
 fn arb_key() -> impl Strategy<Value = PublicKey> {
     prop_oneof![
         any::<[u8; 32]>().prop_map(PublicKey::Ed25519),
-        proptest::collection::vec(any::<u8>(), 64).prop_map(|xy| {
-            let mut q = [4u8; 65];
-            q[1..].copy_from_slice(&xy);
-            PublicKey::P256(q)
+        // A P-256 key must be a curve point, so derive it from a scalar.
+        any::<[u8; 32]>().prop_filter_map("not a P-256 scalar", |d| {
+            crate::SigningKey::from_secret_bytes(crate::KeyAlgorithm::P256, &d)
+                .ok()
+                .map(|k| k.public_key().clone())
         }),
     ]
 }
