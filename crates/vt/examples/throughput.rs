@@ -55,13 +55,16 @@ fn print_build() {
     #[cfg(feature = "ghostty")]
     {
         // libghostty-vt-sys's build script takes LIBGHOSTTY_VT_SYS_OPTIMIZE
-        // when it is set, else Debug for the dev profile and ReleaseFast
-        // otherwise (ReleaseSmall at opt-level s or z, which no profile here
-        // uses). Cargo rebuilds this example when the variable changes.
+        // when it is set. Otherwise it picks Debug when the profile has
+        // debuginfo (cargo's DEBUG, not debug-assertions, which this example
+        // can't see), ReleaseSmall at opt-level s or z, else ReleaseFast. So
+        // without the variable the mode is only a guess: a release build with
+        // debuginfo, as for profiling, gets Debug. Cargo rebuilds this
+        // example when the variable changes.
         let zig = match option_env!("LIBGHOSTTY_VT_SYS_OPTIMIZE") {
             Some(mode) => format!("{mode} (LIBGHOSTTY_VT_SYS_OPTIMIZE)"),
-            None if cfg!(debug_assertions) => "Debug (profile default)".into(),
-            None => "ReleaseFast (profile default)".into(),
+            None if cfg!(debug_assertions) => "Debug (guess from the profile, set LIBGHOSTTY_VT_SYS_OPTIMIZE to be sure)".into(),
+            None => "ReleaseFast (guess; Debug if the profile has debuginfo, set LIBGHOSTTY_VT_SYS_OPTIMIZE to be sure)".into(),
         };
         println!("libghostty-vt zig mode: {zig}");
     }

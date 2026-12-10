@@ -10,7 +10,8 @@ of the libghostty-vt spike (issue #7).
 git revision. Since 1.0, libghostty-vt has a stable C ABI, a callback for
 unknown OSC sequences (which is how OSC 7577 arrives), and a native OSC 7501
 implementation. It built and passed the same tests as the fallback here, and
-parses about 2.7x faster. The costs are a Zig 0.17 toolchain in every build
+parses typical mixed output about 1.5-2x faster, though plain scrolling lines
+are slower (see [Performance](#performance)). The costs are a Zig 0.17 toolchain in every build
 environment and third-party Rust bindings that still churn. Keep the
 `alacritty_terminal` backend as the no-Zig fallback, and drop it once CI and
 every packaging target have Zig.
@@ -43,9 +44,9 @@ every packaging target have Zig.
   deliberate difference: CAN and SUB abort an OSC without reporting it.
   Bodies over 64 KiB are dropped. It also keeps the bytes of an unfinished
   escape sequence or UTF-8 character (`pending`, up to 64 KiB), which
-  `replay` appends last. It scans at about 1.3 GiB/s: small next
-  to `alacritty_terminal`, but about a fifth on top of libghostty-vt's own
-  parse time.
+  `replay` appends last. On its own it scans typical output about 2-3x
+  faster than libghostty-vt parses it, and 3-7x faster than
+  `alacritty_terminal` (see [Performance](#performance)).
 - `examples/snapshot_size.rs`: how big attach snapshots (`replay`) are;
   see [Snapshot sizes](#snapshot-sizes-issue-33).
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
@@ -414,8 +415,9 @@ after the screen, behind live output.
 ## Fallbacks considered
 
 - **`alacritty_terminal`** (implemented here): mature screen model, reflow,
-  scrollback, pure Rust. No unknown-OSC hook, so it needs `OscTap`. Slower in
-  this benchmark. Its `vte` processor buffers output during synchronized
+  scrollback, pure Rust. No unknown-OSC hook, so it needs `OscTap`. Slower than
+  libghostty-vt on typical output in this benchmark, faster on plain scrolling
+  lines. Its `vte` processor buffers output during synchronized
   updates (mode 2026), which would delay engine state relative to OSC
   callbacks there. Apache-2.0, compatible with our MIT.
 - **`vte`**: parser only. Its `osc_dispatch` sees every OSC, but we would
