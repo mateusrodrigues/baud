@@ -536,16 +536,18 @@ fn runtime_dir_falls_back_to_the_state_dir() {
     // A container: no $XDG_RUNTIME_DIR and no /run/user. The server and the
     // CLI both land on <state home>/baud/hosts/<machine key>/run.
     if has_run_user() || cfg!(target_os = "macos") {
-        eprintln!("skipped: /run/user/<uid> exists or the state base differs");
+        // macOS's state base is under $HOME, not $XDG_STATE_HOME, and its
+        // fallback is covered by baud_proto::local's tests.
+        eprintln!("skipped: /run/user/<uid> exists, or this is macOS");
         return;
     }
     let dirs = Dirs::new();
     let state_home = dirs.root.join("state-home");
-    let key = baud_proto::local::machine_key().unwrap();
-    let runtime = baud_proto::local::fallback_runtime_dir(&baud_proto::local::host_dir(
+    let runtime = baud_proto::local::state_runtime_dir(
         &state_home.join("baud"),
-        &key,
-    ));
+        baud_proto::local::machine_key,
+    )
+    .unwrap();
     // What baud-server does before binding.
     baud_server::persist::paths::create_runtime_dir(&baud_proto::local::RuntimeDir {
         path: runtime.clone(),

@@ -45,7 +45,8 @@ Options:
                       (default: default)
   --runtime-dir DIR   Where the socket's directory goes (default:
                       $XDG_RUNTIME_DIR, else /run/user/<uid>, else
-                      <state base>/hosts/<machine key>/run)
+                      <state base>/hosts/<machine key>/run, or
+                      <state base>/run on macOS)
   --state-dir DIR     Where saved state goes (default: <state base>/hosts/
                       <machine key>, where the state base is
                       $XDG_STATE_HOME/baud, ~/.local/state/baud, or

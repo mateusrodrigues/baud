@@ -13,9 +13,11 @@
 //!    that nobody else can write to: logind makes it even when the
 //!    variable didn't reach this process (`su`, some SSH and cron setups)
 //!    ([`RuntimeDirSource::RunUser`]).
-//! 3. `<state dir>/hosts/<machine key>/run`, under the per-user state
-//!    directory ([`RuntimeDirSource::StateDir`]). This covers containers
-//!    and systems without logind, FreeBSD and macOS among them. It is never
+//! 3. A directory under the per-user state directory
+//!    ([`RuntimeDirSource::StateDir`], see [`state_runtime_dir`]):
+//!    `<state dir>/hosts/<machine key>/run`, or on macOS
+//!    `~/Library/Application Support/baud/run`. This covers containers and
+//!    systems without logind, FreeBSD and macOS among them. It is never
 //!    under `/tmp`, so another user can't squat or race for it.
 //!
 //! Per-user state is keyed by machine too: `<state dir>/hosts/<machine
@@ -24,6 +26,12 @@
 //! servers writing the same snapshot and binding the same socket. The
 //! machine key is a hash of the machine ID ([`machine_key`]), so the ID
 //! itself isn't written into a shared home.
+//!
+//! macOS's runtime directory is the exception: it isn't keyed. Its state
+//! base is already long, and `sockaddr_un` holds 103 bytes there, so the
+//! key would leave room for usernames of only 18 characters; without it the
+//! socket fits usernames of about 41. Mac homes are rarely shared over NFS,
+//! and the launchd agent (`packaging/launchd`) uses the same directory.
 //!
 //! This is only the path: the server creates the fallback directory and
 //! its listener does the safety checks on it, and a client checks the
@@ -48,7 +56,8 @@ pub const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 /// machine.
 pub const HOSTS_DIR: &str = "hosts";
 
-/// The fallback runtime directory's name inside a machine's directory.
+/// The fallback runtime directory's name: inside a machine's directory, or
+/// on macOS inside the state directory.
 pub const RUN_DIR: &str = "run";
 
 /// The app's directory under the platform's state base.
@@ -82,8 +91,9 @@ pub enum RuntimeDirSource {
     Env,
     /// `/run/user/<uid>`, which exists and is safe.
     RunUser,
-    /// `<state dir>/hosts/<machine key>/run`, which may not exist yet: the
-    /// server creates it (mode 0700) before binding.
+    /// The directory under the state directory ([`state_runtime_dir`]),
+    /// which may not exist yet: the server creates it (mode 0700) before
+    /// binding.
     StateDir,
 }
 
@@ -110,8 +120,8 @@ pub struct System<'a> {
 
 /// The runtime directory, by the chain in the [module docs](self), on the
 /// system described by `sys`. `None` if `$XDG_RUNTIME_DIR` and
-/// `/run/user/<uid>` are unusable and the state directory or the machine
-/// key can't be found either.
+/// `/run/user/<uid>` are unusable and the state directory (or, except on
+/// macOS, the machine key) can't be found either.
 pub fn resolve_runtime_dir(sys: &System<'_>) -> Option<RuntimeDir> {
     if let Some(path) = runtime_dir_from((sys.env)(RUNTIME_DIR_VAR)) {
         return Some(RuntimeDir {
@@ -131,9 +141,8 @@ pub fn resolve_runtime_dir(sys: &System<'_>) -> Option<RuntimeDir> {
         }
     }
     let base = state_base_from(sys.env)?;
-    let key = (sys.machine_key)()?;
     Some(RuntimeDir {
-        path: fallback_runtime_dir(&host_dir(&base, &key)),
+        path: state_runtime_dir(&base, sys.machine_key)?,
         source: RuntimeDirSource::StateDir,
     })
 }
@@ -159,10 +168,28 @@ pub fn is_private_dir(path: &Path, uid: u32) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)
 }
 
-/// The fallback runtime directory inside a machine's directory:
-/// `<host dir>/run`.
-pub fn fallback_runtime_dir(host_dir: &Path) -> PathBuf {
-    host_dir.join(RUN_DIR)
+/// The runtime directory under the state directory `base`, the last step of
+/// the chain in the [module docs](self): `<base>/hosts/<machine key>/run`,
+/// or `<base>/run` on macOS, where it isn't keyed by machine (see the module
+/// docs for why). The machine key is asked for only where it is used.
+pub fn state_runtime_dir(
+    base: &Path,
+    machine_key: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
+    state_runtime_dir_on(cfg!(target_os = "macos"), base, machine_key)
+}
+
+/// [`state_runtime_dir`] as on macOS or not, so both are tested everywhere.
+fn state_runtime_dir_on(
+    macos: bool,
+    base: &Path,
+    machine_key: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
+    if macos {
+        Some(base.join(RUN_DIR))
+    } else {
+        Some(host_dir(base, &machine_key()?).join(RUN_DIR))
+    }
 }
 
 /// The per-user state directory before it is keyed by machine:
@@ -423,6 +450,8 @@ mod tests {
     fn nothing_without_home_or_machine_key() {
         let (r, _) = resolve(&[], None);
         assert_eq!(r, None);
+        // Without a machine key, only macOS (whose runtime directory isn't
+        // keyed) still has one.
         let env = env(&[("HOME", "/home/u")]);
         let r = resolve_runtime_dir(&System {
             env: &env,
@@ -430,7 +459,55 @@ mod tests {
             uid: 1000,
             machine_key: &|| None,
         });
-        assert_eq!(r, None);
+        assert_eq!(r.is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn state_runtime_dir_is_keyed_except_on_macos() {
+        let base = Path::new("/home/u/.local/state/baud");
+        let key = || Some(KEY.to_owned());
+        assert_eq!(
+            state_runtime_dir_on(false, base, key),
+            Some(base.join(format!("hosts/{KEY}/run")))
+        );
+        assert_eq!(state_runtime_dir_on(false, base, || None), None);
+
+        // macOS: <state base>/run, the launchd agent's directory, and the
+        // machine key is never read.
+        let base = Path::new("/Users/u/Library/Application Support/baud");
+        let never = || -> Option<String> { panic!("macOS doesn't key its runtime directory") };
+        assert_eq!(
+            state_runtime_dir_on(true, base, never),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/baud/run"
+            ))
+        );
+    }
+
+    #[test]
+    fn macos_socket_fits_usernames_of_41_characters() {
+        // sockaddr_un holds 104 bytes on macOS, the last one a NUL.
+        let socket = |user: &str| {
+            let base = PathBuf::from(format!("/Users/{user}/Library/Application Support/baud"));
+            let dir = state_runtime_dir_on(true, &base, || None).unwrap();
+            socket_path(&dir, DEFAULT_SERVER).as_os_str().len()
+        };
+        assert_eq!(socket(&"u".repeat(41)), 103);
+        assert!(socket(&"u".repeat(42)) > 103);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_falls_back_to_application_support_run() {
+        let (r, asked) = resolve(&[("HOME", "/Users/u")], Some("/run/user/1000"));
+        assert_eq!(
+            r,
+            Some(RuntimeDir {
+                path: "/Users/u/Library/Application Support/baud/run".into(),
+                source: RuntimeDirSource::StateDir
+            })
+        );
+        assert_eq!(asked, 0, "the machine key is not needed on macOS");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

@@ -34,8 +34,9 @@ Options for every verb:
 - `--server NAME`: which server (default `default`).
 - `--runtime-dir DIR`: where the socket directory is (default
   `$XDG_RUNTIME_DIR`, else `/run/user/<uid>`, else
-  `<state dir>/hosts/<machine key>/run`, as the server picks it; see
-  `baud_proto::local`).
+  `<state dir>/hosts/<machine key>/run`, or
+  `~/Library/Application Support/baud/run` on macOS, as the server picks
+  it; see `baud_proto::local`).
 
 ## Exit status
 

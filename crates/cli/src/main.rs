@@ -88,7 +88,8 @@ With --json, a result is one line of JSON on stdout, shaped as
         #[arg(long, global = true, value_name = "NAME", default_value = local::DEFAULT_SERVER)]
         server: String,
         /// Where the server's socket directory is [default: $XDG_RUNTIME_DIR,
-        /// else /run/user/<uid>, else <state dir>/hosts/<machine key>/run]
+        /// else /run/user/<uid>, else <state dir>/hosts/<machine key>/run, or
+        /// ~/Library/Application Support/baud/run on macOS]
         #[arg(long, global = true, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
     }

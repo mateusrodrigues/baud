@@ -66,9 +66,12 @@ another runtime directory as an option. Without one, both use the first of:
    else can write to (not on macOS);
 3. `<state dir>/hosts/<machine key>/run`, created 0700 by the server, for
    containers and systems without logind. The state directory is
-   `$XDG_STATE_HOME/baud`, `~/.local/state/baud` or, on macOS,
-   `~/Library/Application Support/baud`. Hosts sharing a home over NFS get
-   separate sockets, because the machine key differs. Never `/tmp`.
+   `$XDG_STATE_HOME/baud` or `~/.local/state/baud`. Hosts sharing a home
+   over NFS get separate sockets, because the machine key differs. On
+   macOS it is `~/Library/Application Support/baud/run` instead, not keyed
+   by machine: with the key, the socket path would leave room for usernames
+   of only 18 characters within `sockaddr_un`'s 103 bytes; without it, about
+   41. The launchd agent uses the same directory. Never `/tmp`.
 
 The machine key, which also names the per-machine state directory
 `<state dir>/hosts/<machine key>`, is derived like this:

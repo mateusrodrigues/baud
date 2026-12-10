@@ -158,7 +158,7 @@ mod tests {
     fn creates_only_the_state_dir_fallback() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = std::env::temp_dir().join(format!("baud-paths-{}", std::process::id()));
-        let run = local::fallback_runtime_dir(&local::host_dir(&tmp.join("baud"), "k"));
+        let run = local::state_runtime_dir(&tmp.join("baud"), || Some("k".into())).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
 
         let other = local::RuntimeDir {
