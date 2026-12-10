@@ -275,6 +275,8 @@ to each other, not as absolute speeds. Both backends include the OSC tap.
 Throughput drops as scrollback grows on both backends, most on `yes`,
 where every line scrolls: ghostty goes from about 11 to about 4.3 million
 lines/s between 100 and 100,000 lines, alacritty from about 26 to about 16.
+The cause is inside libghostty-vt, not in this crate or the bindings; see
+[Why ghostty slows down on scrolling output](#why-ghostty-slows-down-on-scrolling-output-issue-170).
 Even the slowest case (ghostty, `yes`, 100,000 lines) feeds 131,072 lines in
 about 30 ms, far ahead of what a PTY produces. On `mixed` ghostty ends up
 holding about 58,000 lines at the 100,000 limit, alacritty the full 100,000
@@ -284,6 +286,85 @@ Snapshot of a 120x40 screen: about 40-230 µs on alacritty, about 250-670 µs
 on ghostty. The ghostty snapshot is slower because it walks grid refs cell by
 cell. The render state, formatter or snapshot APIs are the fast paths for
 real snapshots.
+
+### Why ghostty slows down on scrolling output (issue #170)
+
+**Cause: libghostty-vt zeroes each page of scrollback it trims, and with a
+large scrollback that page is cold.** libghostty-vt keeps rows in pages,
+about 400 KB each (382 rows at 120 columns). Its scrollback limit is a line
+count (`max_lines`, physical rows) and is enforced a whole page at a time;
+the byte limit is a separate setting, which this crate lifts. Once the
+scrollback is full, every new page of output trims the oldest page, and
+`PageList.destroyNodeExt` (in `Limits.enforce`, mode `.retain`) zeroes all
+of it with `memset` so the page pool can hand it straight back. That is
+about 1 KB of writes per scrolled line at 120 columns, whatever the line
+holds. With 100 lines of scrollback the trimmed page was written moments
+earlier and is still in the CPU cache. With 100,000 lines (about 100 MB of
+pages at 120 columns) it was last touched 100,000 lines ago, so the
+zeroing runs at memory speed. `alacritty_terminal` recycles its oldest row
+too, but resets only the cells the row used (`Row::reset` up to `occ`):
+one cell for `yes`. That is why it slows down less.
+
+How this was found: `perf` 6.8 sampling `cpu-clock` (a software event; the
+container has no hardware counters) with call graphs, on a harness that
+feeds the `yes` workload 20 times to one ghostty terminal at 120x40, plus
+per-round timers. Share of samples in `memset`, all of it under
+`PageList.grow` (scrolling):
+
+| Zig mode | Scrollback | `memset` total | of it, trimming (`destroyNodeExt`) | of it, new page (`createPageExt`) |
+|---|---:|---:|---:|---:|
+| `ReleaseSafe` | 100 | 43% | 22% | 21% |
+| `ReleaseSafe` | 100,000 | 72% | 60% | 11% |
+| `ReleaseFast` | 100 | 34% | 34% | - |
+| `ReleaseFast` | 100,000 | 71% | 71% | - |
+
+Per round of about 350,000 lines (`ReleaseSafe`), everything else (the
+parser, printing, `cursorScrollAbove`, our tap) takes about the same time
+at both sizes, about 20-24 ms; the trimming `memset` grows from about 8 ms
+to about 50 ms. A standalone `memset` of 400 KB on the same machine takes
+10-11 µs when it cycles over 3 buffers (1.2 MB, in cache) and 25-40 µs over
+260 buffers (106 MB), which matches.
+
+Not the cause:
+
+- **This crate.** `feed` makes one `vt_write` per run of bytes between OSC
+  terminators, so one per 4 KiB read for `yes`. `OscTap` is 5-17% of
+  samples, about the same time at every scrollback size. The scrollback settings
+  don't help either: a byte limit instead of the line limit trims through
+  `grow`'s other path, which zeroes the reused page just the same, and
+  would make the limit a byte budget, unlike the fallback.
+- **The bindings.** `Terminal::vt_write` is a direct call to
+  `ghostty_terminal_vt_write`; no copies or per-call work.
+- **Page allocation.** Trimmed pages are reused, not unmapped: system time
+  is about 3% of the run. Patching libghostty-vt to give trimmed pages back
+  to the OS instead (`.reclaim`: `madvise(MADV_DONTNEED)`, then a page fault
+  per 4 KiB on reuse) made `yes` 2-3x slower at every size (2.2-3.5 million
+  lines/s), so its choice to keep and zero them is the better one.
+
+**`ReleaseSafe` against `ReleaseFast`.** In runtime-safety modes
+`createPageExt` zeroes every new pool page again, though trimming just
+zeroed it (it is in cache by then, so the cost doesn't grow with the
+scrollback). `ReleaseFast` skips that. Three interleaved runs of the
+example each:
+
+| Zig mode | `yes`, 100 | `yes`, 10,000 | `yes`, 100,000 | `mixed`, 100 | `mixed`, 100,000 |
+|---|---:|---:|---:|---:|---:|
+| `ReleaseSafe` | 9.7-10.5 | 7.7-8.8 | 4.6-5.2 | 1.26-1.29 | 1.15-1.18 |
+| `ReleaseFast` | 14.0-15.4 | 11.6-12.1 | 6.8-8.4 | 1.45-1.52 | 1.27-1.30 |
+
+(Million lines/s.) `ReleaseFast` is about 1.5x faster on `yes` and about
+10-20% faster on `mixed`, and slows down with scrollback just the same.
+Release builds that ship should use `ReleaseFast` (the bindings' default
+for a release profile without debuginfo), and tests keep `ReleaseSafe`.
+
+**What would fix it, upstream:** zero only what a page used rather than all
+of it when trimming (for example, track how far each row was written, as
+`alacritty_terminal` does), or reset a recycled row only when it is written
+again; and skip the second `memset` of pool pages, which are already zero,
+in safety modes. No change in this crate removes the cost. Until then, the
+scrollback limit trades history for speed on long scrolling output: at
+100,000 lines ghostty still parses `yes` at 4-8 million lines/s, far
+ahead of a PTY, so this doesn't block picking a default.
 
 ## Snapshot sizes (issue #33)
 
