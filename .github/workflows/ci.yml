@@ -201,6 +201,7 @@ jobs:
     timeout-minutes: 30
     env:
       NIGHTLY: nightly-2026-12-09
+      CARGO_FUZZ: 0.13.2
       FUZZ_SECONDS: 600
     defaults:
       run:
@@ -213,14 +214,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/auth/fuzz
-      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+          # rust-cache keys on the default (stable) rustc, so name the
+          # pinned versions: a bump then starts a fresh cache.
+          key: ${{ env.NIGHTLY }}-cargo-fuzz-${{ env.CARGO_FUZZ }}
+      - run: cargo install cargo-fuzz --version "$CARGO_FUZZ" --locked
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
       - run: |
-          for t in $(cargo +"$NIGHTLY" fuzz list); do
+          # Not `for t in $(...)`: set -e doesn't see a failure there, and
+          # a failed or empty list would pass without fuzzing anything.
+          targets=$(cargo +"$NIGHTLY" fuzz list)
+          if [ -z "$targets" ]; then
+            echo "::error::No fuzz targets found in crates/auth/fuzz"
+            exit 1
+          fi
+          for t in $targets; do
             mkdir -p "$RUNNER_TEMP/corpus/$t"
             # New inputs go to the first directory, so the committed seeds
             # stay as they are. -timeout fails on any input that takes over
