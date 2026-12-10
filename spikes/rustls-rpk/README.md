@@ -278,7 +278,7 @@ is about the same in both modes.
 from the same client and server configs. Leave early data off and refuse
 connections whose ALPN isn't `baud/1`. One open question for #62: since
 mutual TLS with pinned raw keys can't pass through a TLS-terminating proxy,
-WebSocket framing adds little over a plain TLS stream on TCP 7297, unless an
+WebSocket framing adds little over a plain TLS stream on TCP 19200, unless an
 HTTP-level proxy hop is a goal.
 
 Don't build the self-signed certificate fallback for now; RPK works
