@@ -181,7 +181,10 @@ For our two sequences:
   `title` and `msg` already base64-decoded, and the `OSC 7501 ; ?` support
   query answered through the pty-write callback. It is never reported as
   unknown, and if the effect isn't registered, reports are dropped (test
-  `osc_7501_is_implemented_natively`).
+  `osc_7501_is_implemented_natively`) and the query goes unanswered. The
+  backend leaves the effect off, so the server's own reply, sent from the
+  tap, is the only one on either engine (test
+  `osc_7501_query_gets_no_reply_without_the_status_effect`).
 
 **Before 1.0 (the crates.io 0.2.2 pin): no.** Only typed callbacks for OSCs
 ghostty implements (title, pwd, clipboard and others); unknown numbers are

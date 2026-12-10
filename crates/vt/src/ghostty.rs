@@ -6,6 +6,12 @@
 //! would abort the process. libghostty-vt 1.0 also has native hooks for this
 //! (an unknown-sequence callback and a typed OSC 7501 effect); the tests at
 //! the bottom exercise them. See the crate README for the trade-off.
+//!
+//! The program-status effect stays unregistered on purpose: with it set,
+//! libghostty-vt answers the OSC 7501 support query (`OSC 7501 ; ?`) itself,
+//! and the server answers it from the tap on both backends, so programs
+//! would get two answers. Without it the engine neither answers nor keeps
+//! any OSC 7501 state.
 
 use std::ops::Range;
 
@@ -236,6 +242,7 @@ impl Terminal for GhosttyTerminal {
         term.set_scrollback_max_lines(Some(config.scrollback_lines))
             .and_then(|t| t.set_scrollback_max_bytes(Some(max_bytes)))
             .expect("libghostty-vt: setting the scrollback limit failed");
+        // Not `with_on_program_status`: see the module docs (OSC 7501).
         term.register_effects(Effects::default())
             .and_then(effect::Effects::with_on_pty_write)
             .expect("libghostty-vt: registering effects failed");
@@ -475,5 +482,19 @@ mod native_hooks {
         // The support query is answered by the engine, not reported as unknown.
         assert!(r.pty.starts_with(b"\x1b]7501;?:states="), "{:?}", r.pty);
         assert!(r.unknown_oscs.is_empty());
+    }
+
+    #[test]
+    fn osc_7501_query_gets_no_reply_without_the_status_effect() {
+        // The backend's setup: a pty writer, no program-status effect.
+        let mut t = Engine::new(80, 24).unwrap();
+        t.register_effects(Recorder::default())
+            .and_then(effect::Effects::with_on_pty_write)
+            .unwrap();
+        t.vt_write(b"\x1b]7501;?\x1b\\\x1b]7501;?\x07\x1b[6n");
+        let r = t.effect_handler::<Recorder>().unwrap();
+        // Only the cursor position report: the pty writer works, the
+        // support query goes unanswered.
+        assert_eq!(r.pty, b"\x1b[1;1R");
     }
 }
