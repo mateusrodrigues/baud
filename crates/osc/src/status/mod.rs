@@ -121,8 +121,9 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// A status a record can have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A status a record can have. Deliberately not `Ord`: compare by
+/// [`urgency`](Self::urgency), the roll-up order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusState {
     Idle,
     Working,
