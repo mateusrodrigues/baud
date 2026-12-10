@@ -118,24 +118,19 @@ Options:
     }
 
     fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-        let runtime_dir = match args.runtime_dir {
-            Some(dir) => dir,
-            // $XDG_RUNTIME_DIR, /run/user/<uid>, then a directory under the
-            // state directory (containers, FreeBSD, macOS): the same chain
-            // the clients follow to find the socket.
+        // $XDG_RUNTIME_DIR, /run/user/<uid>, then a directory under the
+        // state directory (containers, FreeBSD, macOS): the same chain the
+        // clients follow to find the socket. Nothing is created until every
+        // argument has been checked.
+        let (runtime_dir, found) = match args.runtime_dir {
+            Some(dir) => (dir, None),
             None => {
-                let dir = local::runtime_dir().ok_or(
+                let found = local::runtime_dir().ok_or(
                     "no runtime directory: XDG_RUNTIME_DIR is not set, \
                      /run/user/<uid> is missing, and home or the machine ID \
                      can't be found; pass --runtime-dir",
                 )?;
-                paths::create_runtime_dir(&dir).map_err(|e| {
-                    format!(
-                        "cannot create runtime directory {}: {e}",
-                        dir.path.display()
-                    )
-                })?;
-                dir.path
+                (found.path.clone(), Some(found))
             }
         };
         let state_dir = match args.state_dir {
@@ -146,8 +141,16 @@ Options:
         if !runtime_dir.is_absolute() || !state_dir.is_absolute() {
             return Err("--runtime-dir and --state-dir must be absolute paths".into());
         }
-        let mut config = DaemonConfig::named(&args.name, runtime_dir, &state_dir)?;
+        let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
+        if let Some(found) = &found {
+            paths::create_runtime_dir(found).map_err(|e| {
+                format!(
+                    "cannot create runtime directory {}: {e}",
+                    found.path.display()
+                )
+            })?;
+        }
         let server_dir = config.state_dir.clone();
         let daemon = Daemon::start(config)?;
         let r = daemon.recovery();

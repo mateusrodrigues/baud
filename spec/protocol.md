@@ -67,15 +67,33 @@ another runtime directory as an option. Without one, both use the first of:
 3. `<state dir>/hosts/<machine key>/run`, created 0700 by the server, for
    containers and systems without logind. The state directory is
    `$XDG_STATE_HOME/baud`, `~/.local/state/baud` or, on macOS,
-   `~/Library/Application Support/baud`. The machine key is the first 16
-   hex digits of SHA-256 of `baud machine key v1\0` followed by the machine
-   ID (`/etc/machine-id`, `/var/lib/dbus/machine-id`, FreeBSD's
-   `/etc/hostid`, macOS's hardware UUID, else `host:` and the host name), so
-   hosts sharing a home over NFS get separate sockets. Never `/tmp`.
+   `~/Library/Application Support/baud`. Hosts sharing a home over NFS get
+   separate sockets, because the machine key differs. Never `/tmp`.
 
-The `baud` directory has mode 0700 and the socket 0600. Each side checks the other's uid from the kernel's
-peer credentials and refuses a peer running as another user. Names are 1
-to 64 ASCII letters, digits, `-`, `_` and `.`, not starting with a dot.
+The machine key, which also names the per-machine state directory
+`<state dir>/hosts/<machine key>`, is derived like this:
+
+1. The machine ID is the first usable of `/etc/machine-id`,
+   `/var/lib/dbus/machine-id`, FreeBSD's `/etc/hostid` and macOS's hardware
+   UUID (gethostuuid(2), as 32 hex digits). Each is normalized by trimming
+   surrounding whitespace (the trailing newline included), lowercasing ASCII
+   letters and removing every `-`. A value is unusable if, after that, it
+   is shorter than 8 characters, holds anything but hex digits (systemd's
+   `uninitialized` placeholder, a binary 4-byte `/etc/hostid`), or is all
+   zeros.
+2. With none usable, the machine ID is `host:` followed by the host name,
+   trimmed and with ASCII letters lowercased. With no host name either,
+   there is no key: the server needs `--runtime-dir` and `--state-dir`, and
+   a client `--runtime-dir`.
+3. The key is the first 8 bytes of SHA-256 over the bytes
+   `baud machine key v1`, one zero byte, then the machine ID in UTF-8,
+   written as 16 lowercase hex digits. For the ID
+   `4c4c4544004d3110804bb4c04f4a4d32` it is `e6607ba132a1d0b8`.
+
+The `baud` directory has mode 0700 and the socket 0600. Each side checks
+the other's uid from the kernel's peer credentials and refuses a peer
+running as another user. Names are 1 to 64 ASCII letters, digits, `-`, `_`
+and `.`, not starting with a dot.
 `baud_proto::local` builds the path for both sides.
 
 ### Local socket framing
