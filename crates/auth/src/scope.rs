@@ -9,10 +9,11 @@
 //! | `read-only`    | Yes               | No             | No                     | No                    |
 //! | `session:<id>` | Only that session | Per base scope | No                     | No                    |
 //!
-//! The spec doesn't yet say how a `session:<id>` line names its base scope,
-//! so a session scope here has the least privilege, read-only, as its base.
-//! Which methods each scope allows is the scope checker's job (#55); this
-//! module only names the scopes and parses their text.
+//! A per-session grant always names its base scope:
+//! `session:<uuid>:read-only` or `session:<uuid>:input`. A bare
+//! `session:<uuid>` is not a scope, so a line never gets a base scope it
+//! didn't spell out. Which methods each scope allows is the scope checker's
+//! job (#55); this module only names the scopes and parses their text.
 
 use std::fmt;
 use std::str::FromStr;
@@ -26,19 +27,46 @@ pub enum Scope {
     Input,
     /// Read output (capture and events) only.
     ReadOnly,
-    /// Read the output of one session only. Its base scope is read-only
-    /// (see the module docs).
-    Session(SessionUuid),
+    /// One session only, with `base` as the scope within it.
+    Session {
+        /// The session the grant is for.
+        id: SessionUuid,
+        /// What the device may do in that session.
+        base: SessionBase,
+    },
 }
 
-impl Scope {
-    /// The base scope a [`Scope::Session`] grant carries within its session.
-    /// Always [`Scope::ReadOnly`] until the spec defines a syntax for a
-    /// wider one.
-    pub const SESSION_BASE: Scope = Scope::ReadOnly;
+/// The base scope of a per-session grant: what the device may do within
+/// its one session. Session lifecycle and the server API are never
+/// included, so `full` is not a base scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionBase {
+    /// Read the session's output only (`session:<uuid>:read-only`).
+    ReadOnly,
+    /// Read the session's output and send it input (`session:<uuid>:input`).
+    Input,
 }
 
-/// The UUID of a session ID (`session:<uuid>`), as 16 bytes.
+impl SessionBase {
+    /// The base scope as the matching device-wide scope, for the scope
+    /// checker to apply within the session.
+    pub fn as_scope(self) -> Scope {
+        match self {
+            Self::ReadOnly => Scope::ReadOnly,
+            Self::Input => Scope::Input,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Input => "input",
+        }
+    }
+}
+
+/// The UUID of a session ID (the `<uuid>` of `session:<uuid>`), as 16
+/// bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionUuid(pub [u8; 16]);
 
@@ -93,13 +121,17 @@ impl FromStr for SessionUuid {
     }
 }
 
+/// The scopes, as error messages list them.
+pub(crate) const EXPECTED: &str =
+    "expected full, input, read-only, session:<uuid>:read-only or session:<uuid>:input";
+
 /// Text that isn't one of the scopes above.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseScopeError;
 
 impl fmt::Display for ParseScopeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected full, input, read-only or session:<uuid>")
+        f.write_str(EXPECTED)
     }
 }
 
@@ -115,13 +147,22 @@ impl FromStr for Scope {
             "full" => Ok(Self::Full),
             "input" => Ok(Self::Input),
             "read-only" => Ok(Self::ReadOnly),
-            _ => s
-                .strip_prefix("session:")
-                .and_then(|id| id.parse().ok())
-                .map(Self::Session)
-                .ok_or(ParseScopeError),
+            _ => parse_session(s).ok_or(ParseScopeError),
         }
     }
+}
+
+/// `session:<uuid>:read-only` or `session:<uuid>:input`, exactly.
+fn parse_session(s: &str) -> Option<Scope> {
+    let rest = s.strip_prefix("session:")?;
+    // `get` is `None` if 36 isn't a char boundary, as for non-ASCII text.
+    let id = rest.get(..36)?.parse().ok()?;
+    let base = match &rest[36..] {
+        ":read-only" => SessionBase::ReadOnly,
+        ":input" => SessionBase::Input,
+        _ => return None,
+    };
+    Some(Scope::Session { id, base })
 }
 
 impl fmt::Display for Scope {
@@ -130,7 +171,7 @@ impl fmt::Display for Scope {
             Self::Full => f.write_str("full"),
             Self::Input => f.write_str("input"),
             Self::ReadOnly => f.write_str("read-only"),
-            Self::Session(id) => write!(f, "session:{id}"),
+            Self::Session { id, base } => write!(f, "session:{id}:{}", base.as_str()),
         }
     }
 }
@@ -145,20 +186,42 @@ mod tests {
             "full",
             "input",
             "read-only",
-            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:read-only",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input",
         ] {
             assert_eq!(s.parse::<Scope>().unwrap().to_string(), s);
         }
     }
 
     #[test]
+    fn session_scopes_name_their_base() {
+        let id: SessionUuid = "01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a".parse().unwrap();
+        assert_eq!(
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:read-only".parse(),
+            Ok(Scope::Session {
+                id,
+                base: SessionBase::ReadOnly
+            })
+        );
+        assert_eq!(
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input".parse(),
+            Ok(Scope::Session {
+                id,
+                base: SessionBase::Input
+            })
+        );
+        assert_eq!(SessionBase::ReadOnly.as_scope(), Scope::ReadOnly);
+        assert_eq!(SessionBase::Input.as_scope(), Scope::Input);
+    }
+
+    #[test]
     fn session_uuid_normalizes_case() {
-        let s: Scope = "session:01938F6E-6B8A-7C4E-9D3A-2F1B0C9E8D7A"
+        let s: Scope = "session:01938F6E-6B8A-7C4E-9D3A-2F1B0C9E8D7A:input"
             .parse()
             .unwrap();
         assert_eq!(
             s.to_string(),
-            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a"
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input"
         );
     }
 
@@ -185,7 +248,26 @@ mod tests {
             "session:{01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a}",
             "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7g",
             "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7aa",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7aa:input",
             "full,input",
+            // A per-session grant must name its base scope, exactly.
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:full",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input-only",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:readonly",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:Input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:READ-ONLY",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input:input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input:",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:read-only:input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a::input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input ",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a-input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a/input",
+            "session:input:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a",
+            "Session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input",
+            "session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8déa:input",
         ] {
             assert_eq!(s.parse::<Scope>(), Err(ParseScopeError), "{s:?}");
         }

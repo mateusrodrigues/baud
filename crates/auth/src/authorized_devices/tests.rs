@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::key::KeyError;
-use crate::scope::SessionUuid;
+use crate::scope::{SessionBase, SessionUuid};
 
 // RFC 8032 test 1's public key, and a second Ed25519 key.
 const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
@@ -14,6 +14,13 @@ fn ed2() -> String {
 }
 
 const ATTRS: &str = r#"label="Pixel 9" scope=full added=2026-12-04"#;
+
+const UUID: &str = "01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a";
+
+// A push handle and an X25519 key (RFC 7748 section 6.1, Alice's public
+// key).
+const HANDLE: &str = "00112233445566778899aabbccddeeff";
+const PUSH_KEY: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
 
 fn line(key: &str, attrs: &str) -> String {
     format!("{key} {attrs}")
@@ -35,6 +42,7 @@ fn spec_example() {
     assert_eq!(e.label, "Pixel 9");
     assert_eq!(e.scope, Scope::Full);
     assert_eq!(e.added, Date::new(2026, 12, 4).unwrap());
+    assert_eq!(e.push, None);
     assert_eq!(e.line, 1);
     assert_eq!(e.to_line(), line(ED, ATTRS));
 }
@@ -42,20 +50,42 @@ fn spec_example() {
 #[test]
 fn p256_and_every_scope() {
     let input = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         line(ED, r#"label="a" scope=full added=2026-01-01"#),
         line(P256, r#"label="b" scope=input added=2026-01-01"#),
         line(&ed2(), r#"label="c" scope=read-only added=2026-01-01"#),
         line(
             &PublicKey::Ed25519([7; 32]).to_openssh(),
-            r#"label="d" scope=session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a added=2026-01-01"#
+            &format!(r#"label="d" scope=session:{UUID}:read-only added=2026-01-01"#)
+        ),
+        line(
+            &PublicKey::Ed25519([8; 32]).to_openssh(),
+            &format!(r#"label="e" scope=session:{UUID}:input added=2026-01-01"#)
         ),
     );
     let entries = parse_str(&input).into_result().unwrap();
     let scopes: Vec<_> = entries.iter().map(|e| e.scope).collect();
-    assert_eq!(scopes[..3], [Scope::Full, Scope::Input, Scope::ReadOnly]);
-    assert!(matches!(scopes[3], Scope::Session(SessionUuid(_))));
+    let id: SessionUuid = UUID.parse().unwrap();
+    assert_eq!(
+        scopes,
+        [
+            Scope::Full,
+            Scope::Input,
+            Scope::ReadOnly,
+            Scope::Session {
+                id,
+                base: SessionBase::ReadOnly
+            },
+            Scope::Session {
+                id,
+                base: SessionBase::Input
+            },
+        ]
+    );
     assert!(matches!(entries[1].key, PublicKey::P256(_)));
+    for e in &entries {
+        assert_eq!(parse_str(&e.to_line()).entries[0].scope, e.scope);
+    }
 }
 
 #[test]
@@ -237,6 +267,16 @@ fn scope_is_never_guessed() {
         "session:abc",
         "full,input",
         "\"full\"",
+        // A per-session grant always names its base scope.
+        &format!("session:{UUID}"),
+        &format!("session:{UUID}:"),
+        &format!("session:{UUID}:full"),
+        &format!("session:{UUID}:input-only"),
+        &format!("session:{UUID}:Input"),
+        &format!("session:{UUID}:input:input"),
+        &format!("session:{UUID}:read-only:x"),
+        &format!("session:{UUID}::input"),
+        &format!("\"session:{UUID}:input\""),
     ] {
         let input = line(ED, &format!("label=\"a\" scope={s} added=2026-12-04"));
         assert!(
@@ -412,10 +452,179 @@ fn duplicate_key_with_a_broken_line_still_loads_neither() {
     assert!(matches!(p.errors[1].kind, ErrorKind::InvalidScope(_)));
 }
 
+/// Labels are display names; the key is the identity. Two devices may
+/// share a label, and both load.
 #[test]
-fn same_label_on_two_keys_is_allowed() {
-    let input = format!("{}\n{}\n", line(ED, ATTRS), line(P256, ATTRS));
-    assert_eq!(parse_str(&input).into_result().unwrap().len(), 2);
+fn two_entries_with_the_same_label_both_load() {
+    let input = format!(
+        "{}\n{}\n",
+        line(ED, r#"label="Phone" scope=full added=2026-12-04"#),
+        line(P256, r#"label="Phone" scope=read-only added=2026-12-05"#)
+    );
+    let entries = parse_str(&input).into_result().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.label == "Phone"));
+    assert_eq!(entries[0].scope, Scope::Full);
+    assert_eq!(entries[1].scope, Scope::ReadOnly);
+}
+
+#[test]
+fn a_bare_session_scope_still_blocks_its_key() {
+    let input = format!(
+        "{}\n{}\n",
+        line(ED, ATTRS),
+        line(
+            ED,
+            &format!(r#"label="a" scope=session:{UUID} added=2026-12-04"#)
+        ),
+    );
+    let p = parse_str(&input);
+    assert_eq!(p.entries, []);
+    assert_eq!(p.errors[0].kind, ErrorKind::DuplicateKey { other_line: 2 });
+    assert!(matches!(p.errors[1].kind, ErrorKind::InvalidScope(_)));
+}
+
+fn push_attrs(handle: &str, key: &str) -> String {
+    format!("{ATTRS} push-handle={handle} push-key={key}")
+}
+
+#[test]
+fn push_registration() {
+    let p = parse_str(&line(ED, &push_attrs(HANDLE, PUSH_KEY)));
+    assert_eq!(p.errors, []);
+    let e = &p.entries[0];
+    let push = e.push.as_ref().unwrap();
+    assert_eq!(
+        push.handle.0,
+        [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff
+        ]
+    );
+    assert_eq!(push.handle.to_hex(), HANDLE);
+    assert_eq!(push.key.to_base64(), PUSH_KEY);
+    assert_eq!(push.key.0[..4], [0x85, 0x20, 0xf0, 0x09]);
+    assert_eq!(e.to_line(), line(ED, &push_attrs(HANDLE, PUSH_KEY)));
+
+    // Any order, among the other attributes.
+    let p = parse_str(&line(
+        ED,
+        &format!(
+            "push-key={PUSH_KEY} label=\"a\" push-handle={HANDLE} scope=input added=2026-12-04"
+        ),
+    ));
+    assert_eq!(p.errors, []);
+    assert_eq!(p.entries[0].push.as_ref().unwrap().handle.to_hex(), HANDLE);
+}
+
+#[test]
+fn push_attributes_come_in_pairs() {
+    assert_eq!(
+        one_error(&line(ED, &format!("{ATTRS} push-handle={HANDLE}"))),
+        ErrorKind::IncompletePush("push-key")
+    );
+    assert_eq!(
+        one_error(&line(ED, &format!("{ATTRS} push-key={PUSH_KEY}"))),
+        ErrorKind::IncompletePush("push-handle")
+    );
+    assert_eq!(
+        one_error(&line(
+            ED,
+            &format!("{} push-handle={HANDLE}", push_attrs(HANDLE, PUSH_KEY))
+        )),
+        ErrorKind::DuplicateAttribute("push-handle")
+    );
+    assert_eq!(
+        one_error(&line(
+            ED,
+            &format!("{} push-key={PUSH_KEY}", push_attrs(HANDLE, PUSH_KEY))
+        )),
+        ErrorKind::DuplicateAttribute("push-key")
+    );
+    // Only these two names; the opt-in kinds come later (#98).
+    for name in ["push", "push-kinds", "push_handle", "pushkey"] {
+        assert_eq!(
+            one_error(&line(
+                ED,
+                &format!("{} {name}=x", push_attrs(HANDLE, PUSH_KEY))
+            )),
+            ErrorKind::UnknownAttribute(name.into()),
+        );
+    }
+}
+
+#[test]
+fn push_handle_is_exactly_32_lowercase_hex_digits() {
+    let upper = HANDLE.to_ascii_uppercase();
+    let short = &HANDLE[..31];
+    let long = format!("{HANDLE}0");
+    let quoted = format!("\"{HANDLE}\"");
+    let not_hex = format!("{}g", &HANDLE[..31]);
+    let prefixed = format!("0x{}", &HANDLE[..30]);
+    let non_ascii = format!("{}é", &HANDLE[..30]);
+    for bad in [
+        upper.as_str(),
+        short,
+        &long,
+        &quoted,
+        &not_hex,
+        &prefixed,
+        &non_ascii,
+        "00112233-4455-6677-8899-aabbccddeeff",
+    ] {
+        assert_eq!(
+            one_error(&line(ED, &push_attrs(bad, PUSH_KEY))),
+            ErrorKind::InvalidPushHandle,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn push_key_is_canonical_base64_of_32_bytes() {
+    // The last character carries 2 spare bits; `p` sets one of them.
+    let spare_bits = PUSH_KEY.replace("mo=", "mp=");
+    let unpadded = PUSH_KEY.trim_end_matches('=');
+    let quoted = format!("\"{PUSH_KEY}\"");
+    let url_safe = PUSH_KEY.replace('/', "_");
+    let short = crate::base64::encode(&[1; 31]);
+    let long = crate::base64::encode(&[1; 33]);
+    for bad in [
+        spare_bits.as_str(),
+        unpadded,
+        &quoted,
+        &url_safe,
+        &short,
+        &long,
+        "AAAA",
+    ] {
+        assert_eq!(
+            one_error(&line(ED, &push_attrs(HANDLE, bad))),
+            ErrorKind::InvalidPushKey,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn push_values_are_never_shown_in_full() {
+    for attrs in [
+        push_attrs(HANDLE, "AAAA"),
+        push_attrs("nope", PUSH_KEY),
+        format!("{ATTRS} push-handle={HANDLE}"),
+        format!("{ATTRS} push-key={PUSH_KEY}"),
+        format!("{} push-key={PUSH_KEY}", push_attrs(HANDLE, PUSH_KEY)),
+    ] {
+        let msg = parse_str(&line(ED, &attrs)).errors[0].to_string();
+        assert!(!msg.contains(HANDLE) && !msg.contains(PUSH_KEY), "{msg}");
+    }
+    let e = &parse_str(&line(ED, &push_attrs(HANDLE, PUSH_KEY))).entries[0];
+    let debug = format!("{e:?}");
+    assert!(
+        !debug.contains(HANDLE) && !debug.contains(PUSH_KEY),
+        "{debug}"
+    );
+    assert!(debug.contains("00112233..."), "{debug}");
 }
 
 #[test]
@@ -598,8 +807,24 @@ fn arb_scope() -> impl Strategy<Value = Scope> {
         Just(Scope::Full),
         Just(Scope::Input),
         Just(Scope::ReadOnly),
-        any::<[u8; 16]>().prop_map(|u| Scope::Session(SessionUuid(u))),
+        any::<[u8; 16]>().prop_map(|u| Scope::Session {
+            id: SessionUuid(u),
+            base: SessionBase::ReadOnly
+        }),
+        any::<[u8; 16]>().prop_map(|u| Scope::Session {
+            id: SessionUuid(u),
+            base: SessionBase::Input
+        }),
     ]
+}
+
+fn arb_push() -> impl Strategy<Value = Option<PushRegistration>> {
+    proptest::option::of((any::<[u8; 16]>(), any::<[u8; 32]>()).prop_map(|(h, k)| {
+        PushRegistration {
+            handle: PushHandle(h),
+            key: PushKey(k),
+        }
+    }))
 }
 
 fn arb_label() -> impl Strategy<Value = String> {
@@ -614,12 +839,14 @@ fn arb_entry() -> impl Strategy<Value = Entry> {
         1u16..=9999,
         1u8..=12,
         1u8..=28,
+        arb_push(),
     )
-        .prop_map(|(key, label, scope, y, m, d)| Entry {
+        .prop_map(|(key, label, scope, y, m, d, push)| Entry {
             key,
             label: Label::new(label).unwrap(),
             scope,
             added: Date::new(y, m, d).unwrap(),
+            push,
             line: 1,
         })
 }
@@ -727,6 +954,27 @@ proptest! {
         bytes[at] = to;
         for e in parse(&bytes).entries {
             prop_assert_eq!(e.scope, Scope::ReadOnly);
+        }
+    }
+
+    /// The same for a read-only session grant: one changed byte never
+    /// gives it input.
+    #[test]
+    fn one_byte_never_widens_a_read_only_session(
+        mut entry in arb_entry(),
+        id in any::<[u8; 16]>(),
+        at in any::<usize>(),
+        to in any::<u8>(),
+    ) {
+        entry.scope = Scope::Session { id: SessionUuid(id), base: SessionBase::ReadOnly };
+        let mut bytes = entry.to_line().into_bytes();
+        let at = at % bytes.len();
+        bytes[at] = to;
+        for e in parse(&bytes).entries {
+            prop_assert!(
+                matches!(e.scope, Scope::Session { base: SessionBase::ReadOnly, .. }),
+                "{:?}", e.scope
+            );
         }
     }
 

@@ -11,7 +11,7 @@ mod base64;
 pub mod key;
 pub mod scope;
 
-pub use authorized_devices::{Entry, ParseError, Parsed};
+pub use authorized_devices::{Entry, ParseError, Parsed, PushRegistration};
 pub use key::PublicKey;
 pub use scope::Scope;
 
