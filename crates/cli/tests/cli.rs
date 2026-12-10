@@ -13,6 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
+use baud_proto::local;
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::pty::PtyCommand;
 use serde_json::{Value, json};
@@ -66,7 +67,12 @@ struct Server {
 
 impl Server {
     fn start(dirs: &Dirs, name: &str) -> Self {
-        let mut config = DaemonConfig::named(name, dirs.runtime(), &dirs.state()).unwrap();
+        Self::start_in(dirs.runtime(), dirs, name)
+    }
+
+    /// [`Server::start`] with another runtime directory.
+    fn start_in(runtime_dir: PathBuf, dirs: &Dirs, name: &str) -> Self {
+        let mut config = DaemonConfig::named(name, runtime_dir, &dirs.state()).unwrap();
         config.command = PtyCommand::new("cat");
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
@@ -131,8 +137,11 @@ impl Run {
 
 fn baud() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_baud"));
-    // Never reach the real server of whoever runs the tests.
+    // Never reach the real server of whoever runs the tests, including
+    // through the runtime directory fallback under the state directory.
     c.env_remove("XDG_RUNTIME_DIR");
+    c.env_remove("XDG_STATE_HOME");
+    c.env_remove("HOME");
     c.stdin(Stdio::null());
     c
 }
@@ -508,6 +517,35 @@ fn runtime_dir_from_the_environment() {
             .unwrap(),
     );
     assert_eq!(r.json(), json!({"sessions": []}));
+}
+
+#[test]
+fn runtime_dir_falls_back_to_the_state_dir() {
+    let dirs = Dirs::new();
+    let home = dirs.root.join("home");
+    let run = || {
+        Run::from(
+            baud()
+                .env("HOME", &home)
+                .args(["--json", "session", "list"])
+                .output()
+                .unwrap(),
+        )
+    };
+    if !local::HAS_RUNTIME_DIR_FALLBACK {
+        // Linux has a runtime directory; with none set, there's no guessing.
+        let e = run().json_error(4);
+        assert!(str_of(&e["message"]).contains("XDG_RUNTIME_DIR"), "{e}");
+        return;
+    }
+    let fallback = local::state_dir_from(|key| (key == "HOME").then(|| home.clone().into()))
+        .unwrap()
+        .join(local::FALLBACK_RUNTIME_DIR_NAME);
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true).mode(0o700);
+    b.create(&fallback).unwrap();
+    let _server = Server::start_in(fallback, &dirs, "default");
+    assert_eq!(run().json(), json!({"sessions": []}));
 }
 
 #[test]

@@ -59,7 +59,12 @@ sketches the WebSocket and QUIC mappings.
 
 A server named `NAME` (default `default`) listens on
 `$XDG_RUNTIME_DIR/baud/NAME.sock`; both the server and local clients take
-another runtime directory as an option. The `baud` directory has mode 0700
+another runtime directory as an option. macOS and FreeBSD have no per-user
+runtime directory, so when `$XDG_RUNTIME_DIR` is unset there, both sides use
+`run` in the user's state directory instead
+(`~/Library/Application Support/baud/run` on macOS,
+`$XDG_STATE_HOME/baud/run` or `~/.local/state/baud/run` on FreeBSD), and
+the server creates it with mode 0700. The `baud` directory has mode 0700
 and the socket 0600. Each side checks the other's uid from the kernel's
 peer credentials and refuses a peer running as another user. Names are 1
 to 64 ASCII letters, digits, `-`, `_` and `.`, not starting with a dot.

@@ -33,7 +33,9 @@ Options for every verb:
   and may change.
 - `--server NAME`: which server (default `default`).
 - `--runtime-dir DIR`: where the socket directory is (default
-  `$XDG_RUNTIME_DIR`).
+  `$XDG_RUNTIME_DIR`; on macOS and FreeBSD, if that is unset, `run` in the
+  state directory: `~/Library/Application Support/baud/run` and
+  `~/.local/state/baud/run`).
 
 ## Exit status
 

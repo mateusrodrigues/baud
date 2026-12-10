@@ -87,7 +87,8 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Which server: its socket is <runtime dir>/baud/NAME.sock
         #[arg(long, global = true, value_name = "NAME", default_value = local::DEFAULT_SERVER)]
         server: String,
-        /// Where the server's socket directory is [default: $XDG_RUNTIME_DIR]
+        /// Where the server's socket directory is [default: $XDG_RUNTIME_DIR;
+        /// on macOS and FreeBSD, if that is unset, run/ in the state directory]
         #[arg(long, global = true, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
     }
@@ -314,11 +315,19 @@ With --json, a result is one line of JSON on stdout, shaped as
                     dir.display()
                 )));
             }
-            None => local::runtime_dir_from_env().ok_or_else(|| {
-                Failure::Unreachable(format!(
-                    "{} is not set, so the server's socket can't be found; pass --runtime-dir",
-                    local::RUNTIME_DIR_VAR
-                ))
+            None => local::default_runtime_dir().ok_or_else(|| {
+                Failure::Unreachable(if local::HAS_RUNTIME_DIR_FALLBACK {
+                    format!(
+                        "neither {} nor HOME is set, so the server's socket can't be found; \
+                         pass --runtime-dir",
+                        local::RUNTIME_DIR_VAR
+                    )
+                } else {
+                    format!(
+                        "{} is not set, so the server's socket can't be found; pass --runtime-dir",
+                        local::RUNTIME_DIR_VAR
+                    )
+                })
             })?,
         };
         let (mut client, _hello) = Client::connect(&local::socket_path(&runtime_dir, &server))?;

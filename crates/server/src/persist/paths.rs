@@ -12,35 +12,19 @@
 //!
 //! Directories are created 0700 and files 0600 (see [`Store`](super::Store)).
 
-use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-
-const APP_DIR: &str = "baud";
 
 /// State directory of a shared server run by the system.
 #[cfg(unix)]
 pub const SHARED_STATE_DIR: &str = "/var/lib/baud";
 
 /// The per-user state directory, or `None` if the environment doesn't say
-/// where home is.
+/// where home is. The rule lives in [`baud_proto::local::state_dir`], since
+/// clients need it too to find a server's socket on platforms without
+/// `$XDG_RUNTIME_DIR`.
 pub fn state_dir() -> Option<PathBuf> {
-    state_dir_from(|key| std::env::var_os(key))
-}
-
-/// [`state_dir`] with the environment passed in, for tests.
-fn state_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    // Relative or empty values are invalid and ignored, as the XDG base
-    // directory spec asks; the same rule applies to HOME and LOCALAPPDATA.
-    let absolute = |key: &str| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = if cfg!(windows) {
-        absolute("LOCALAPPDATA")?
-    } else if cfg!(target_os = "macos") {
-        absolute("HOME")?.join("Library/Application Support")
-    } else {
-        absolute("XDG_STATE_HOME").or_else(|| Some(absolute("HOME")?.join(".local/state")))?
-    };
-    Some(base.join(APP_DIR))
+    baud_proto::local::state_dir()
 }
 
 /// The directory for server `server_id` under `state_dir`.
@@ -74,46 +58,6 @@ impl std::error::Error for InvalidServerId {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |key| {
-            vars.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| OsString::from(v))
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[test]
-    fn xdg_state_home_then_home() {
-        let dir = state_dir_from(env(&[("XDG_STATE_HOME", "/x/state"), ("HOME", "/home/u")]));
-        assert_eq!(dir, Some(PathBuf::from("/x/state/baud")));
-        let dir = state_dir_from(env(&[("XDG_STATE_HOME", "rel"), ("HOME", "/home/u")]));
-        assert_eq!(dir, Some(PathBuf::from("/home/u/.local/state/baud")));
-        let dir = state_dir_from(env(&[("XDG_STATE_HOME", ""), ("HOME", "/home/u")]));
-        assert_eq!(dir, Some(PathBuf::from("/home/u/.local/state/baud")));
-        assert_eq!(state_dir_from(env(&[])), None);
-        assert_eq!(state_dir_from(env(&[("HOME", "home")])), None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn application_support_under_home() {
-        let dir = state_dir_from(env(&[("HOME", "/Users/u"), ("XDG_STATE_HOME", "/x")]));
-        assert_eq!(
-            dir,
-            Some(PathBuf::from("/Users/u/Library/Application Support/baud"))
-        );
-        assert_eq!(state_dir_from(env(&[("HOME", "rel")])), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn local_app_data() {
-        let dir = state_dir_from(env(&[("LOCALAPPDATA", r"C:\Users\u\AppData\Local")]));
-        assert_eq!(dir, Some(PathBuf::from(r"C:\Users\u\AppData\Local\baud")));
-        assert_eq!(state_dir_from(env(&[("LOCALAPPDATA", "rel")])), None);
-    }
 
     #[test]
     fn server_ids_are_one_path_component() {

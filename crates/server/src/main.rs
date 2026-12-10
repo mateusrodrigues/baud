@@ -19,6 +19,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod unix {
     use std::ffi::OsString;
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::process::ExitCode;
 
@@ -37,7 +38,8 @@ Options:
                       and the state is in <state dir>/servers/NAME
                       (default: default)
   --runtime-dir DIR   Where the socket's directory goes
-                      (default: $XDG_RUNTIME_DIR)
+                      (default: $XDG_RUNTIME_DIR; on macOS and FreeBSD,
+                      if that is unset, run/ in the default state dir)
   --state-dir DIR     Where saved state goes (default: $XDG_STATE_HOME/baud,
                       ~/.local/state/baud, or ~/Library/Application
                       Support/baud on macOS)
@@ -95,6 +97,22 @@ Options:
         Ok(Parsed::Run(out))
     }
 
+    /// `<state dir>/run` (see [`local::fallback_runtime_dir`]), created
+    /// owner-only if missing. Nobody else provides it, unlike
+    /// `$XDG_RUNTIME_DIR`. The listener checks it like any runtime
+    /// directory, so an existing one that is someone else's, or that others
+    /// can write to, still stops the server.
+    fn fallback_runtime_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let dir = local::fallback_runtime_dir()
+            .ok_or("XDG_RUNTIME_DIR is not set and neither is HOME; pass --runtime-dir")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Ok(dir)
+    }
+
     pub fn main() -> ExitCode {
         let args = match parse(std::env::args_os().skip(1)) {
             Ok(Parsed::Run(args)) => args,
@@ -117,8 +135,11 @@ Options:
         let runtime_dir = match args.runtime_dir {
             Some(dir) => dir,
             // Relative or empty values are ignored, as the XDG spec asks.
-            None => local::runtime_dir_from_env()
-                .ok_or("XDG_RUNTIME_DIR is not set; pass --runtime-dir")?,
+            None => match local::runtime_dir_from_env() {
+                Some(dir) => dir,
+                None if local::HAS_RUNTIME_DIR_FALLBACK => fallback_runtime_dir()?,
+                None => return Err("XDG_RUNTIME_DIR is not set; pass --runtime-dir".into()),
+            },
         };
         let state_dir = match args.state_dir {
             Some(dir) => dir,
