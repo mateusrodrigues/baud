@@ -19,6 +19,8 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+# OSC 7501: the parser and each block's status table.
+baud-osc = { path = "../osc" }
 baud-proto = { path = "../proto" }
 # Default features: the alacritty_terminal backend, which builds without Zig.
 baud-vt = { path = "../vt" }
