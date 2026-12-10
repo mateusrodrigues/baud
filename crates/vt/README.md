@@ -10,7 +10,8 @@ of the libghostty-vt spike (issue #7).
 git revision. Since 1.0, libghostty-vt has a stable C ABI, a callback for
 unknown OSC sequences (which is how OSC 7577 arrives), and a native OSC 7501
 implementation. It built and passed the same tests as the fallback here, and
-parses about 2.7x faster. The costs are a Zig 0.17 toolchain in every build
+parses typical mixed output about 1.5-2x faster, though plain scrolling lines
+are slower (see [Performance](#performance)). The costs are a Zig 0.17 toolchain in every build
 environment and third-party Rust bindings that still churn. Keep the
 `alacritty_terminal` backend as the no-Zig fallback, and drop it once CI and
 every packaging target have Zig.
@@ -43,9 +44,9 @@ every packaging target have Zig.
   deliberate difference: CAN and SUB abort an OSC without reporting it.
   Bodies over 64 KiB are dropped. It also keeps the bytes of an unfinished
   escape sequence or UTF-8 character (`pending`, up to 64 KiB), which
-  `replay` appends last. It scans at about 1.3 GiB/s: small next
-  to `alacritty_terminal`, but about a fifth on top of libghostty-vt's own
-  parse time.
+  `replay` appends last. On its own it scans typical output about 2-3x
+  faster than libghostty-vt parses it, and 3-7x faster than
+  `alacritty_terminal` (see [Performance](#performance)).
 - `examples/snapshot_size.rs`: how big attach snapshots (`replay`) are;
   see [Snapshot sizes](#snapshot-sizes-issue-33).
 - Tests (`tests/terminal.rs`) run one suite against every enabled backend:
@@ -181,7 +182,10 @@ For our two sequences:
   `title` and `msg` already base64-decoded, and the `OSC 7501 ; ?` support
   query answered through the pty-write callback. It is never reported as
   unknown, and if the effect isn't registered, reports are dropped (test
-  `osc_7501_is_implemented_natively`).
+  `osc_7501_is_implemented_natively`) and the query goes unanswered. The
+  backend leaves the effect off, so the server's own reply, sent from the
+  tap, is the only one on either engine (test
+  `osc_7501_query_gets_no_reply_without_the_status_effect`).
 
 **Before 1.0 (the crates.io 0.2.2 pin): no.** Only typed callbacks for OSCs
 ghostty implements (title, pwd, clipboard and others); unknown numbers are
@@ -224,22 +228,62 @@ one file.
 
 ## Performance
 
-`examples/throughput.rs`, release build, 1 MiB of mixed output (SGR colours,
-cursor moves, clears, wide characters, an OSC 7501 every 50 lines) fed 20
-times in 4 KiB reads, 120x40 terminal:
+`examples/throughput.rs` feeds two workloads, each about 1 MiB, 20 times in
+4 KiB reads to a 120x40 terminal, at 100, 10,000 and 100,000 lines of
+scrollback, on each enabled backend:
 
-| Backend | Throughput |
-|---|---|
-| `OscTap` alone | 1.3-1.4 GiB/s |
-| libghostty-vt 1.0.2 (includes the tap) | 300-330 MiB/s |
-| `alacritty_terminal` 0.26 (includes the tap) | 112-124 MiB/s |
+- `mixed`: typical output (SGR colours, cursor moves, clears, wide
+  characters, an OSC 7501 every 50 lines).
+- `yes`: plain short lines (`y`), each of which scrolls the screen and adds
+  a scrollback line.
 
-Snapshot of a 120x40 screen: about 100 µs on alacritty, about 210 µs on
-ghostty.
+It prints the cargo profile and libghostty-vt's Zig optimize mode first:
+Debug numbers (cargo's or Zig's) are not comparable with release ones. Zig
+`Debug` is the slow case: about 1.7 ms per scrolled line, whatever the
+scrollback (#136).
 
-The ghostty snapshot is slower because it walks grid refs cell by cell. The
-render state, formatter or snapshot APIs are the fast paths for real
-snapshots.
+```sh
+LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe \
+    cargo run --release -p baud-vt --features ghostty --example throughput
+```
+
+### Results
+
+Three runs of the command above (cargo release, Zig `ReleaseSafe`,
+libghostty-vt 1.0.2, `alacritty_terminal` 0.26), as the range across runs.
+Machine caveat: a 4-vCPU cloud container shared with other work, so the
+numbers are noisy (up to about a third between runs) and are best read relative
+to each other, not as absolute speeds. Both backends include the OSC tap.
+
+| Backend | Workload | Scrollback | MiB/s | Million lines/s |
+|---|---|---:|---:|---:|
+| `OscTap` alone | mixed | - | 237-298 | 3.1-3.9 |
+| `OscTap` alone | yes | - | 262-331 | 92-116 |
+| alacritty | mixed | 100 | 65-83 | 0.86-1.10 |
+| alacritty | mixed | 10,000 | 53-72 | 0.70-0.95 |
+| alacritty | mixed | 100,000 | 41-50 | 0.54-0.66 |
+| ghostty | mixed | 100 | 97-131 | 1.28-1.73 |
+| ghostty | mixed | 10,000 | 89-122 | 1.17-1.61 |
+| ghostty | mixed | 100,000 | 90-110 | 1.19-1.45 |
+| alacritty | yes | 100 | 73-77 | 25.6-27.1 |
+| alacritty | yes | 10,000 | 63-69 | 22.0-24.0 |
+| alacritty | yes | 100,000 | 41-50 | 14.3-17.6 |
+| ghostty | yes | 100 | 31-33 | 10.9-11.5 |
+| ghostty | yes | 10,000 | 21-22 | 7.5-7.8 |
+| ghostty | yes | 100,000 | 12-13 | 4.3-4.6 |
+
+Throughput drops as scrollback grows on both backends, most on `yes`,
+where every line scrolls: ghostty goes from about 11 to about 4.3 million
+lines/s between 100 and 100,000 lines, alacritty from about 26 to about 16.
+Even the slowest case (ghostty, `yes`, 100,000 lines) feeds 131,072 lines in
+about 30 ms, far ahead of what a PTY produces. On `mixed` ghostty ends up
+holding about 58,000 lines at the 100,000 limit, alacritty the full 100,000
+(the example prints both).
+
+Snapshot of a 120x40 screen: about 40-230 µs on alacritty, about 250-670 µs
+on ghostty. The ghostty snapshot is slower because it walks grid refs cell by
+cell. The render state, formatter or snapshot APIs are the fast paths for
+real snapshots.
 
 ## Snapshot sizes (issue #33)
 
@@ -374,8 +418,9 @@ after the screen, behind live output.
 ## Fallbacks considered
 
 - **`alacritty_terminal`** (implemented here): mature screen model, reflow,
-  scrollback, pure Rust. No unknown-OSC hook, so it needs `OscTap`. Slower in
-  this benchmark. Its `vte` processor buffers output during synchronized
+  scrollback, pure Rust. No unknown-OSC hook, so it needs `OscTap`. Slower than
+  libghostty-vt on typical output in this benchmark, faster on plain scrolling
+  lines. Its `vte` processor buffers output during synchronized
   updates (mode 2026), which would delay engine state relative to OSC
   callbacks there. Apache-2.0, compatible with our MIT.
 - **`vte`**: parser only. Its `osc_dispatch` sees every OSC, but we would

@@ -86,12 +86,12 @@ the same `XDG_RUNTIME_DIR` and pass `--name`.
 
 ## Not done here
 
-- **Socket activation** (launchd's `Sockets` key with
-  `launch_activate_socket`). It would start the server on the first
-  connection, but the server has to run anyway to keep terminals alive, and
-  the listener would have to adopt a socket launchd made rather than create
-  it after its own directory checks. The agent starts the server at login
-  instead.
+- **Socket activation** (launchd's `Sockets` key). It would start the
+  server on the first connection, but the server has to run anyway to keep
+  terminals alive. The server adopts a passed socket only the systemd way
+  (`LISTEN_PID` and `LISTEN_FDS`, see `packaging/systemd/`); launchd hands
+  sockets over through `launch_activate_socket` instead, which the server
+  doesn't call. The agent starts the server at login instead.
 - **Running without a GUI login.** The agent loads into the `gui/<uid>`
   domain, which exists only while you are logged in at the screen. A Mac
   reached only over SSH has no such domain; start `baud-server` by hand

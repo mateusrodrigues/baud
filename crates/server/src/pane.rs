@@ -49,7 +49,10 @@
 //!   ([`PaneEvent::Exited`]). It runs on the pane thread, in stream order:
 //!   when it sees an OSC, the terminal has processed exactly the output up
 //!   to and including it. The OSC 7501 and 7577 handlers and the event bus
-//!   build on this hook.
+//!   build on this hook. The pane itself answers the OSC 7501 support query
+//!   (`OSC 7501 ; ?`, [`OSC_7501_SUPPORT_REPLY`] and the query's
+//!   terminator) from the same hook, ahead
+//!   of the engine's replies to what follows it, and still reports the OSC.
 //! - **Output tap**: [`Pane::spawn_with_output`] also takes an
 //!   [`OutputSink`] that receives every chunk of output, on the pane thread,
 //!   in order, right after the terminal has been fed it. The data plane
@@ -107,6 +110,21 @@ pub const INPUT_QUEUE_LIMIT: usize = 1024 * 1024;
 /// past [`INPUT_QUEUE_LIMIT`]. Replies that don't fit are dropped: the
 /// program has stopped reading input, so it isn't reading them either.
 const REPLY_ALLOWANCE: usize = 64 * 1024;
+
+/// The answer to the OSC 7501 support query (`OSC 7501 ; ?`): the states
+/// and kinds the server accepts. The pane ends it with the query's own
+/// terminator ([`baud_vt::Osc::reply_terminator`]: BEL for BEL, ST
+/// otherwise), as xterm does for its replies.
+pub const OSC_7501_SUPPORT_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+
+/// Whether `osc` is the OSC 7501 support query, which the pane answers
+/// itself: neither engine does (the libghostty-vt backend leaves
+/// the engine's own OSC 7501 handling off), so programs get one answer on
+/// either backend.
+fn is_osc_7501_query(osc: &baud_vt::Osc<'_>) -> bool {
+    osc.number() == Some(7501) && osc.payload() == b"?"
+}
 
 /// After EOF, how long to wait before the first check for the program's exit
 /// status; the wait doubles up to [`EXIT_POLL`]. The program normally exits
@@ -766,7 +784,14 @@ impl PaneState {
         let events = Rc::new(RefCell::new(events));
         {
             let events = Rc::clone(&events);
+            let replies = Arc::clone(&replies);
             terminal.set_osc_handler(Box::new(move |osc| {
+                if is_osc_7501_query(osc) {
+                    // Queued now, on the pane thread, so it goes ahead of
+                    // the engine's replies to whatever follows (a CSI c).
+                    let reply = [OSC_7501_SUPPORT_REPLY, osc.reply_terminator()].concat();
+                    let _ = replies.push(reply, INPUT_QUEUE_LIMIT + REPLY_ALLOWANCE);
+                }
                 (events.borrow_mut())(PaneEvent::Osc {
                     data: osc.data.to_vec(),
                     terminator: osc.terminator,
