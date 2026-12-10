@@ -629,12 +629,17 @@ fn a_programs_exit_flows_back_to_the_model_and_the_bus() {
     let events = server.events.subscribe(Filter::all());
     let mut c = Client::hello(&dirs.socket());
 
-    // The block's program sets a title (after a moment, so the session
-    // filter below is in place), then waits for input that never comes.
-    let script = r"sleep 0.3; printf '\033]2;busy\007'; read line; exit 3";
-    let s: SessionCreateResult =
-        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
-            .unwrap();
+    // The block's program waits for a go-ahead file (created once the
+    // session filter below is in place), sets a title, then waits for input
+    // that never comes.
+    let go = dirs.root.join("go");
+    let script =
+        r#"while [ ! -e "$1" ]; do sleep 0.01; done; printf '\033]2;busy\007'; read line; exit 3"#;
+    let s: SessionCreateResult = serde_json::from_value(c.ok(
+        "session.create",
+        json!({"command": ["sh", "-c", script, "sh", go]}),
+    ))
+    .unwrap();
     let ids = |e: &Event| match *e {
         Event::TitleChanged {
             session,
@@ -655,6 +660,7 @@ fn a_programs_exit_flows_back_to_the_model_and_the_bus() {
     let by_session = server.events.subscribe(Filter::all().object(
         baud_server::model::ObjectId::SessionId(s.session.parse().unwrap()),
     ));
+    std::fs::write(&go, "").unwrap();
 
     let title = wait_for(&events, "title", |e| {
         matches!(e, Event::TitleChanged { .. })
