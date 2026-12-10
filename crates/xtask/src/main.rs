@@ -24,7 +24,7 @@ Commands:
           test, then the target's extra gates
 
 Targets (default: all):
-  server  baud-server, baud-proto, baud-auth, baud-cli
+  server  baud-server, baud-proto, baud-osc, baud-auth, baud-cli
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
   netsim  baud-netsim; ci adds the sync gates: the protocol prototype's
           (sync_bench --gate) and the real server's (server_gate)
@@ -90,7 +90,13 @@ impl Target {
     /// The packages this target covers, or `None` for the whole workspace.
     fn packages(self) -> Option<&'static [&'static str]> {
         match self {
-            Target::Server => Some(&["baud-server", "baud-proto", "baud-auth", "baud-cli"]),
+            Target::Server => Some(&[
+                "baud-server",
+                "baud-proto",
+                "baud-osc",
+                "baud-auth",
+                "baud-cli",
+            ]),
             Target::Core => Some(&["baud-client-core", "baud-ffi", "baud-vt", "baud-proto"]),
             Target::Netsim => Some(&["baud-netsim"]),
             Target::All => None,

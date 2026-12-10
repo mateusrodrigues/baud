@@ -221,6 +221,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "baud-osc"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "baud-proto"
 version = "0.1.0"
 dependencies = [
@@ -238,6 +246,7 @@ dependencies = [
 name = "baud-server"
 version = "0.1.0"
 dependencies = [
+ "baud-osc",
  "baud-proto",
  "baud-vt",
  "crc32fast",

@@ -142,13 +142,16 @@ pub enum Event {
         block: BlockId,
         title: String,
     },
-    /// The block's program status changed. A placeholder until the OSC 7501
-    /// status table (#65) defines record-level events: this carries only the
-    /// block's rolled-up state, `None` when it has no status records.
+    /// Records in the block's program status table (OSC 7501) changed:
+    /// set or removed, in the order they changed, as one report, prompt or
+    /// exit changed them. `state` is the block's rolled-up state after
+    /// them, `None` when it has no records left. Reading a block's whole
+    /// table (for attach, or after lagging) is not in the protocol yet.
     StatusChanged {
         session: SessionId,
         window: WindowId,
         block: BlockId,
+        changes: Vec<StatusChange>,
         state: Option<StatusState>,
     },
     /// The block's working directory changed (OSC 7, opt-in).
@@ -216,23 +219,21 @@ pub enum PaneChange {
     /// See [`Event::TitleChanged`].
     Title(String),
     /// See [`Event::StatusChanged`].
-    Status(Option<StatusState>),
+    Status {
+        changes: Vec<StatusChange>,
+        state: Option<StatusState>,
+    },
     /// See [`Event::CwdChanged`].
     Cwd(PathBuf),
     /// See [`Event::ProcessExited`].
     Exited(ExitInfo),
 }
 
-/// The OSC 7501 states a block can roll up to. `clear` is not a state: a
-/// block with no records reports `None`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StatusState {
-    Idle,
-    Working,
-    Done,
-    Blocked,
-    Error,
-}
+/// The OSC 7501 states a record, and so a block, can have. `clear` is not
+/// a state: a block with no records reports `None`.
+pub use baud_osc::status::StatusState;
+/// One status record's change; see [`baud_osc::status::StatusTable`].
+pub use baud_osc::status::{StatusChange, StatusRecord};
 
 /// How a block's process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -397,10 +398,11 @@ impl Event {
                 block,
                 title,
             },
-            PaneChange::Status(state) => Event::StatusChanged {
+            PaneChange::Status { changes, state } => Event::StatusChanged {
                 session,
                 window,
                 block,
+                changes,
                 state,
             },
             PaneChange::Cwd(cwd) => Event::CwdChanged {

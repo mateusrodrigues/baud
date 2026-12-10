@@ -115,8 +115,7 @@ const REPLY_ALLOWANCE: usize = 64 * 1024;
 /// and kinds the server accepts. The pane ends it with the query's own
 /// terminator ([`baud_vt::Osc::reply_terminator`]: BEL for BEL, ST
 /// otherwise), as xterm does for its replies.
-pub const OSC_7501_SUPPORT_REPLY: &[u8] =
-    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+pub const OSC_7501_SUPPORT_REPLY: &[u8] = baud_osc::status::SUPPORT_REPLY;
 
 /// Whether `osc` is the OSC 7501 support query, which the pane answers
 /// itself: neither engine does (the libghostty-vt backend leaves

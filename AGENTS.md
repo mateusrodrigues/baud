@@ -65,6 +65,11 @@ Push relay and distro packaging live in separate repos.
   the machine key for NFS homes), which server and clients share. The data
   plane's binary frames, snapshot header included (`frame`, spec in
   `spec/data-plane.md`).
+- `crates/osc` (`baud-osc`): OSC 7501 (program status): the parser and
+  the per-block `StatusTable` with roll-up; pure, no I/O, hostile input
+  never panics. The server parses on each pane thread and publishes the
+  table's changes as `StatusChanged` events. Spec and vectors in
+  `spec/osc-7501.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
@@ -139,7 +144,7 @@ CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
 `cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
-on `crates/vt/**`, `crates/server/**` and `crates/proto/**`) and `xtask` (clippy and tests for
+on `crates/vt/**`, `crates/server/**`, `crates/proto/**` and `crates/osc/**`) and `xtask` (clippy and tests for
 xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
 four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
@@ -147,7 +152,7 @@ four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
 with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
-runs on server, proto and vt changes, for the real server's sync gate.
+runs on server, proto, osc and vt changes, for the real server's sync gate.
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
