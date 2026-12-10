@@ -46,6 +46,9 @@ mkdir -p /tmp/ad-corpus
 cargo +nightly fuzz run authorized_devices /tmp/ad-corpus corpus/authorized_devices -- -max_total_time=600
 ```
 
-The property tests in `src/authorized_devices/tests.rs` check the same
-invariants (no panic, every line accounted for, entries round-trip) on
-stable, so CI covers them without nightly.
+CI's `fuzz` job runs every target for 10 minutes on each PR that touches
+`crates/auth/`, on the nightly pinned in `.github/workflows/ci.yml` (bump
+it and cargo-fuzz together there). Its corpus carries over between runs in
+the Actions cache. The property tests in `src/authorized_devices/tests.rs`
+check the same invariants (no panic, every line accounted for, entries
+round-trip) on stable, so the `server` job covers them too.

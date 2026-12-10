@@ -142,8 +142,9 @@ CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
 `cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
-on `crates/vt/**`, `crates/server/**` and `crates/proto/**`) and `xtask` (clippy and tests for
-xtask itself). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
+on `crates/vt/**`, `crates/server/**` and `crates/proto/**`), `xtask` (clippy and tests for
+xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
+10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
 four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
