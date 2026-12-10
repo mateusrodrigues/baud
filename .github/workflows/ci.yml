@@ -37,6 +37,7 @@ jobs:
       netsim: ${{ steps.filter.outputs.netsim }}
       vt: ${{ steps.filter.outputs.vt }}
       xtask: ${{ steps.filter.outputs.xtask }}
+      fuzz: ${{ steps.filter.outputs.fuzz }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +67,9 @@ jobs:
         # spec/, and baud-osc's the OSC 7501 vectors, so a spec-only change
         # runs `server` (which tests both; `core` would test baud-proto too,
         # but once is enough).
+        #
+        # `fuzz` is baud-auth's cargo-fuzz crate, which depends on baud-auth
+        # alone.
         run: |
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
@@ -74,6 +78,7 @@ jobs:
             [netsim]="crates/(netsim|server|proto|osc|vt)/"
             [vt]="crates/(vt|server|proto|osc)/"
             [xtask]="crates/xtask/"
+            [fuzz]="crates/auth/"
           )
           if [ "$EVENT" = pull_request ]; then
             # --no-renames lists a rename as a delete plus an add, so a file
@@ -181,6 +186,60 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p xtask --all-targets -- -D warnings
       - run: cargo test -p xtask
+
+  # cargo-fuzz targets, 10 minutes each, as the server security model asks
+  # for every PR. crates/auth/fuzz is its own workspace and needs nightly
+  # (sanitizer flags), so it runs here rather than in `cargo xtask ci`.
+  # Nightly and cargo-fuzz are pinned so a new nightly can't turn this red
+  # on its own; bump both together. The corpus grows across runs through
+  # the cache, starting from the committed seeds. On a crash, libFuzzer
+  # prints the input (as base64) in the log; reproduce it with
+  # `cargo +nightly fuzz run <target> <file>` in crates/auth/fuzz.
+  fuzz:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NIGHTLY: nightly-2026-12-09
+      CARGO_FUZZ: 0.13.2
+      FUZZ_SECONDS: 600
+    defaults:
+      run:
+        working-directory: crates/auth/fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/auth/fuzz
+          # rust-cache keys on the default (stable) rustc, so name the
+          # pinned versions: a bump then starts a fresh cache.
+          key: ${{ env.NIGHTLY }}-cargo-fuzz-${{ env.CARGO_FUZZ }}
+      - run: cargo install cargo-fuzz --version "$CARGO_FUZZ" --locked
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: |
+          # Not `for t in $(...)`: set -e doesn't see a failure there, and
+          # a failed or empty list would pass without fuzzing anything.
+          targets=$(cargo +"$NIGHTLY" fuzz list)
+          if [ -z "$targets" ]; then
+            echo "::error::No fuzz targets found in crates/auth/fuzz"
+            exit 1
+          fi
+          for t in $targets; do
+            mkdir -p "$RUNNER_TEMP/corpus/$t"
+            # New inputs go to the first directory, so the committed seeds
+            # stay as they are. -timeout fails on any input that takes over
+            # 10 s, so a hang shows up as a failure.
+            cargo +"$NIGHTLY" fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "corpus/$t" -- \
+              -max_total_time="$FUZZ_SECONDS" -timeout=10
+          done
 
   # macOS is a server target (launchd agent) and a client target, so run
   # the server and core targets there too, on the same path filters as the
@@ -296,7 +355,7 @@ jobs:
   # its paths didn't change. When you add a job, add it to `needs`.
   ci-ok:
     if: always()
-    needs: [changes, server, core, netsim, vt-ghostty, xtask, macos, vt-ghostty-macos, freebsd]
+    needs: [changes, server, core, netsim, vt-ghostty, xtask, fuzz, macos, vt-ghostty-macos, freebsd]
     runs-on: ubuntu-latest
     steps:
       - env:
