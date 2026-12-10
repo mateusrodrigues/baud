@@ -6,3 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+# Status records, states and the roll-up order (OSC 7501), as the server
+# publishes them. Clients never parse the sequence itself.
+baud-osc = { path = "../osc" }
+
+[dev-dependencies]
+proptest = "1.12.0"

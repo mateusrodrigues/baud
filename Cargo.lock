@@ -203,6 +203,10 @@ dependencies = [
 [[package]]
 name = "baud-client-core"
 version = "0.1.0"
+dependencies = [
+ "baud-osc",
+ "proptest",
+]
 
 [[package]]
 name = "baud-ffi"

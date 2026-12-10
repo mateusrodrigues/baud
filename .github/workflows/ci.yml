@@ -70,7 +70,7 @@ jobs:
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
             [server]="crates/(server|proto|osc|auth|cli|vt)/|spec/"
-            [core]="crates/(client-core|ffi|vt|proto)/"
+            [core]="crates/(client-core|ffi|vt|proto|osc)/"
             [netsim]="crates/(netsim|server|proto|osc|vt)/"
             [vt]="crates/(vt|server|proto|osc)/"
             [xtask]="crates/xtask/"
