@@ -70,7 +70,10 @@ Push relay and distro packaging live in separate repos.
   never panics. The server parses on each pane thread and publishes the
   table's changes as `StatusChanged` events. Spec and vectors in
   `spec/osc-7501.md` and `spec/vectors/`.
-- `crates/auth` (`baud-auth`): device keys, pairing and access scopes.
+- `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
+  far the key and scope types and the authorized_devices parser, with a
+  cargo-fuzz target in `crates/auth/fuzz` (its own workspace, nightly; see
+  its README).
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
@@ -88,7 +91,7 @@ Push relay and distro packaging live in separate repos.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-`client-core`, `auth` and `ffi` are still stubs.
+`client-core` and `ffi` are still stubs.
 
 Outside the crates:
 

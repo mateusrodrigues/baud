@@ -1,0 +1,27 @@
+[package]
+name = "baud-auth-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for baud-auth"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+baud-auth = { path = ".." }
+
+# Its own workspace: cargo-fuzz builds with nightly sanitizer flags, so this
+# crate stays out of the root workspace (whose `crates/*` glob doesn't reach
+# it).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "authorized_devices"
+path = "fuzz_targets/authorized_devices.rs"
+test = false
+doc = false
+bench = false
