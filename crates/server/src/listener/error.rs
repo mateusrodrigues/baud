@@ -37,6 +37,9 @@ pub enum BindError {
     AlreadyRunning { path: PathBuf },
     /// The socket path doesn't fit in `sockaddr_un`.
     PathTooLong { path: PathBuf, max: usize },
+    /// The socket a service manager passed in (socket activation) can't be
+    /// used: it isn't a listening Unix stream socket at the server's path.
+    InheritedSocket { reason: String },
     /// A system call failed.
     Io {
         context: &'static str,
@@ -103,6 +106,12 @@ impl fmt::Display for BindError {
                 "socket path {} is longer than the {max} bytes a Unix socket address holds",
                 path.display()
             ),
+            Self::InheritedSocket { reason } => {
+                write!(
+                    f,
+                    "refusing the socket passed by socket activation: {reason}"
+                )
+            }
             Self::Io {
                 context,
                 path,

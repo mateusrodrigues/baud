@@ -1,0 +1,27 @@
+# The default Baud server as a systemd user service. Started on demand by
+# baud-server.socket, or at login (at boot with linger) when enabled itself.
+# See README.md.
+[Unit]
+Description=Baud terminal server
+Documentation=https://github.com/mateusrodrigues/baud/tree/main/packaging/systemd
+Requires=baud-server.socket
+After=baud-server.socket
+# A per-user server. Root's user manager doesn't get one.
+ConditionUser=!root
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/baud-server
+# On SIGTERM the server stops the programs in its panes itself, saves the
+# layout, and exits; only then does systemd kill whatever is left. With the
+# default (control-group), the shells would get SIGTERM at the same time,
+# and their exits would close the server's blocks before it saved them.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+# No sandboxing options: the server runs the user's own shells, which need
+# everything the user has (NoNewPrivileges= would break sudo in them).
+
+[Install]
+WantedBy=default.target
+Also=baud-server.socket

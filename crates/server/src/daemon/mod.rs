@@ -84,9 +84,10 @@
 //!
 //! In this order: stop accepting connections, close the open ones, stop
 //! every program (their exits are not recorded, so the layout survives the
-//! restart), record the model a last time, then remove the socket and
-//! release the lock, so a new server can't start before this one is done
-//! with the state directory.
+//! restart), record the model a last time, then remove the socket (unless
+//! a service manager bound it: under socket activation it stays, for the
+//! next start) and release the lock, so a new server can't start before
+//! this one is done with the state directory.
 //!
 //! [`Store`]: crate::persist::Store
 //! [`Store::record`]: crate::persist::Store::record
@@ -102,6 +103,7 @@ mod data;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -254,13 +256,32 @@ impl Daemon {
     /// the same name fails with [`BindError::AlreadyRunning`] before it
     /// touches the state directory.
     pub fn start(config: DaemonConfig) -> Result<Self, StartError> {
+        Self::start_with(config, Listener::bind)
+    }
+
+    /// As [`start`](Self::start), but serves on `socket`, a listening socket
+    /// a service manager bound and passed in (socket activation), instead of
+    /// binding one. It must be a Unix stream socket at
+    /// `config.listener`'s path; see [`Listener::from_activated`]. The
+    /// socket stays in place when the daemon stops, so the service manager
+    /// can start it again on the next connection.
+    pub fn start_activated(config: DaemonConfig, socket: OwnedFd) -> Result<Self, StartError> {
+        Self::start_with(config, |listener| {
+            Listener::from_activated(socket, listener)
+        })
+    }
+
+    fn start_with(
+        config: DaemonConfig,
+        listen: impl FnOnce(&ListenerConfig) -> Result<Listener, BindError>,
+    ) -> Result<Self, StartError> {
         let wake = Wake::new()?;
         let signals = if config.stop_on_signals {
             Signals::register(&wake)?
         } else {
             Signals::default()
         };
-        let listener = Listener::bind(&config.listener).map_err(StartError::Bind)?;
+        let listener = listen(&config.listener).map_err(StartError::Bind)?;
         // Polled by the acceptor; accepting must never block once polled.
         listener.set_nonblocking(true)?;
         let (store, model) =
