@@ -6,24 +6,33 @@ verification, the scope checker and audit types come later.
 ## authorized_devices
 
 One trusted device per line, in the OpenSSH public-key format (so
-`ssh-keygen -lf` shows fingerprints), then a label, a scope and the date the
-key was added:
+`ssh-keygen -lf` shows fingerprints), then a label, a scope, the date the
+key was added and, once the device registers for push, its push handle and
+key:
 
 ```text
 # Comments and blank lines are ignored.
 ssh-ed25519 AAAAC3Nz... label="Pixel 9" scope=full added=2026-12-04
-ecdsa-sha2-nistp256 AAAAE2Vj... label="iPhone" scope=read-only added=2026-12-05
+ecdsa-sha2-nistp256 AAAAE2Vj... label="iPhone" scope=read-only added=2026-12-05 push-handle=00112233445566778899aabbccddeeff push-key=hSDwCYkw...
+ssh-ed25519 AAAAC3Nz... label="Tablet" scope=session:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a:input added=2026-12-10
 ```
 
 - Key types: `ssh-ed25519`, and `ecdsa-sha2-nistp256` for hardware keystores
   that can't hold Ed25519. Others, and OpenSSH options before the key
   (`restrict`, `command="..."`, ...), are errors.
-- Attributes: exactly `label`, `scope` and `added`, each once, any order.
-  `label` is double-quoted (escapes: `\"`, `\\`), 1 to 64 characters, with no
-  control or text-direction characters. Unknown attributes are errors.
-- Scopes: `full`, `input`, `read-only`, `session:<uuid>` (read-only within
-  that session).
+- Attributes: `label`, `scope` and `added`, each exactly once, plus
+  `push-handle` and `push-key`, both or neither; any order. `label` is
+  double-quoted (escapes: `\"`, `\\`), 1 to 64 characters, with no control
+  or text-direction characters. Labels may repeat: the key is the identity.
+  Unknown attributes are errors.
+- Scopes: `full`, `input`, `read-only`, and per-session grants
+  `session:<uuid>:read-only` and `session:<uuid>:input`. The base scope is
+  always written out: a bare `session:<uuid>` is an error, as is
+  `input-only`.
 - `added`: a real `YYYY-MM-DD` date.
+- `push-handle`: the 128-bit push relay handle, 32 lowercase hex digits.
+  `push-key`: the device's X25519 push public key, canonical padded base64
+  of 32 bytes. Errors never quote either value.
 - LF or CRLF line endings; lines up to 4096 bytes; UTF-8 only.
 - A key on two lines loads from neither, even when one of them is rejected
   for some other reason.

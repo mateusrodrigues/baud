@@ -22,13 +22,18 @@
 //!   the type (`restrict`, `from="..."`, `command="..."`, ...), are errors.
 //!   Baud doesn't apply those options, so loading the key without them
 //!   would grant more than the line says.
-//! - The attributes are exactly `label`, `scope` and `added`, each once, in
-//!   any order. `label` is double-quoted (`\"` and `\\` are its only
-//!   escapes); the others are bare. Unknown attributes are errors.
-//! - `scope` is `full`, `input`, `read-only` or `session:<uuid>` (see
-//!   [`Scope`]). A missing or unknown scope is an error: the line grants
-//!   nothing, which is less than any scope.
+//! - The attributes are `label`, `scope` and `added`, each exactly once,
+//!   and optionally `push-handle` and `push-key`, both or neither, each at
+//!   most once; in any order. `label` is double-quoted (`\"` and `\\` are
+//!   its only escapes); the others are bare. Unknown attributes are errors.
+//! - `scope` is `full`, `input`, `read-only`, `session:<uuid>:read-only` or
+//!   `session:<uuid>:input` (see [`Scope`]). A missing or unknown scope is
+//!   an error, and so is a bare `session:<uuid>`: the line grants nothing,
+//!   which is less than any scope.
 //! - `added` is a calendar date, `YYYY-MM-DD`.
+//! - `push-handle` is the device's 128-bit push relay handle as 32
+//!   lowercase hex digits, and `push-key` its X25519 push public key as
+//!   canonical padded base64 of 32 bytes (see [`PushRegistration`]).
 //! - A key on more than one line is an error on each of those lines and
 //!   none of them is loaded, even if one is otherwise valid, so an edit
 //!   that meant to narrow a device's scope can't leave the old, wider line
@@ -44,12 +49,14 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::base64;
 use crate::key::{KeyError, PublicKey};
 use crate::scope::Scope;
 use crate::shorten;
 
 /// The longest line accepted, in bytes, not counting the line ending. A
-/// P-256 line with a long label is under 300 bytes.
+/// P-256 line with a 64-character label and push attributes is under 700
+/// bytes.
 pub const MAX_LINE_LEN: usize = 4096;
 
 /// The longest label accepted, in characters.
@@ -66,6 +73,8 @@ pub struct Entry {
     pub scope: Scope,
     /// When the key was added.
     pub added: Date,
+    /// Where to send push notifications for the device, if it registered.
+    pub push: Option<PushRegistration>,
     /// The line the entry came from, counting from 1.
     pub line: usize,
 }
@@ -81,12 +90,93 @@ impl Entry {
             }
             label.push(c);
         }
-        format!(
+        let mut line = format!(
             "{} label=\"{label}\" scope={} added={}",
             self.key.to_openssh(),
             self.scope,
             self.added
-        )
+        );
+        if let Some(push) = &self.push {
+            line.push_str(" push-handle=");
+            line.push_str(&push.handle.to_hex());
+            line.push_str(" push-key=");
+            line.push_str(&push.key.to_base64());
+        }
+        line
+    }
+}
+
+/// A device's push registration, from the `push-handle` and `push-key`
+/// attributes: the handle the push relay knows the device by, and the
+/// X25519 public key the server seals notifications to. A line has both or
+/// neither.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PushRegistration {
+    pub handle: PushHandle,
+    pub key: PushKey,
+}
+
+/// A 128-bit push relay handle, written as 32 lowercase hex digits.
+///
+/// `Debug` shows only the first 8 digits, so a handle logged by accident
+/// isn't usable; [`PushHandle::to_hex`] gives the full text.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PushHandle(pub [u8; 16]);
+
+impl PushHandle {
+    /// Parses exactly 32 lowercase hex digits. Uppercase is refused so a
+    /// handle has one spelling.
+    fn parse(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() != 32 {
+            return None;
+        }
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let mut out = [0u8; 16];
+        for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+            *o = nibble(pair[0])? << 4 | nibble(pair[1])?;
+        }
+        Some(Self(out))
+    }
+
+    /// The handle as written in the file.
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Debug for PushHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PushHandle({}...)", &self.to_hex()[..8])
+    }
+}
+
+/// A device's X25519 push public key, written as canonical padded base64
+/// of its 32 bytes (44 characters), like the key decoder accepts.
+///
+/// The key's value isn't checked beyond its length; `Debug` shows only its
+/// first 8 characters.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PushKey(pub [u8; 32]);
+
+impl PushKey {
+    fn parse(s: &str) -> Option<Self> {
+        base64::decode(s.as_bytes())?.try_into().ok().map(Self)
+    }
+
+    /// The key as written in the file.
+    pub fn to_base64(&self) -> String {
+        base64::encode(&self.0)
+    }
+}
+
+impl fmt::Debug for PushKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PushKey({}...)", &self.to_base64()[..8])
     }
 }
 
@@ -260,6 +350,13 @@ pub enum ErrorKind {
     InvalidScope(String),
     /// The date isn't a real `YYYY-MM-DD` date.
     InvalidDate(String),
+    /// `push-handle` isn't 32 lowercase hex digits. The value isn't kept.
+    InvalidPushHandle,
+    /// `push-key` isn't canonical base64 of 32 bytes. The value isn't kept.
+    InvalidPushKey,
+    /// One of `push-handle` and `push-key` without the other; holds the
+    /// missing one's name.
+    IncompletePush(&'static str),
     /// The same key is also on another line; neither line is loaded.
     DuplicateKey { other_line: usize },
 }
@@ -283,11 +380,19 @@ impl fmt::Display for ErrorKind {
             Self::DuplicateAttribute(name) => write!(f, "{name} given more than once"),
             Self::MissingAttribute(name) => write!(f, "{name} missing"),
             Self::InvalidLabel(why) => write!(f, "invalid label: {why}"),
-            Self::InvalidScope(s) => write!(
-                f,
-                "invalid scope {s:?}: expected full, input, read-only or session:<uuid>"
-            ),
+            Self::InvalidScope(s) => {
+                write!(f, "invalid scope {s:?}: {}", crate::scope::EXPECTED)
+            }
             Self::InvalidDate(s) => write!(f, "invalid date {s:?}: expected YYYY-MM-DD"),
+            Self::InvalidPushHandle => {
+                f.write_str("invalid push-handle: expected 32 lowercase hex digits")
+            }
+            Self::InvalidPushKey => {
+                f.write_str("invalid push-key: expected the base64 of a 32-byte X25519 key")
+            }
+            Self::IncompletePush(missing) => {
+                write!(f, "{missing} missing: push-handle and push-key go together")
+            }
             Self::DuplicateKey { other_line } => write!(
                 f,
                 "the same key is on line {other_line}; neither line is loaded"
@@ -327,13 +432,14 @@ pub fn parse(input: &[u8]) -> Parsed {
         let line = i + 1;
         match parse_line(raw) {
             Ok(None) => {}
-            Ok(Some((key, label, scope, added))) => {
+            Ok(Some((key, label, scope, added, push))) => {
                 key_lines.entry(key.clone()).or_default().push(line);
                 parsed.entries.push(Entry {
                     key,
                     label,
                     scope,
                     added,
+                    push,
                     line,
                 });
             }
@@ -376,7 +482,7 @@ pub fn parse_str(input: &str) -> Parsed {
     parse(input.as_bytes())
 }
 
-type Fields = (PublicKey, Label, Scope, Date);
+type Fields = (PublicKey, Label, Scope, Date, Option<PushRegistration>);
 
 /// Every supported key that appears anywhere in a rejected line: a type
 /// name, blanks, then base64 that decodes to a key of that type.
@@ -489,6 +595,8 @@ fn parse_line(raw: &[u8]) -> Result<Option<Fields>, ErrorKind> {
     let mut label = None;
     let mut scope = None;
     let mut added = None;
+    let mut push_handle = None;
+    let mut push_key = None;
     let mut rest = rest;
     loop {
         rest = rest.trim_start_matches(is_blank);
@@ -529,13 +637,40 @@ fn parse_line(raw: &[u8]) -> Result<Option<Fields>, ErrorKind> {
                     .ok_or_else(|| ErrorKind::InvalidDate(shorten(&value)))?;
                 added = Some(d);
             }
+            // Push values are never copied into errors: see ErrorKind.
+            "push-handle" => {
+                if push_handle.is_some() {
+                    return Err(ErrorKind::DuplicateAttribute("push-handle"));
+                }
+                let h = (!quoted)
+                    .then(|| PushHandle::parse(&value))
+                    .flatten()
+                    .ok_or(ErrorKind::InvalidPushHandle)?;
+                push_handle = Some(h);
+            }
+            "push-key" => {
+                if push_key.is_some() {
+                    return Err(ErrorKind::DuplicateAttribute("push-key"));
+                }
+                let k = (!quoted)
+                    .then(|| PushKey::parse(&value))
+                    .flatten()
+                    .ok_or(ErrorKind::InvalidPushKey)?;
+                push_key = Some(k);
+            }
             other => return Err(ErrorKind::UnknownAttribute(shorten(other))),
         }
     }
     let label = label.ok_or(ErrorKind::MissingAttribute("label"))?;
     let scope = scope.ok_or(ErrorKind::MissingAttribute("scope"))?;
     let added = added.ok_or(ErrorKind::MissingAttribute("added"))?;
-    Ok(Some((key, label, scope, added)))
+    let push = match (push_handle, push_key) {
+        (Some(handle), Some(key)) => Some(PushRegistration { handle, key }),
+        (None, None) => None,
+        (Some(_), None) => return Err(ErrorKind::IncompletePush("push-key")),
+        (None, Some(_)) => return Err(ErrorKind::IncompletePush("push-handle")),
+    };
+    Ok(Some((key, label, scope, added, push)))
 }
 
 /// Reads `name=value` or `name="value"` from the start of `s`. Returns the
