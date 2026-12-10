@@ -82,14 +82,17 @@ resolve_server() {
 	/*) ;;
 	*) die "--server must be an absolute path (launchd has no PATH to search)" ;;
 	esac
-	# sun_path on macOS holds 103 bytes and a NUL.
-	[ ${#SOCKET} -le 103 ] || die "socket path $SOCKET is too long for a Unix socket"
+	# sun_path on macOS holds 103 bytes and a NUL. Count bytes: ${#SOCKET}
+	# counts characters in a UTF-8 locale under macOS's /bin/sh.
+	socket_bytes=$(printf '%s' "$SOCKET" | wc -c)
+	[ $((socket_bytes)) -le 103 ] || die "socket path $SOCKET is too long for a Unix socket"
 }
 
 render() {
 	# Literal replacement (no regex, no & surprises), with XML escaping.
-	awk -v label="$LABEL" -v server="$SERVER" -v name="$NAME" \
-		-v runtime="$RUNTIME_DIR" -v logfile="$LOG_FILE" '
+	# Values go through the environment: awk -v would expand backslash
+	# escapes in them.
+	R_LABEL=$LABEL R_SERVER=$SERVER R_NAME=$NAME R_RUNTIME=$RUNTIME_DIR R_LOG=$LOG_FILE awk '
 		function xml(s) {
 			gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s)
 			return s
@@ -103,11 +106,11 @@ render() {
 			return out line
 		}
 		{
-			$0 = subst($0, "@LABEL@", xml(label))
-			$0 = subst($0, "@BAUD_SERVER@", xml(server))
-			$0 = subst($0, "@NAME@", xml(name))
-			$0 = subst($0, "@RUNTIME_DIR@", xml(runtime))
-			$0 = subst($0, "@LOG_FILE@", xml(logfile))
+			$0 = subst($0, "@LABEL@", xml(ENVIRON["R_LABEL"]))
+			$0 = subst($0, "@BAUD_SERVER@", xml(ENVIRON["R_SERVER"]))
+			$0 = subst($0, "@NAME@", xml(ENVIRON["R_NAME"]))
+			$0 = subst($0, "@RUNTIME_DIR@", xml(ENVIRON["R_RUNTIME"]))
+			$0 = subst($0, "@LOG_FILE@", xml(ENVIRON["R_LOG"]))
 			print
 		}' "$TEMPLATE"
 }
@@ -131,7 +134,7 @@ print)
 install)
 	require_macos
 	resolve_server
-	[ -x "$SERVER" ] || die "$SERVER is not an executable file"
+	[ -f "$SERVER" ] && [ -x "$SERVER" ] || die "$SERVER is not an executable file"
 	# Private directories: the server refuses a runtime directory others can
 	# write to, and logs may hold paths and session names.
 	umask 077

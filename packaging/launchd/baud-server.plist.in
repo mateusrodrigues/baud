@@ -2,9 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd LaunchAgent for baud-server: a per-user server that starts at
-  login and is restarted if it crashes. install.sh fills in the @...@
-  placeholders with absolute paths (launchd expands neither ~ nor $VARS)
-  and installs the result as ~/Library/LaunchAgents/@LABEL@.plist.
+  login and is restarted if it crashes. install.sh fills in the
+  placeholders in the <string> elements with absolute paths (launchd
+  expands neither ~ nor $VARS) and installs the result as
+  ~/Library/LaunchAgents/<label>.plist. Comments carry no placeholders: a
+  server name may contain two hyphens in a row, which an XML comment
+  can't.
 
   It is an agent, not a daemon: it runs as the user who loads it, never
   as root. Don't install it under /Library/LaunchDaemons.
@@ -24,7 +27,7 @@
 	<!--
 	  macOS has no XDG_RUNTIME_DIR. Point it at a private directory (0700)
 	  that the server checks as it would $XDG_RUNTIME_DIR; the socket is
-	  $XDG_RUNTIME_DIR/baud/@NAME@.sock. Shells in the server's panes
+	  $XDG_RUNTIME_DIR/baud/<name>.sock. Shells in the server's panes
 	  inherit it, so `baud` run inside a pane finds the server.
 	-->
 	<key>EnvironmentVariables</key>
