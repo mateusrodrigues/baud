@@ -6,3 +6,5 @@ ports tree, Debian and Ubuntu, Homebrew core) lives in separate repos.
 - `systemd/`: user units for the server (`baud-server.service`, and
   `baud-server.socket` for socket activation) and how to keep the server
   running after logout with linger. See its README.
+- `launchd/`: the macOS LaunchAgent for `baud-server`, with an install
+  script (see its README).

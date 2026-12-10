@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd LaunchAgent for baud-server: a per-user server that starts at
+  login and is restarted if it crashes. install.sh fills in the
+  placeholders in the <string> elements with absolute paths (launchd
+  expands neither ~ nor $VARS) and installs the result as
+  ~/Library/LaunchAgents/<label>.plist. Comments carry no placeholders: a
+  server name may contain two hyphens in a row, which an XML comment
+  can't.
+
+  It is an agent, not a daemon: it runs as the user who loads it, never
+  as root. Don't install it under /Library/LaunchDaemons.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>@LABEL@</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>@BAUD_SERVER@</string>
+		<string>--name</string>
+		<string>@NAME@</string>
+	</array>
+
+	<!--
+	  macOS has no XDG_RUNTIME_DIR. Set it to the directory the server and
+	  its clients fall back to on macOS anyway (run in the state directory,
+	  see baud_proto::local), so the server is where clients look; the
+	  socket is $XDG_RUNTIME_DIR/baud/<name>.sock. Shells in the server's
+	  panes inherit it.
+	-->
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>XDG_RUNTIME_DIR</key>
+		<string>@RUNTIME_DIR@</string>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!--
+	  Restart after a crash, not after a clean exit (SIGTERM from
+	  `launchctl bootout` or `launchctl kill TERM`).
+	-->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+
+	<!--
+	  The server echoes keystrokes for interactive terminals; keep launchd
+	  from throttling it like a background job.
+	-->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+
+	<key>StandardOutPath</key>
+	<string>@LOG_FILE@</string>
+	<key>StandardErrorPath</key>
+	<string>@LOG_FILE@</string>
+</dict>
+</plist>

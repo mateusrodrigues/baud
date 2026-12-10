@@ -91,7 +91,8 @@ Outside the crates:
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
 - `packaging/`: build recipes only; `systemd/` has the server's user units
-  (service and socket activation) and the linger guidance.
+  (service and socket activation) and the linger guidance, `launchd/` the
+  macOS LaunchAgent and its install script.
 - `spikes/`: throwaway prototypes that answer a question with tests, each its
   own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
   QUIC and WebSocket). See each one's README.
