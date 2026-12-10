@@ -7,9 +7,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
+use baud_osc::status::{self as osc7501, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
 use baud_proto::methods::session as proto;
+use baud_vt::OscTerminator;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -77,6 +79,10 @@ pub(super) type CallResult = Result<Value, ErrorObject>;
 /// What a pane's event sink forwards.
 pub(super) enum PaneReport {
     Title(String),
+    /// A valid OSC 7501 report, parsed on the pane thread.
+    Status(StatusReport),
+    /// A new shell prompt (OSC 133 A).
+    Prompt,
     Exited(ExitStatus),
 }
 
@@ -90,6 +96,8 @@ pub(super) struct LivePane {
     /// The size the pane was last given, in cells.
     size: Size,
     title: Option<String>,
+    /// Program status records (OSC 7501).
+    status: StatusTable,
 }
 
 pub(super) struct Core {
@@ -401,6 +409,12 @@ impl Core {
                     self.bus.publish(e);
                 }
             }
+            PaneReport::Status(report) => {
+                self.status_changed(block, |t| t.apply(report));
+            }
+            PaneReport::Prompt => {
+                self.status_changed(block, StatusTable::prompt);
+            }
             PaneReport::Exited(status) => {
                 let exit = PaneChange::Exited(ExitInfo::from(status));
                 let Some(exited) = Event::pane(&self.model, block, exit) else {
@@ -416,6 +430,27 @@ impl Core {
                 self.drop_blocks(removed);
                 self.commit(events);
             }
+        }
+    }
+
+    /// Changes `block`'s status table with `f` and publishes what changed,
+    /// if anything did. Status records live in memory only, so there is
+    /// nothing to record.
+    fn status_changed(
+        &mut self,
+        block: BlockId,
+        f: impl FnOnce(&mut StatusTable) -> Vec<osc7501::StatusChange>,
+    ) {
+        let Some(live) = self.model.terminal_mut(block) else {
+            return;
+        };
+        let changes = f(&mut live.status);
+        if changes.is_empty() {
+            return;
+        }
+        let state = live.status.rolled_up();
+        if let Some(e) = Event::pane(&self.model, block, PaneChange::Status { changes, state }) {
+            self.bus.publish(e);
         }
     }
 
@@ -508,6 +543,7 @@ impl Core {
             tap,
             size,
             title: None,
+            status: StatusTable::new(),
         })
     }
 
@@ -573,15 +609,42 @@ impl Core {
     }
 }
 
-/// The report a pane event becomes, if the main loop cares about it.
+/// The report a pane event becomes, if the main loop cares about it. Runs
+/// on the pane thread, so OSC 7501 is parsed there and only valid reports
+/// reach the main loop.
 fn report(event: &PaneEvent) -> Option<PaneReport> {
     match event {
         PaneEvent::Exited(status) => Some(PaneReport::Exited(*status)),
         PaneEvent::Osc { .. } => {
             let osc = event.as_osc()?;
-            // OSC 0 sets the icon name and title, OSC 2 the title.
-            matches!(osc.number(), Some(0 | 2))
-                .then(|| PaneReport::Title(String::from_utf8_lossy(osc.payload()).into_owned()))
+            match osc.number()? {
+                // OSC 0 sets the icon name and title, OSC 2 the title.
+                0 | 2 => Some(PaneReport::Title(
+                    String::from_utf8_lossy(osc.payload()).into_owned(),
+                )),
+                osc7501::OSC_NUMBER => {
+                    let terminator = match osc.terminator {
+                        OscTerminator::Bel => osc7501::Terminator::Bel,
+                        OscTerminator::St => osc7501::Terminator::St,
+                        // Cut short by another escape sequence: the spec's
+                        // terminators are BEL and ST only.
+                        OscTerminator::Esc => return None,
+                    };
+                    match osc7501::parse_osc(osc.data, terminator) {
+                        Ok(osc7501::Message::Report(r)) => Some(PaneReport::Status(r)),
+                        // The pane answered the query already, on its own
+                        // thread (see `pane::OSC_7501_SUPPORT_REPLY`).
+                        Ok(osc7501::Message::Query) | Err(_) => None,
+                    }
+                }
+                // OSC 133 A: a new prompt, which ends idle, working and
+                // blocked records.
+                133 => {
+                    let p = osc.payload();
+                    (p == b"A" || p.starts_with(b"A;")).then_some(PaneReport::Prompt)
+                }
+                _ => None,
+            }
         }
     }
 }

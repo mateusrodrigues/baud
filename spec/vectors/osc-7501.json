@@ -1,0 +1,313 @@
+{
+  "description": "OSC 7501 (program status, rev 0.4) conformance vectors. Format and rules: spec/osc-7501.md.",
+  "support_reply": "\u001b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+  "cases": [
+    {
+      "id": "S1",
+      "steps": [{ "report": "state=working", "result": "accepted" }],
+      "expect": { "records": { "": { "state": "working" } }, "rolled_up": "working" }
+    },
+    {
+      "id": "S2",
+      "steps": [
+        { "report": "state=working", "result": "accepted" },
+        { "report": "state=working:progress=42:id=build/test", "result": "accepted" }
+      ],
+      "expect": {
+        "records": {
+          "": { "state": "working" },
+          "build/test": { "state": "working", "progress": 42 }
+        }
+      }
+    },
+    {
+      "id": "S3",
+      "steps": [
+        { "report": "state=working:progress=42:id=build/test", "result": "accepted" },
+        { "report": "state=working:id=build/test", "result": "accepted" }
+      ],
+      "expect": { "records": { "build/test": { "state": "working" } } }
+    },
+    {
+      "id": "S4",
+      "steps": [
+        {
+          "report": ["state=blocked:kind=permission:msg=", { "b64": "Apply 3 changes?" }],
+          "result": "accepted"
+        }
+      ],
+      "expect": {
+        "records": { "": { "state": "blocked", "kind": "permission", "msg": "Apply 3 changes?" } },
+        "rolled_up": "blocked"
+      }
+    },
+    {
+      "id": "S5",
+      "steps": [{ "report": "state=done:kind=permission", "result": "accepted" }],
+      "expect": { "records": { "": { "state": "done" } } }
+    },
+    {
+      "id": "S6",
+      "steps": [
+        {
+          "report": "state=working:progress=101",
+          "result": "accepted",
+          "expect": { "records": { "": { "state": "working" } } }
+        },
+        {
+          "report": "state=working:progress=-1",
+          "result": "accepted",
+          "expect": { "records": { "": { "state": "working" } } }
+        },
+        { "report": "state=working:progress=4.5", "result": "accepted" }
+      ],
+      "expect": { "records": { "": { "state": "working" } } }
+    },
+    {
+      "id": "S7",
+      "steps": [
+        { "report": "state=idle", "result": "accepted" },
+        { "report": "state=paused", "result": "ignored" }
+      ],
+      "expect": { "records": { "": { "state": "idle" } } }
+    },
+    {
+      "id": "S8",
+      "steps": [{ "report": "id=a/b", "result": "ignored" }],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "S9",
+      "steps": [
+        { "report": "state=idle:id=a//b", "result": "ignored" },
+        { "report": "state=idle:id=a b", "result": "ignored" },
+        { "report": ["state=idle:id=", { "repeat": ["a", 33] }], "result": "ignored" },
+        { "report": "state=idle:id=a/b/c/d/e/f/g/h/i", "result": "ignored" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "S10",
+      "steps": [{ "report": "state=idle:colour=red:state=done", "result": "accepted" }],
+      "expect": { "records": { "": { "state": "done" } } }
+    },
+    {
+      "id": "S11",
+      "steps": [{ "report": "state=idle:junk:app=vim", "result": "accepted" }],
+      "expect": { "records": { "": { "state": "idle", "app": "vim" } } }
+    },
+    {
+      "id": "S12",
+      "steps": [
+        { "report": "state=done", "result": "accepted" },
+        { "report": ["state=working:msg=", { "b64": "ring \u0007" }], "result": "ignored" },
+        { "report": ["state=working:msg=", { "b64": "csi \u009b" }], "result": "ignored" },
+        { "report": "state=working:msg=not*base64", "result": "ignored" },
+        { "report": "state=working:msg=QQ=", "result": "ignored" },
+        { "report": ["state=working:msg=", { "b64_hex": "ff" }], "result": "ignored" }
+      ],
+      "expect": { "records": { "": { "state": "done" } } }
+    },
+    {
+      "id": "S13",
+      "steps": [
+        { "report": "state=done", "result": "accepted" },
+        { "report": ["state=working:msg=", { "repeat": ["A", 2733] }], "result": "ignored" },
+        { "report": ["state=working:msg=", { "b64_repeat": ["a", 2049] }], "result": "ignored" },
+        { "report": ["state=working:title=", { "b64_repeat": ["a", 193] }], "result": "ignored" },
+        { "report": "state=working:x=", "pad_to": 4097, "result": "ignored" }
+      ],
+      "expect": { "records": { "": { "state": "done" } } }
+    },
+    {
+      "id": "B13",
+      "note": "The limits S13 tests, met exactly: accepted.",
+      "steps": [
+        {
+          "report": ["state=working:msg=", { "b64_repeat": ["a", 2048] }],
+          "result": "accepted"
+        },
+        {
+          "report": ["state=working:id=t:title=", { "b64_repeat": ["a", 192] }],
+          "result": "accepted"
+        },
+        { "report": "state=done:id=pad:x=", "pad_to": 4096, "result": "accepted" }
+      ],
+      "expect": { "len": 3, "present": ["", "t", "pad"] }
+    },
+    {
+      "id": "S14",
+      "steps": [
+        { "report": "state=idle:id=a", "result": "accepted" },
+        { "report": "state=idle:id=a/b", "result": "accepted" },
+        { "report": "state=idle:id=a/b/c", "result": "accepted" },
+        { "report": "state=idle:id=ab", "result": "accepted" },
+        { "report": "state=clear:id=a", "result": "accepted" }
+      ],
+      "expect": { "records": { "ab": { "state": "idle" } } }
+    },
+    {
+      "id": "S15",
+      "steps": [
+        { "report": "state=idle", "result": "accepted" },
+        { "report": "state=working:id=a", "result": "accepted" },
+        { "report": "state=done:id=a/b", "result": "accepted" },
+        { "report": "state=clear", "result": "accepted" }
+      ],
+      "expect": { "records": {}, "rolled_up": null }
+    },
+    {
+      "id": "S16",
+      "steps": [
+        { "report": "id=a:app=git:state=idle", "result": "accepted" },
+        { "report": "id=a/b:state=working", "result": "accepted" }
+      ],
+      "expect": {
+        "records": {
+          "a": { "state": "idle", "app": "git" },
+          "a/b": { "state": "working" }
+        },
+        "app": { "a/b": "git", "a": "git", "": null }
+      }
+    },
+    {
+      "id": "S17",
+      "steps": [
+        { "report": "state=idle:id=i", "result": "accepted" },
+        { "report": "state=working:id=w", "result": "accepted" },
+        { "report": "state=done:id=d", "result": "accepted" },
+        { "report": "state=blocked:id=b", "result": "accepted" },
+        { "report": "state=error:id=e", "result": "accepted" },
+        { "event": "prompt" }
+      ],
+      "expect": {
+        "records": { "d": { "state": "done" }, "e": { "state": "error" } },
+        "rolled_up": "error"
+      }
+    },
+    {
+      "id": "S18",
+      "steps": [
+        { "report": "state=idle:id=i", "result": "accepted" },
+        { "report": "state=working:id=w", "result": "accepted" },
+        { "report": "state=done:id=d", "result": "accepted" },
+        { "report": "state=blocked:id=b", "result": "accepted" },
+        { "report": "state=error:id=e", "result": "accepted" },
+        { "event": "process_exit" }
+      ],
+      "expect": { "records": { "d": { "state": "done" }, "e": { "state": "error" } } }
+    },
+    {
+      "id": "S19",
+      "steps": [
+        { "report": "state=working:id=w", "result": "accepted" },
+        { "report": "state=done:id=d", "result": "accepted" },
+        { "event": "alt_screen" },
+        { "event": "decstr" }
+      ],
+      "expect": { "records": { "w": { "state": "working" }, "d": { "state": "done" } } }
+    },
+    {
+      "id": "S20",
+      "steps": [
+        { "report": "state=working:id=w", "result": "accepted" },
+        { "report": "state=done:id=d", "result": "accepted" },
+        { "event": "ris" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "S21",
+      "steps": [{ "reports": { "count": 257, "body": "state=idle:id=r{i}" } }],
+      "expect": { "len": 256, "absent": ["r0"], "present": ["r1", "r256"] }
+    },
+    {
+      "id": "S22",
+      "runs_in": "crates/server/tests/pane.rs: the_osc_7501_query_gets_exactly_one_reply (reply order against CSI c, on both backends)",
+      "steps": [{ "report": "?", "result": "query" }],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "S23",
+      "steps": [
+        {
+          "progress94": "working",
+          "value": 30,
+          "expect": { "records": { "": { "state": "working", "progress": 30 } } }
+        },
+        { "report": "state=working:progress=50", "result": "accepted" },
+        {
+          "progress94": "working",
+          "value": 80,
+          "expect": { "records": { "": { "state": "working", "progress": 50 } } }
+        },
+        { "event": "ris" },
+        { "progress94": "error" }
+      ],
+      "expect": { "records": { "": { "state": "error" } } }
+    },
+    {
+      "id": "S24",
+      "runs_in": "the notification rate limit (#67); not a parser or table case",
+      "steps": []
+    },
+    {
+      "id": "S25",
+      "runs_in": "client display of untrusted text (#67); the table stores msg as sent",
+      "steps": [
+        { "report": ["state=blocked:msg=", { "b64": "abc‮def" }], "result": "accepted" }
+      ],
+      "expect": { "records": { "": { "state": "blocked", "msg": "abc‮def" } } }
+    },
+    {
+      "id": "B1",
+      "note": "Whitespace around keys and values is stripped; unpadded base64 is accepted.",
+      "steps": [{ "report": " state = blocked : kind = question : msg = T2s ", "result": "accepted" }],
+      "expect": { "records": { "": { "state": "blocked", "kind": "question", "msg": "Ok" } } }
+    },
+    {
+      "id": "B2",
+      "note": "A known key whose value has a byte outside the value set is an invalid value for that key, and the last value wins.",
+      "steps": [
+        { "report": "state=idle:id=a b:id=a", "result": "accepted" },
+        { "report": "state=idle:id=b:id=a b", "result": "ignored" },
+        { "report": "state=done:state=wor king", "result": "ignored" },
+        { "report": "state=idle:id=c:app=v m", "result": "accepted" }
+      ],
+      "expect": { "records": { "a": { "state": "idle" }, "c": { "state": "idle" } } }
+    },
+    {
+      "id": "B3",
+      "note": "Viewing the pane removes done and error records.",
+      "steps": [
+        { "report": "state=working:id=w", "result": "accepted" },
+        { "report": "state=done:id=d", "result": "accepted" },
+        { "report": "state=error:id=e", "result": "accepted" },
+        { "event": "viewed" }
+      ],
+      "expect": { "records": { "w": { "state": "working" } } }
+    },
+    {
+      "id": "B4",
+      "note": "Roll-up order: blocked, error, working, done, idle.",
+      "steps": [
+        { "report": "state=idle:id=i", "result": "accepted", "expect": { "rolled_up": "idle" } },
+        { "report": "state=done:id=d", "result": "accepted", "expect": { "rolled_up": "done" } },
+        { "report": "state=working:id=w", "result": "accepted", "expect": { "rolled_up": "working" } },
+        { "report": "state=error:id=e", "result": "accepted", "expect": { "rolled_up": "error" } },
+        { "report": "state=blocked:id=b", "result": "accepted" }
+      ],
+      "expect": { "rolled_up": "blocked" }
+    },
+    {
+      "id": "B5",
+      "note": "Not 7501, or empty: ignored.",
+      "steps": [
+        { "report": "", "result": "ignored" },
+        { "report": "? ", "result": "ignored" },
+        { "report": "state=idle\u0000", "result": "ignored" }
+      ],
+      "expect": { "records": {} }
+    }
+  ]
+}

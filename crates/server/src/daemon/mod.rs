@@ -19,7 +19,7 @@
 //!   acceptor thread ──spawns──▶ connection threads ──calls──┐
 //!        │ (poll: socket + wake-up)                         ▼
 //!        └──shutdown──────────────────────────────▶ main loop ──▶ model, store
-//!   pane threads ──title, exit──────────────────────────────▲          │
+//!   pane threads ──title, status, exit──────────────────────▲          │
 //!                                                           event bus ◀┘
 //! ```
 //!
@@ -29,11 +29,13 @@
 //!   connection that asked for frames in the handshake also has a writer
 //!   thread, and carries the data plane (see [below](self#the-data-plane)).
 //! - **Pane threads** report what the main loop needs (title changes from
-//!   OSC 0 and 2, and the program's exit) through each pane's event sink,
-//!   which only sends a message and so never blocks the pane. Other OSC
-//!   sequences are dropped there for now; OSC 7501 and 7577 handling (#65)
-//!   will hook in at the same place. Nothing runs inside the VT engine's
-//!   callbacks but that send.
+//!   OSC 0 and 2, OSC 7501 status reports, new prompts from OSC 133 A, and
+//!   the program's exit) through each pane's event sink, which only sends a
+//!   message and so never blocks the pane. OSC 7501 is parsed there, on the
+//!   pane thread, so only valid reports reach the main loop; the support
+//!   query was already answered by the pane and is dropped. Other OSC
+//!   sequences are dropped too (OSC 7577 will hook in at the same place).
+//!   Nothing runs inside the VT engine's callbacks but that parse and send.
 //! - **The main loop** handles one message at a time. A model change is
 //!   recorded with [`Store::record`] (durable before anyone hears of it),
 //!   then its events are published, then the panes whose size changed are
@@ -54,6 +56,11 @@
 //! the main loop publishes [`Event::ProcessExited`] and closes its block (and
 //! so maybe its window and session). Closed blocks' panes are dropped on
 //! their own threads, since killing a program can take a moment.
+//!
+//! Each running block keeps its program status table (OSC 7501) next to its
+//! pane, in memory only, and every change to it is published as one
+//! [`Event::StatusChanged`]. The table goes with the block when its program
+//! exits; saving done and error records across restarts is not done yet.
 //!
 //! Blocks restored from a previous run have no pane: they keep their place in
 //! the layout and list as not running until resume (#69) restarts them.

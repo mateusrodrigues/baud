@@ -1,0 +1,15 @@
+[package]
+name = "baud-osc"
+version = "0.1.0"
+description = "Parsers and state tables for Baud's OSC 7501 (program status) support"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# No dependencies: the parsers are pure functions over untrusted bytes, and
+# the base64 decoder is our own so its padding rules are exactly the spec's.
+
+[dev-dependencies]
+proptest = "1.12.0"
+serde_json = "1.0.154"

@@ -495,7 +495,10 @@ fn pane_events_name_the_blocks_session_and_window() {
     assert_eq!(objects, [s.session.into(), s.window.into(), s.block.into()]);
     for change in [
         PaneChange::Title("t".into()),
-        PaneChange::Status(Some(StatusState::Working)),
+        PaneChange::Status {
+            changes: Vec::new(),
+            state: Some(StatusState::Working),
+        },
         PaneChange::Cwd("/tmp".into()),
     ] {
         let e = Event::pane(&model, s.block, change).unwrap();
