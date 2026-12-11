@@ -199,7 +199,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 10 minutes per target (two so far) plus setup and builds.
+    timeout-minutes: 45
     env:
       NIGHTLY: nightly-2026-12-09
       CARGO_FUZZ: 0.13.2

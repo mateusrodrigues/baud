@@ -2,18 +2,23 @@
 //!
 //! So far: device public keys ([`key`]) and their fingerprints
 //! ([`fingerprint`]), in-memory signing keys ([`signing`]), access scopes
-//! ([`scope`]) and the authorized_devices file parser
-//! ([`authorized_devices`]). Pairing, peer verification, the scope checker
+//! ([`scope`]), the authorized_devices file parser
+//! ([`authorized_devices`]), the opt-in `~/.ssh/authorized_keys` source
+//! ([`authorized_keys`], read safely with [`ssh_file`]) and the merge of
+//! the two ([`trust`]). Pairing, peer verification, the scope checker
 //! and the audit log types come later.
 
 #![forbid(unsafe_code)]
 
 pub mod authorized_devices;
+pub mod authorized_keys;
 mod base64;
 pub mod fingerprint;
 pub mod key;
 pub mod scope;
 pub mod signing;
+pub mod ssh_file;
+pub mod trust;
 
 pub use authorized_devices::{Entry, ParseError, Parsed, PushRegistration};
 pub use fingerprint::Fingerprint;
