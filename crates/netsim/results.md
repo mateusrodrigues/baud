@@ -124,3 +124,48 @@ in the reads shown.
 | lossy | screen, then 1,000 lines in 4 KB reads | 16.0 | 302ms | 1645ms | 143ms | 338ms |
 | lossy | screen, then 1,000 lines in 1 read | 16.0 | 312ms | 1633ms | 179ms | 1093ms |
 | lossy | screen, then 1,000 lines in 16 KB reads | 16.0 | 313ms | 1622ms | 177ms | 422ms |
+
+## The real server: local socket vs QUIC (server_gate)
+
+`server_gate` and `server_gate --quic`, ten runs each, alternating, on one
+4-vCPU Linux machine (2026-12-11). Every run passed every check. Each
+cell is min / median / max over the ten runs; the limits are the gate's,
+the same for both transports.
+
+| check | limit | local socket | QUIC |
+|---|---|---|---|
+| 3g typing echo p50, idle | | 182 / 183 / 184 ms | 187 / 188 / 190 ms |
+| 3g typing echo p50, flood | | 250 / 266 / 277 ms | 236 / 244 / 253 ms |
+| 3g flood minus idle, p50 | +150 ms | 67 / 83 / 95 ms | 49 / 56 / 66 ms |
+| 3g Ctrl-C to prompt, p50 | 1 s | 261 / 336 / 478 ms | 293 / 377 / 491 ms |
+| 3g Ctrl-C to prompt, max of 5 | 2 s | 396 / 489 / 1212 ms | 457 / 576 / 994 ms |
+| lan next to 3g, echo p99 | 10 ms | 5.8 / 6.6 / 7.9 ms | 5.9 / 7.2 / 8.0 ms |
+| server backlog peak, any scenario | 1 MB | 0.15 / 0.17 / 0.17 MB | 0.17 / 0.17 / 0.19 MB |
+| 3g typing under flood: snapshots-on-lag | | 141 / 157 / 174 | 105 / 127 / 146 |
+| 3g typing under flood: MB down | | 1.0 / 1.0 / 1.1 | 0.8 / 0.8 / 0.8 |
+| 3g next to lan, echo p50 | | 224 / 234 / 250 ms | 255 / 271 / 279 ms |
+
+What QUIC does better: a flooding pane delays echo in another one by
+56 ms at the median on 3G, against 83 ms on one ordered stream, since a
+lost packet of flood output no longer holds up the echo behind it. That
+is about the 50 ms the server adds with the link's loss turned off.
+
+Where it doesn't: on 3G, Ctrl-C to prompt is about 40 ms slower at the
+median, and the 3G client beside a LAN client echoes about 40 ms slower.
+On a 1 Mbit/s link QUIC's per-packet overhead and its separate ack stream
+upstream cost some of the link (0.8 MB of output down in a run against
+1.0 MB). Idle echo is 5 ms slower, the handshake's and packets' costs on
+the 0.5 Mbit/s uplink.
+
+Congestion control: the server runs quinn's default, Cubic, and on 3G it
+holds up. Nothing stalled, the backlog stayed under 0.2 MB, and the worst
+Ctrl-C of fifty rounds was under 1 s. The prototype found BBR unstable
+there; nothing here calls for leaving Cubic.
+
+Variance: the tightest margin is the LAN client's echo p99 next to a 3G
+client, 8.0 ms at worst against 10 ms on both transports; QUIC's spread
+there is the stream's. Ctrl-C's worst round varies most: on the local
+socket one run of ten reached 1.2 s, and one CI run has failed it at
+2051 ms. QUIC's worst was 994 ms. Neither limit is loosened; if the
+Ctrl-C max starts failing in CI, the honest fix is to judge it on the
+median of three runs of the scenario, not a higher limit.
