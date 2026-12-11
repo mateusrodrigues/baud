@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
+use baud_osc::resume::ResumeTable;
 use baud_osc::status::{self as osc7501, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
@@ -25,6 +26,7 @@ use crate::model::{
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
+use crate::resume::{self, Token};
 
 /// What the main loop is sent.
 pub(super) enum Msg {
@@ -83,6 +85,9 @@ pub(super) enum PaneReport {
     Status(StatusReport),
     /// A new shell prompt (OSC 133 A).
     Prompt,
+    /// An OSC 7577 report whose MAC and time passed, checked on the pane
+    /// thread.
+    Resume(Box<resume::Report>),
     Exited(ExitStatus),
 }
 
@@ -98,6 +103,9 @@ pub(super) struct LivePane {
     title: Option<String>,
     /// Program status records (OSC 7501).
     status: StatusTable,
+    /// Program resume records (OSC 7577). In memory only for now; nothing
+    /// resumes them yet.
+    resume: ResumeTable,
 }
 
 pub(super) struct Core {
@@ -415,6 +423,7 @@ impl Core {
             PaneReport::Prompt => {
                 self.status_changed(block, StatusTable::prompt);
             }
+            PaneReport::Resume(report) => self.resume_changed(block, *report),
             PaneReport::Exited(status) => {
                 let exit = PaneChange::Exited(ExitInfo::from(status));
                 let Some(exited) = Event::pane(&self.model, block, exit) else {
@@ -450,6 +459,23 @@ impl Core {
         }
         let state = live.status.rolled_up();
         if let Some(e) = Event::pane(&self.model, block, PaneChange::Status { changes, state }) {
+            self.bus.publish(e);
+        }
+    }
+
+    /// Applies an OSC 7577 report to `block`'s resume table and publishes
+    /// what changed, if anything did.
+    fn resume_changed(&mut self, block: BlockId, report: resume::Report) {
+        let Some(live) = self.model.terminal_mut(block) else {
+            return;
+        };
+        let pid = live.pane.pid();
+        let changes = resume::apply(&mut live.resume, report, pid, resume::server_uid());
+        if changes.is_empty() {
+            return;
+        }
+        let changes = changes.iter().map(Into::into).collect();
+        if let Some(e) = Event::pane(&self.model, block, PaneChange::Resume(changes)) {
             self.bus.publish(e);
         }
     }
@@ -506,6 +532,12 @@ impl Core {
     fn spawn(&mut self, cmd: &PtyCommand, size: Size) -> Result<LivePane, ErrorObject> {
         let mut cmd = cmd.clone();
         cmd.size(PtySize::new(size.cols, size.rows));
+        // A fresh OSC 7577 token for this PTY's first process; none when
+        // the server runs as root, which turns program resume off.
+        let token = resume::new_token();
+        if let Some(token) = &token {
+            cmd.env(resume::TOKEN_ENV, token.expose());
+        }
         let key = self.next_key;
         self.next_key += 1;
         let tx = self.tx.clone();
@@ -518,7 +550,7 @@ impl Core {
             move |bytes| tap.output(bytes)
         };
         let events = move |event: PaneEvent| {
-            let Some(report) = report(&event) else {
+            let Some(report) = report(&event, token.as_ref()) else {
                 return;
             };
             if let PaneReport::Title(t) = &report {
@@ -544,6 +576,7 @@ impl Core {
             size,
             title: None,
             status: StatusTable::new(),
+            resume: ResumeTable::new(),
         })
     }
 
@@ -610,9 +643,11 @@ impl Core {
 }
 
 /// The report a pane event becomes, if the main loop cares about it. Runs
-/// on the pane thread, so OSC 7501 is parsed there and only valid reports
-/// reach the main loop.
-fn report(event: &PaneEvent) -> Option<PaneReport> {
+/// on the pane thread, so OSC 7501 and 7577 are parsed there and only
+/// valid (for 7577, authenticated) reports reach the main loop. `token` is
+/// the PTY's OSC 7577 token; without one every OSC 7577 sequence is
+/// ignored.
+fn report(event: &PaneEvent, token: Option<&Token>) -> Option<PaneReport> {
     match event {
         PaneEvent::Exited(status) => Some(PaneReport::Exited(*status)),
         PaneEvent::Osc { .. } => {
@@ -636,6 +671,12 @@ fn report(event: &PaneEvent) -> Option<PaneReport> {
                         // thread (see `pane::OSC_7501_SUPPORT_REPLY`).
                         Ok(osc7501::Message::Query) | Err(_) => None,
                     }
+                }
+                // The spec reserves `OSC 7577 ; ?` and nothing answers it,
+                // so there is no reply to send from the pane thread.
+                resume::OSC_NUMBER => {
+                    let report = resume::on_osc(token?, &osc)?;
+                    Some(PaneReport::Resume(Box::new(report)))
                 }
                 // OSC 133 A: a new prompt, which ends idle, working and
                 // blocked records.

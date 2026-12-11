@@ -90,23 +90,14 @@ pub(super) fn get_size(master: impl AsFd) -> io::Result<PtySize> {
 ///
 /// The environment is the server's (or empty after `env_clear`) with
 /// `cmd`'s changes applied, plus `SHELL` if that leaves it unset. The
+/// server's own `OSC7577_TOKEN`, if it has one, is never passed on: a
+/// child gets a token only when `cmd` sets one (each PTY its own). The
 /// working directory is `cmd`'s, else the child's `$HOME`, else the passwd
 /// entry's home directory. The program is looked up on the child's `PATH`
 /// (relative entries against the working directory) unless it contains a
 /// `/`, in which case a relative path is taken from the working directory.
 pub(super) fn command(cmd: &PtyCommand, slave: CString) -> io::Result<Command> {
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for op in &cmd.env {
-        match op {
-            EnvOp::Set(key, value) => {
-                env.insert(key.clone(), value.clone());
-            }
-            EnvOp::Remove(key) => {
-                env.remove(key);
-            }
-            EnvOp::Clear => env.clear(),
-        }
-    }
+    let mut env = child_env(std::env::vars_os(), &cmd.env);
     let passwd = Passwd::current();
 
     let shell = env
@@ -158,6 +149,29 @@ pub(super) fn command(cmd: &PtyCommand, slave: CString) -> io::Result<Command> {
         command.pre_exec(move || child_setup(&slave, size));
     }
     Ok(command)
+}
+
+/// The child's environment: `server` (the server's own), without any
+/// `OSC7577_TOKEN`, then `ops` applied in order.
+fn child_env(
+    server: impl Iterator<Item = (OsString, OsString)>,
+    ops: &[EnvOp],
+) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<OsString, OsString> = server
+        .filter(|(key, _)| key != baud_osc::resume::TOKEN_ENV)
+        .collect();
+    for op in ops {
+        match op {
+            EnvOp::Set(key, value) => {
+                env.insert(key.clone(), value.clone());
+            }
+            EnvOp::Remove(key) => {
+                env.remove(key);
+            }
+            EnvOp::Clear => env.clear(),
+        }
+    }
+    env
 }
 
 /// Runs in the child between `fork` and `exec`: starts a new session, makes
@@ -278,5 +292,37 @@ impl Passwd {
                 shell: field(entry.pw_shell),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(env: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        env.iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    }
+
+    #[test]
+    fn the_servers_own_resume_token_is_never_passed_on() {
+        let server = pairs(&[("OSC7577_TOKEN", "x"), ("PATH", "/bin")]);
+        let env = child_env(server.clone().into_iter(), &[]);
+        assert_eq!(env.get(OsStr::new("OSC7577_TOKEN")), None);
+        assert_eq!(env.get(OsStr::new("PATH")), Some(&"/bin".into()));
+        // A PTY's own token, set on its command, is.
+        let ops = [EnvOp::Set("OSC7577_TOKEN".into(), "fresh".into())];
+        let env = child_env(server.into_iter(), &ops);
+        assert_eq!(env.get(OsStr::new("OSC7577_TOKEN")), Some(&"fresh".into()));
+    }
+
+    #[test]
+    fn env_values_stay_out_of_debug_output() {
+        let mut cmd = PtyCommand::new("sh");
+        cmd.env("OSC7577_TOKEN", "sekrit").env_remove("X");
+        let shown = format!("{cmd:?}");
+        assert!(!shown.contains("sekrit"), "{shown}");
+        assert!(shown.contains("OSC7577_TOKEN"), "{shown}");
     }
 }

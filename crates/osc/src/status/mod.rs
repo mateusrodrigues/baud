@@ -53,26 +53,8 @@ pub const SUPPORT_REPLY: &[u8] =
 /// The OSC command number.
 pub const OSC_NUMBER: u32 = 7501;
 
-/// How the sequence ended. The spec accepts these two; anything else (an
-/// OSC cut short by another escape sequence, CAN, SUB or the pane closing)
-/// is not a report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Terminator {
-    /// BEL (0x07).
-    Bel,
-    /// ST as `ESC \`.
-    St,
-}
-
-impl Terminator {
-    /// The terminator's length in bytes.
-    pub fn size(self) -> usize {
-        match self {
-            Self::Bel => 1,
-            Self::St => 2,
-        }
-    }
-}
+/// How the sequence ended; shared with OSC 7577.
+pub use crate::Terminator;
 
 /// What an OSC 7501 sequence says.
 #[derive(Clone, Debug, PartialEq, Eq)]

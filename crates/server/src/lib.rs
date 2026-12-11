@@ -6,7 +6,8 @@
 //! listeners. So far the PTY layer ([`pty`]), panes ([`pane`]: a PTY plus
 //! its terminal on a pane thread), the local listener ([`listener`]), the
 //! object model ([`model`]), its persistence across restarts ([`persist`])
-//! and the event bus ([`events`]) exist, and the main loop ([`daemon`])
+//! the event bus ([`events`]) and OSC 7577 records and tokens ([`resume`],
+//! no resuming yet) exist, and the main loop ([`daemon`])
 //! runs them together as a server that local clients drive over the
 //! control plane from `baud-proto`. The `baud-server` binary starts it.
 //! The PTY layer, panes, the listener and the daemon are Unix only for now.
@@ -25,3 +26,5 @@ pub mod pane;
 pub mod persist;
 #[cfg(unix)]
 pub mod pty;
+#[cfg(unix)]
+pub mod resume;

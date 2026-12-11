@@ -19,7 +19,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-# OSC 7501: the parser and each block's status table.
+# OSC 7501 and 7577: the parsers and each block's status and resume tables.
 baud-osc = { path = "../osc" }
 baud-proto = { path = "../proto" }
 # Default features: the alacritty_terminal backend, which builds without Zig.
@@ -28,6 +28,9 @@ crc32fast = "1.5.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 uuid = { version = "1.29.3", features = ["v7"] }
+# OSC 7577 tokens: 32 bytes from the OS CSPRNG, wiped after use.
+getrandom = "0.4.3"
+zeroize = "1.9.2"
 
 # libc: signal dispositions and getpwuid_r for the PTY layer, and getpeereid
 # for the local listener's peer check on macOS and the BSDs.

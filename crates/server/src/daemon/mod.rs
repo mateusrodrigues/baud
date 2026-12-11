@@ -33,8 +33,10 @@
 //!   the program's exit) through each pane's event sink, which only sends a
 //!   message and so never blocks the pane. OSC 7501 is parsed there, on the
 //!   pane thread, so only valid reports reach the main loop; the support
-//!   query was already answered by the pane and is dropped. Other OSC
-//!   sequences are dropped too (OSC 7577 will hook in at the same place).
+//!   query was already answered by the pane and is dropped. OSC 7577 is
+//!   checked there too (MAC, time, strict parse, a lookup of the reported
+//!   pid), so only authenticated reports reach the main loop. Other OSC
+//!   sequences are dropped.
 //!   Nothing runs inside the VT engine's callbacks but that parse and send.
 //! - **The main loop** handles one message at a time. A model change is
 //!   recorded with [`Store::record`] (durable before anyone hears of it),
@@ -61,6 +63,12 @@
 //! pane, in memory only, and every change to it is published as one
 //! [`Event::StatusChanged`]. The table goes with the block when its program
 //! exits; saving done and error records across restarts is not done yet.
+//! Its program resume table (OSC 7577) sits next to it, in memory only for
+//! now; each change is published as one [`Event::ResumeChanged`] naming
+//! only the records' owners. The main loop checks each report's owner (the
+//! server's user, in the pane's session) before the table takes it, and
+//! nothing resumes a record yet. Each pane's first process gets a fresh
+//! token, unless the server runs as root (see [`crate::resume`]).
 //!
 //! Blocks restored from a previous run have no pane: they keep their place in
 //! the layout and list as not running until resume (#69) restarts them.
