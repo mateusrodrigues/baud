@@ -21,7 +21,8 @@
 //!   or `ecdsa-sha2-nistp256`; any other type, and OpenSSH options before
 //!   the type (`restrict`, `from="..."`, `command="..."`, ...), are errors.
 //!   Baud doesn't apply those options, so loading the key without them
-//!   would grant more than the line says.
+//!   would grant more than the line says. A P-256 key must be a point on
+//!   the curve.
 //! - The attributes are `label`, `scope` and `added`, each exactly once,
 //!   and optionally `push-handle` and `push-key`, both or neither, each at
 //!   most once; in any order. `label` is double-quoted (`\"` and `\\` are

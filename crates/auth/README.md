@@ -1,7 +1,35 @@
 # baud-auth
 
-Device keys, access scopes and the authorized_devices parser. Pairing, peer
-verification, the scope checker and audit types come later.
+Device keys, fingerprints, in-memory signing keys, access scopes and the
+authorized_devices parser. Pairing, peer verification, the scope checker and
+audit types come later.
+
+## Device keys
+
+Two algorithms (plan, Decisions): Ed25519 everywhere, and ECDSA P-256 with
+SHA-256 where a hardware keystore (Secure Enclave, StrongBox) can't hold
+Ed25519.
+
+- `PublicKey`: reads and writes the OpenSSH `<type> <base64>` form and the
+  DER SubjectPublicKeyInfo that TLS raw public keys (RFC 7250) carry and pin
+  lists hold. A P-256 point that is off the curve, outside the field or the
+  identity is refused at parse time, as OpenSSH refuses it.
+- `Fingerprint`: `SHA256:` and unpadded base64 of SHA-256 over the key's
+  wire blob, the same string `ssh-keygen -lf` prints. Parsing accepts only
+  that exact spelling.
+- `SigningKey`: generates a key from the OS random generator or loads one
+  from its 32 secret bytes, signs, and hands out its `PublicKey`. Secrets
+  stay in memory and are zeroed on drop; `Debug` shows only the algorithm
+  and fingerprint, and the secret can't be read back. Signing is
+  deterministic for both algorithms (RFC 8032, and RFC 6979 nonces for
+  P-256).
+- `PublicKey::verify`: strict Ed25519 (no small-order keys, no
+  non-canonical `S`); P-256 ECDSA over SHA-256 with a fixed 64-byte `r || s`
+  signature. DER signatures (TLS, keystores) are for their callers to
+  convert.
+
+Tests use RFC 8032 and RFC 6979 known answers, a signature made by OpenSSL,
+and fingerprints printed by `ssh-keygen -lf` (OpenSSH 9.6p1).
 
 ## authorized_devices
 
@@ -18,7 +46,7 @@ ssh-ed25519 AAAAC3Nz... label="Tablet" scope=session:01938f6e-6b8a-7c4e-9d3a-2f1
 ```
 
 - Key types: `ssh-ed25519`, and `ecdsa-sha2-nistp256` for hardware keystores
-  that can't hold Ed25519. Others, and OpenSSH options before the key
+  that can't hold Ed25519 (the point must be on the curve). Others, and OpenSSH options before the key
   (`restrict`, `command="..."`, ...), are errors.
 - Attributes: `label`, `scope` and `added`, each exactly once, plus
   `push-handle` and `push-key`, both or neither; any order. `label` is
