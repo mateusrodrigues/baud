@@ -14,5 +14,10 @@ p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 sha2 = "0.11.3"
 zeroize = "1.9.2"
 
+# geteuid, so the authorized_keys reader can refuse to run as root.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 proptest = "1.12.0"
+tempfile = "3.27.0"

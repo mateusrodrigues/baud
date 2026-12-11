@@ -1,7 +1,8 @@
 # baud-auth
 
-Device keys, fingerprints, in-memory signing keys, access scopes and the
-authorized_devices parser. Pairing, peer verification, the scope checker and
+Device keys, fingerprints, in-memory signing keys, access scopes, the
+authorized_devices parser, the opt-in `~/.ssh/authorized_keys` source and
+the merge of the two. Pairing, peer verification, the scope checker and
 audit types come later.
 
 ## Device keys
@@ -71,6 +72,69 @@ ssh-ed25519 AAAAC3Nz... label="Tablet" scope=session:01938f6e-6b8a-7c4e-9d3a-2f1
 error per rejected line, with its line number. It never panics and never
 skips a line silently; a line with any error grants nothing.
 
+## ~/.ssh/authorized_keys
+
+Opt-in (`auth.ssh_authorized_keys = true`). Its keys get read-only scope
+unless the config says full (server security model, decided 2026-12-04):
+`auth.ssh_authorized_keys_scope = "read-only" | "full"`, default
+`"read-only"`, any other value a config error. The scope is a typed
+`SshKeysScope` the caller passes, parsed from that value; nothing in the
+file can change it.
+`authorized_keys::parse` is pure and total like the authorized_devices
+parser, with rules for what sshd's file holds:
+
+- `[options] <type> <base64> [comment]`, LF or CRLF, lines up to 4096
+  bytes, `#` comments.
+- `ssh-ed25519` and `ecdsa-sha2-nistp256` keys load. RSA, DSA, other ECDSA
+  curves, `sk-` keys, certificates and unknown types are skipped with a
+  notice; they are not errors and the rest of the file loads.
+- Options: a line loads only if, without its options, it grants Baud no
+  more than sshd would with them. Only `no-agent-forwarding`,
+  `no-port-forwarding`, `no-x11-forwarding` and `no-user-rc` pass (they
+  turn off sshd features Baud doesn't have). Every other option is an
+  error with its line number and the line loads nothing: `restrict`,
+  `no-pty`, `command=`, `from=`, `environment=`, `principals=`,
+  `expiry-time=`, `permitopen=`, `permitlisten=`, `tunnel=`,
+  `cert-authority`, the security-key options and unknown options.
+- A key named on any line that doesn't load (an error, or a skipped line
+  that mentions it; comments don't count) loads from no line, so a copy
+  left behind can't outlive a line the user restricted. A key on several
+  valid lines loads once, from the first.
+- The comment is the label if it is a valid `Label`; otherwise (none, too
+  long, control or text-direction characters, not UTF-8) the label is the
+  key's `SHA256:` fingerprint and a notice says why. Comments are never
+  altered to fit. Bytes before the comment that aren't ASCII make the line
+  an error.
+
+`trust::load` merges the two files for the server:
+
+1. Every valid authorized_devices entry is trusted as written.
+2. A key authorized_devices refused (rejected line, or on several lines) is
+   trusted by neither file.
+3. A key in both files resolves to its authorized_devices entry alone (its
+   label and scope), even when the authorized_keys line was rejected for
+   its options; the authorized_keys line is reported as shadowed.
+4. Other authorized_keys keys get the configured scope.
+
+Rule 3 can give a key more than the configured authorized_keys scope (a
+`full` device, authorized_keys at read-only). That is deliberate:
+authorized_devices is the deliberate source, its lines name a scope, and
+authorized_keys says nothing about Baud scopes. Taking the narrower of the
+two would let turning the option on demote a paired device whose key is
+also used for SSH. The reverse holds too: authorized_keys can never widen a
+paired device's scope.
+
+`ssh_file::read_authorized_keys(home)` reads `<home>/.ssh/authorized_keys`
+with sshd's `StrictModes` checks: never as root; home, `~/.ssh` and the
+file owned by the user (or root) and not writable by group or others;
+symlinks followed but the real file and every directory on its real path
+checked (up to the real home, or `/` for a file outside it); the open
+handle re-checked against the checked inode; at most 1 MiB. What the server
+must do: read the file only when the config opts in, with its own home
+directory; treat `NotFound` as an empty file and any other error as "trust
+no key from this file", logged; pass the bytes to `trust::load`; and read
+it again, with the same checks, whenever it reloads authorized_devices.
+
 ## Fuzzing
 
 The cargo-fuzz crate is in `fuzz/`, its own workspace outside the root one.
@@ -81,11 +145,19 @@ cd crates/auth/fuzz
 # New inputs go to the first directory; keep the committed seeds clean.
 mkdir -p /tmp/ad-corpus
 cargo +nightly fuzz run authorized_devices /tmp/ad-corpus corpus/authorized_devices -- -max_total_time=600
+mkdir -p /tmp/ak-corpus
+cargo +nightly fuzz run authorized_keys /tmp/ak-corpus corpus/authorized_keys -- -max_total_time=600
 ```
+
+The `authorized_keys` target's first byte picks the configured scope; a
+0xff byte splits authorized_devices (before) from authorized_keys (after),
+so it also fuzzes the merge.
 
 CI's `fuzz` job runs every target for 10 minutes on each PR that touches
 `crates/auth/`, on the nightly pinned in `.github/workflows/ci.yml` (bump
 it and cargo-fuzz together there). Its corpus carries over between runs in
-the Actions cache. The property tests in `src/authorized_devices/tests.rs`
-check the same invariants (no panic, every line accounted for, entries
-round-trip) on stable, so the `server` job covers them too.
+the Actions cache. The property tests in `src/authorized_devices/tests.rs`,
+`src/authorized_keys/tests.rs` and `src/trust/tests.rs` check the same
+invariants (no panic, every line accounted for, no scope other than the
+configured one, the merge rules) on stable, so the `server` job covers
+them too.

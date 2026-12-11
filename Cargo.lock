@@ -218,7 +218,9 @@ dependencies = [
  "getrandom 0.4.3",
  "p256",
  "proptest",
+ "rustix",
  "sha2",
+ "tempfile",
  "zeroize",
 ]
 
