@@ -13,7 +13,8 @@
 //! `session:<uuid>:read-only` or `session:<uuid>:input`. A bare
 //! `session:<uuid>` is not a scope, so a line never gets a base scope it
 //! didn't spell out. Which methods each scope allows is the scope checker's
-//! job (#55); this module only names the scopes and parses their text.
+//! job (`baud-server`'s `network::scopes`, tabled in `spec/scopes.md`);
+//! this module only names the scopes and parses their text.
 
 use std::fmt;
 use std::str::FromStr;

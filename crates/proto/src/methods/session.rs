@@ -14,7 +14,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Method, NoParams};
+use super::{Access, Method, NoParams, Target};
 
 /// A size in terminal cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -90,6 +90,7 @@ pub struct SessionCreateResult {
 
 impl Method for SessionCreate {
     const NAME: &'static str = "session.create";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Create a session with one window running a program";
     type Params = SessionCreateParams;
     type Result = SessionCreateResult;
@@ -148,6 +149,7 @@ pub struct BlockInfo {
 
 impl Method for SessionList {
     const NAME: &'static str = "session.list";
+    const ACCESS: Access = Access::Read(Target::Filtered);
     const SUMMARY: &'static str = "List sessions with their windows and blocks";
     type Params = NoParams;
     type Result = SessionListResult;
@@ -167,6 +169,7 @@ pub struct SessionCloseParams {
 
 impl Method for SessionClose {
     const NAME: &'static str = "session.close";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Close a session and stop its programs";
     type Params = SessionCloseParams;
     type Result = Closed;
@@ -202,6 +205,7 @@ pub struct NewWindowResult {
 
 impl Method for NewWindow {
     const NAME: &'static str = "session.new_window";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Add a window to a session, running a program";
     type Params = NewWindowParams;
     type Result = NewWindowResult;
@@ -239,6 +243,7 @@ pub struct NewSplitResult {
 
 impl Method for NewSplit {
     const NAME: &'static str = "session.new_split";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Split a block, running a program in the new half";
     type Params = NewSplitParams;
     type Result = NewSplitResult;
@@ -272,6 +277,7 @@ pub struct ResizeBlockResult {
 
 impl Method for ResizeBlock {
     const NAME: &'static str = "session.resize_block";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Move the divider on one side of a block";
     type Params = ResizeBlockParams;
     type Result = ResizeBlockResult;
@@ -292,6 +298,7 @@ pub struct CloseBlockParams {
 
 impl Method for CloseBlock {
     const NAME: &'static str = "session.close_block";
+    const ACCESS: Access = Access::Sessions;
     const SUMMARY: &'static str = "Close a block and stop its program";
     type Params = CloseBlockParams;
     type Result = Closed;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
+use baud_auth::scope::SessionUuid;
 use baud_osc::status::{self as osc7501, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
@@ -22,6 +23,7 @@ use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
     Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
 };
+use crate::network::Reach;
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
@@ -41,9 +43,11 @@ pub(super) enum Msg {
     /// A connection closed.
     Disconnect(ClientId),
     /// A connection asks for a running block's pane, to stream it or read
-    /// its terminal.
+    /// its terminal. The target is resolved within `reach` (see
+    /// [`Core::resolve_within`]).
     Lookup {
         target: String,
+        reach: Reach,
         reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
     /// A pane reported something. `key` names the pane, not the block: a
@@ -56,7 +60,8 @@ pub(super) enum Msg {
 /// Calls the main loop answers, with their typed params.
 pub(super) enum Call {
     SessionCreate(proto::SessionCreateParams),
-    SessionList,
+    /// Lists the sessions `reach` reaches.
+    SessionList(Reach),
     SessionClose(proto::SessionCloseParams),
     NewWindow(proto::NewWindowParams),
     NewSplit(proto::NewSplitParams),
@@ -68,6 +73,9 @@ pub(super) enum Call {
 /// input to it and read its terminal, without the main loop.
 pub(super) struct PaneAccess {
     pub(super) block: BlockId,
+    /// The block's session when it was looked up. A block never moves to
+    /// another session.
+    pub(super) session: SessionId,
     pub(super) tap: Arc<Tap>,
     pub(super) input: PaneInput,
     pub(super) reader: PaneReader,
@@ -152,8 +160,12 @@ impl Core {
                 let _ = reply.send(client);
             }
             Msg::Disconnect(client) => self.disconnect(client),
-            Msg::Lookup { target, reply } => {
-                let _ = reply.send(self.lookup(&target));
+            Msg::Lookup {
+                target,
+                reach,
+                reply,
+            } => {
+                let _ = reply.send(self.lookup(&target, reach));
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
             Msg::Shutdown => return ControlFlow::Break(()),
@@ -180,7 +192,7 @@ impl Core {
     fn call(&mut self, call: Call) -> CallResult {
         match call {
             Call::SessionCreate(p) => self.session_create(p),
-            Call::SessionList => json(&self.session_list()),
+            Call::SessionList(reach) => json(&self.session_list(reach)),
             Call::SessionClose(p) => {
                 let session = self
                     .model
@@ -306,11 +318,15 @@ impl Core {
         })
     }
 
-    fn session_list(&self) -> proto::SessionListResult {
+    fn session_list(&self, reach: Reach) -> proto::SessionListResult {
         let label = |l: Option<&Label>| l.map(|l| l.as_str().to_owned());
         let sessions = self
             .model
             .sessions()
+            .filter(|s| match reach {
+                Reach::All => true,
+                Reach::Session(id) => s.id() == session_id(id),
+            })
             .map(|s| proto::SessionInfo {
                 id: s.id().to_string(),
                 label: label(s.label()),
@@ -363,8 +379,8 @@ impl Core {
         json(&result)
     }
 
-    fn lookup(&self, target: &str) -> Result<PaneAccess, ErrorObject> {
-        let block = self.resolve_block(target)?;
+    fn lookup(&self, target: &str, reach: Reach) -> Result<PaneAccess, ErrorObject> {
+        let block = self.resolve_within(target, reach)?;
         let live = self
             .model
             .block(block)
@@ -372,6 +388,7 @@ impl Core {
             .ok_or_else(|| not_running(block))?;
         Ok(PaneAccess {
             block,
+            session: self.session_of(block),
             tap: Arc::clone(&live.tap),
             input: live.pane.input(),
             reader: live.pane.reader(),
@@ -602,6 +619,30 @@ impl Core {
             .map_err(resolve_error)
     }
 
+    /// Resolves a block target for a call that may reach only `reach`.
+    ///
+    /// For a per-session grant the target is resolved among the session's
+    /// blocks only (so a label, position or ID suffix counts within it), and
+    /// the block found must be in the session (a full ID resolves anywhere,
+    /// so this check is what stops one). Every failure but ambiguity, which
+    /// can only list the session's own blocks, is the same
+    /// `permission_denied`, whether the target names a block elsewhere or
+    /// nothing at all: nothing outside the grant shows through.
+    fn resolve_within(&self, target: &str, reach: Reach) -> Result<BlockId, ErrorObject> {
+        let session = match reach {
+            Reach::All => return self.resolve_block(target),
+            Reach::Session(id) => session_id(id),
+        };
+        match self.model.resolve_block(target, Scope::Session(session)) {
+            Ok(block) if self.session_of(block) == session => Ok(block),
+            Err(e @ ResolveError::Ambiguous { .. }) => Err(resolve_error(e)),
+            Ok(_) | Err(ResolveError::NotFound(_)) => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("{target:?} names no block this device's session grant reaches"),
+            )),
+        }
+    }
+
     /// The session of an existing block.
     fn session_of(&self, block: BlockId) -> SessionId {
         let window = self.model.block(block).expect("exists").window();
@@ -680,6 +721,11 @@ fn cell_area(a: CellRect) -> proto::CellArea {
         cols: a.cols,
         rows: a.rows,
     }
+}
+
+/// The model's ID of the session a per-session grant names.
+fn session_id(uuid: SessionUuid) -> SessionId {
+    SessionId::from_uuid(uuid::Uuid::from_bytes(uuid.0))
 }
 
 /// The error for a block with no running program to stream or read.

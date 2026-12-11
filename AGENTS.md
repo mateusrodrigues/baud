@@ -54,8 +54,10 @@ Push relay and distro packaging live in separate repos.
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
   through it), and the QUIC network listener (off unless enabled; its
-  config, the authorized_devices table it reloads, the host key and each
-  connection's `Authority` are in `network`, the listener itself in
+  config, the authorized_devices table it reloads, the host key, each
+  connection's `Authority` and the scope checker (`network::scopes`: what
+  each scope grants every method's declared access; a local socket
+  connection is `full`) are in `network`, the listener itself in
   `daemon::quic`, which bridges QUIC streams into the same connection
   code). The `baud-server` binary (`src/main.rs`) starts it and stops on
   SIGTERM or SIGINT (`--quic` turns the listener on). Feature `ghostty`
@@ -69,7 +71,8 @@ Push relay and distro packaging live in separate repos.
   clock-injected, on `baud-osc`'s record types.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the first `session.*` methods and the `block.*` attach methods), versions,
+  the first `session.*` methods and the `block.*` attach methods, each
+  declaring the access it needs, `Method::ACCESS`), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
   local socket's path and the per-machine state directory (`local`: the
   `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
@@ -117,7 +120,9 @@ Outside the crates:
 
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
 - `design/`: design tokens and terminal themes, generated per platform.
-- `spec/`: wire protocol and OSC 7501/7577 docs, test vectors.
+- `spec/`: wire protocol and OSC 7501/7577 docs, test vectors, and
+  `scopes.md`, the table of every method against every scope, generated
+  by `crates/server/tests/scopes.rs` (`BAUD_UPDATE_SCOPES=1` rewrites it).
 - `packaging/`: build recipes only; `systemd/` has the server's user units
   (service and socket activation) and the linger guidance, `launchd/` the
   macOS LaunchAgent and its install script.

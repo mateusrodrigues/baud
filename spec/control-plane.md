@@ -173,6 +173,57 @@ clamped to the end),
 and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
 become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 
+## Access scopes
+
+Every connection has an access scope, and the server checks every request
+against it before the method runs; the client never does. A network
+connection has its device's scope from authorized_devices. A local socket
+connection has scope `full`: its peer credentials already matched the
+server's user, who could run anything anyway.
+
+| Scope | Read output | Send input | Start or kill sessions | Server API and config |
+|---|---|---|---|---|
+| `full` | yes | yes | yes | yes |
+| `input` | yes | yes | no | no |
+| `read-only` | yes | no | no | no |
+| `session:<uuid>:input` | that session only | that session only | no | no |
+| `session:<uuid>:read-only` | that session only | no | no | no |
+
+Only `full` may pair or revoke devices or change their scopes.
+
+Each method declares what it needs (`Method::ACCESS` in `crates/proto`):
+a connection only (the handshake and introspection, which reveal nothing
+about sessions), reading output, sending input, starting or killing
+sessions, the server API and config, or managing devices. Reading and
+input also say which session the call touches, which is what a
+per-session grant is checked against. A method can't be defined without
+one: the declaration has no default, so it doesn't compile, and
+[scopes.md](scopes.md), the table of every method against every scope, is
+generated from the declarations, with a test that fails if it is stale or
+misses a method that has schemas. A method the server doesn't list is
+`method_not_found`; a call the scope doesn't allow is `permission_denied`.
+Layout changes (`session.new_split`, `session.resize_block`,
+`session.close_block`) count as starting or killing sessions.
+
+A per-session grant reaches its own session and nothing else:
+
+- **Targets.** A `block` target is resolved among the session's blocks
+  only, so a label, a position or an ID suffix counts within the session,
+  and the block found must be in it. A target that names a block elsewhere,
+  or nothing at all, is `permission_denied`, the same either way, so the
+  error tells nothing about objects outside the grant. (An `ambiguous`
+  error lists only the session's own blocks.)
+- **Lists.** `session.list` leaves every other session out.
+- **Frames.** Input and ack frames are checked per frame, against the
+  session of the pane's block ([data-plane.md](data-plane.md#panes-and-offsets)).
+- **Events.** No method streams events yet; `events.*` will declare read
+  access and leave out what the scope doesn't reach.
+
+The scope is fixed for a connection's life. When a device is revoked or its
+scope changes, the server closes its connections with QUIC close code 2
+([protocol.md](protocol.md)), and the device reconnects with the new scope
+if it still has one; prompt revocation (`baud devices revoke`) is #56.
+
 ## Errors
 
 An error response's `error` member has an integer `code`, a short `message`,
@@ -190,7 +241,7 @@ codes it doesn't know.
 | -32603 | `internal_error` | the server failed handling a valid call | — |
 | -32000 | `handshake_required` | a call came before `server.hello` succeeded | — |
 | -32001 | `unsupported_version` | no protocol version in common | [`{"supported": {"min", "max"}}`](schemas/errors/unsupported_version.data.json) |
-| -32002 | `permission_denied` | the connection's access scope doesn't allow this call | — |
+| -32002 | `permission_denied` | the connection's access scope doesn't allow this call, or its target is outside a per-session grant ([Access scopes](#access-scopes)) | — |
 | -32003 | `not_found` | the target session, window, block or client doesn't exist | — |
 | -32004 | `ambiguous` | the target matches more than one object | — |
 | -32005 | `no_space` | the window has no room: a block would get smaller than the minimum (2×1 cells) | — |

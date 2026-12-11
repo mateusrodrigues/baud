@@ -2,8 +2,10 @@
 
 Device keys, fingerprints, in-memory signing keys, access scopes, the
 authorized_devices parser, the opt-in `~/.ssh/authorized_keys` source and
-the merge of the two. Pairing, peer verification, the scope checker and
-audit types come later.
+the merge of the two. Pairing and audit types come later; peer
+verification is in `baud-transport`, and the scope checker, which decides
+what each scope may call, in `baud-server` (`network::scopes`, tabled in
+`spec/scopes.md`).
 
 ## Device keys
 

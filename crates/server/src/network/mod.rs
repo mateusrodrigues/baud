@@ -23,12 +23,14 @@
 //!   scope changed, can't connect from then on, and its open connections
 //!   are closed (a changed scope reconnects with the new one). `baud
 //!   devices revoke` and its one-second guarantee are #56's.
-//! - **Conservative authority until #55.** See [`Authority::check`].
+//! - **Every request checked against the device's scope** ([`scopes`]),
+//!   on the server, before the method runs. See [`Authority::permit`].
 //!
 //! [`DaemonConfig::network`]: crate::daemon::DaemonConfig::network
 
 pub mod devices;
 pub mod host_key;
+pub mod scopes;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -37,10 +39,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use baud_auth::{PublicKey, Scope};
-use baud_proto::methods::{ApiDescribe, ApiList, Hello, Method};
+use baud_proto::methods::Access;
 use baud_proto::{ErrorCode, ErrorObject};
 
 pub use baud_transport::DEFAULT_PORT;
+pub use scopes::Reach;
 
 /// The address the QUIC listener binds unless told otherwise: loopback, on
 /// the default port. Listening on the network takes an explicit address.
@@ -95,49 +98,37 @@ impl fmt::Debug for Device {
 }
 
 /// Who is on the other end of a connection, and so what it may do. Set
-/// when the connection is accepted and fixed for its life.
+/// when the connection is accepted and fixed for its life: a device whose
+/// scope changes is disconnected and reconnects with the new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Authority {
-    /// The local socket: its peer credentials matched the server's user,
-    /// who may do anything.
+    /// The local socket: its peer credentials matched the server's user.
+    /// It has scope `full`, as the security model says: local socket
+    /// access already means the same user, who could run anything anyway.
     Local,
     /// A network connection, authenticated by a device key.
     Device(Device),
 }
 
 impl Authority {
-    /// Whether a call to `method` may go ahead.
-    ///
-    /// The scope checker (#55) will decide this per method for every scope.
-    /// Until it lands, the rule is conservative and fails closed:
-    ///
-    /// - The local socket may make every call.
-    /// - A device with scope `full` may make every call: `full` grants
-    ///   everything, the server API included, so this gives no device more
-    ///   than its scope.
-    /// - Any other scope (`input`, `read-only`, `session:<uuid>:...`) may
-    ///   make only the handshake and the introspection calls (`api.list`,
-    ///   `api.describe`), which read nothing from sessions; everything
-    ///   else is refused with `permission_denied`. That is less than those
-    ///   scopes grant, never more: telling which blocks belong to a
-    ///   granted session, and which calls only read, is #55's job.
-    ///
-    /// The list is an allowlist, so a method added later is refused to
-    /// narrow scopes until #55 says otherwise.
-    pub fn check(&self, method: &str) -> Result<(), ErrorObject> {
-        const ALWAYS: &[&str] = &[Hello::NAME, ApiList::NAME, ApiDescribe::NAME];
+    /// The scope the connection's calls are checked against.
+    pub fn scope(&self) -> Scope {
         match self {
-            Self::Local => Ok(()),
-            Self::Device(d) if d.scope == Scope::Full => Ok(()),
-            Self::Device(_) if ALWAYS.contains(&method) => Ok(()),
-            Self::Device(d) => Err(ErrorObject::new(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "this device's scope ({}) doesn't allow {method} on a network connection yet",
-                    d.scope
-                ),
-            )),
+            Self::Local => Scope::Full,
+            Self::Device(d) => d.scope,
         }
+    }
+
+    /// Whether a call that needs `access` may go ahead, and if so what it
+    /// may reach. The refusal is `permission_denied` naming only the scope
+    /// and the call, nothing about any session.
+    pub fn permit(&self, access: Access, call: &str) -> Result<Reach, ErrorObject> {
+        scopes::decide(self.scope(), access).ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("scope {} doesn't allow {call}", self.scope()),
+            )
+        })
     }
 }
 
@@ -187,39 +178,22 @@ mod tests {
         })
     }
 
+    /// The local socket is full scope: every method, every session.
     #[test]
-    fn local_and_full_may_call_everything() {
+    fn local_is_full() {
+        assert_eq!(Authority::Local.scope(), Scope::Full);
         for m in methods::all() {
-            Authority::Local.check(m.name).unwrap();
-            device("full").check(m.name).unwrap();
+            assert_eq!(Authority::Local.permit(m.access, m.name), Ok(Reach::All));
+            assert_eq!(device("full").permit(m.access, m.name), Ok(Reach::All));
         }
-        // Unknown methods too: dispatch answers those.
-        device("full").check("no.such.method").unwrap();
     }
 
     #[test]
-    fn narrower_scopes_get_introspection_only() {
-        let scopes = [
-            "input",
-            "read-only",
-            "session:0192c7a0-0000-7000-8000-000000000001:input",
-            "session:0192c7a0-0000-7000-8000-000000000001:read-only",
-        ];
-        for scope in scopes {
-            let a = device(scope);
-            for m in methods::all() {
-                let allowed = a.check(m.name).is_ok();
-                let introspection =
-                    [Hello::NAME, ApiList::NAME, ApiDescribe::NAME].contains(&m.name);
-                assert_eq!(allowed, introspection, "{scope} {}", m.name);
-                if !allowed {
-                    assert_eq!(
-                        a.check(m.name).unwrap_err().code,
-                        ErrorCode::PermissionDenied
-                    );
-                }
-            }
-            assert!(a.check("no.such.method").is_err());
-        }
+    fn refusal_is_permission_denied() {
+        let e = device("read-only")
+            .permit(Access::Sessions, "session.create")
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+        assert_eq!(e.message, "scope read-only doesn't allow session.create");
     }
 }
