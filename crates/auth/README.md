@@ -75,9 +75,11 @@ skips a line silently; a line with any error grants nothing.
 ## ~/.ssh/authorized_keys
 
 Opt-in (`auth.ssh_authorized_keys = true`). Its keys get read-only scope
-unless the config says full (server security model, decided 2026-12-04).
-The scope is a typed `SshKeysScope` the caller passes (`read-only`, the
-default, or `full`); nothing in the file can change it.
+unless the config says full (server security model, decided 2026-12-04):
+`auth.ssh_authorized_keys_scope = "read-only" | "full"`, default
+`"read-only"`, any other value a config error. The scope is a typed
+`SshKeysScope` the caller passes, parsed from that value; nothing in the
+file can change it.
 `authorized_keys::parse` is pure and total like the authorized_devices
 parser, with rules for what sshd's file holds:
 

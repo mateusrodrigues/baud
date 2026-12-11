@@ -63,8 +63,9 @@ use crate::shorten;
 pub const MAX_LINE_LEN: usize = crate::authorized_devices::MAX_LINE_LEN;
 
 /// The scope keys from `~/.ssh/authorized_keys` get, from the server
-/// config. Read-only unless the config says full; no other value exists,
-/// because the security model names only those two.
+/// config: `auth.ssh_authorized_keys_scope = "read-only" | "full"`, read
+/// only when `auth.ssh_authorized_keys = true`. Read-only unless the config
+/// says full; no other value exists (plan, Decisions, 2026-12-11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SshKeysScope {
     /// The default.
