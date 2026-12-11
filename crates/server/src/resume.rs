@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use baud_osc::resume::{
-    Applied, Authenticated, MAX_ANCESTORS, Owner, OwnerCheck, OwnerInfo, ResumeChange, ResumeTable,
+    Applied, Authenticated, Owner, OwnerCheck, OwnerInfo, ResumeChange, ResumeTable,
 };
 pub use baud_osc::resume::{OSC_NUMBER, TOKEN_ENV, Token};
 use baud_vt::{Osc, OscTerminator};
@@ -199,7 +199,9 @@ mod procfs {
     use std::fs;
     use std::io::Read;
 
-    use super::{MAX_ANCESTORS, Owner, Process};
+    use baud_osc::resume::MAX_ANCESTORS;
+
+    use super::{Owner, Process};
 
     /// What `/proc/<pid>/stat` says.
     struct Stat {
