@@ -154,8 +154,8 @@ Where it doesn't: on 3G, Ctrl-C to prompt is about 40 ms slower at the
 median, and the 3G client beside a LAN client echoes about 40 ms slower.
 On a 1 Mbit/s link QUIC's per-packet overhead and its separate ack stream
 upstream cost some of the link (0.8 MB of output down in a run against
-1.0 MB). Idle echo is 5 ms slower, the handshake's and packets' costs on
-the 0.5 Mbit/s uplink.
+1.0 MB). Idle echo is 5 ms slower, from QUIC's per-packet overhead on
+the 0.5 Mbit/s uplink (the handshake is done before anything is timed).
 
 Congestion control: the server runs quinn's default, Cubic, and on 3G it
 holds up. Nothing stalled, the backlog stayed under 0.2 MB, and the worst
