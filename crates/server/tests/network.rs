@@ -24,6 +24,7 @@ use baud_proto::methods::block::SubscribeResult;
 use baud_proto::methods::session::SessionCreateResult;
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::listener::BindError;
 use baud_server::network::{NetworkConfig, NetworkStats};
 use baud_server::pty::PtyCommand;
 use baud_transport::client::{Connector, Server as Target};
@@ -1008,12 +1009,30 @@ async fn reload_closes_revoked_and_rescoped_connections() {
 
 // ---- Starting ----
 
+/// Starts a server in a directory a server of this process used before.
+/// Other tests spawn programs, and a child holds a copy of every open file
+/// until it execs, so the earlier server's lock may stay held for a moment
+/// (as `restart` in tests/daemon.rs).
+fn start_again(config: DaemonConfig) -> Result<Daemon, StartError> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match Daemon::start(config.clone()) {
+            Err(StartError::Bind(BindError::AlreadyRunning { .. }))
+                if Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// The listener doesn't start without an authorized_devices file it can
 /// trust, and the server doesn't start without it.
 #[test]
 fn listener_needs_a_trustworthy_authorized_devices() {
     let dirs = Dirs::new();
-    let start = || match Daemon::start(dirs.config()) {
+    let start = || match start_again(dirs.config()) {
         Ok(_) => panic!("started"),
         Err(StartError::Network(e)) => e,
         Err(e) => panic!("{e}"),
@@ -1036,7 +1055,7 @@ fn listener_needs_a_trustworthy_authorized_devices() {
     std::fs::set_permissions(dirs.devices(), std::fs::Permissions::from_mode(0o620)).unwrap();
     assert!(start().contains("written by other users"), "{}", start());
     std::fs::set_permissions(dirs.devices(), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let daemon = Daemon::start(dirs.config()).unwrap();
+    let daemon = start_again(dirs.config()).unwrap();
     let shutdown = daemon.shutdown_handle();
     let t = thread::spawn(move || daemon.run());
     shutdown.shutdown();
@@ -1082,7 +1101,7 @@ fn host_key_persists() {
         .host_key()
         .unwrap()
         .clone();
-    let second = Daemon::start(dirs.config())
+    let second = start_again(dirs.config())
         .unwrap()
         .host_key()
         .unwrap()
