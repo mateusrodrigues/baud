@@ -18,7 +18,14 @@ impl Drop for Home {
 fn bad_arguments_create_nothing() {
     let home = Home(std::env::temp_dir().join(format!("baud-server-args-{}", std::process::id())));
     std::fs::create_dir(&home.0).unwrap();
-    for args in [&["--name", ".hidden"][..], &["--state-dir", "relative"]] {
+    for args in [
+        &["--name", ".hidden"][..],
+        &["--state-dir", "relative"],
+        &["--quic-listen", "not-an-address"],
+        &["--quic-listen", "localhost:19200"],
+        &["--authorized-devices", "/devices"],
+        &["--quic", "--authorized-devices", "relative"],
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)
             .env_remove("XDG_RUNTIME_DIR")
@@ -30,5 +37,36 @@ fn bad_arguments_create_nothing() {
         // Not even the state-directory fallback for the socket.
         let left: Vec<_> = std::fs::read_dir(&home.0).unwrap().collect();
         assert!(left.is_empty(), "{args:?} left {left:?}");
+    }
+}
+
+/// `--quic` is refused as root, before anything is created; `--quic` with
+/// a missing authorized_devices file doesn't start.
+#[test]
+fn quic_refusals() {
+    let home = Home(std::env::temp_dir().join(format!("baud-server-quic-{}", std::process::id())));
+    std::fs::create_dir(&home.0).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_baud-server"))
+            .args(args)
+            .arg("--runtime-dir")
+            .arg(home.0.join("run"))
+            .arg("--state-dir")
+            .arg(home.0.join("state"))
+            .env("HOME", &home.0)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap()
+    };
+    let root = rustix::process::geteuid().is_root();
+    let out = run(&["--quic-listen", "127.0.0.1:0"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if root {
+        assert!(stderr.contains("as root"), "{stderr}");
+        let left: Vec<_> = std::fs::read_dir(&home.0).unwrap().collect();
+        assert!(left.is_empty(), "left {left:?}");
+    } else {
+        assert!(stderr.contains("authorized_devices"), "{stderr}");
     }
 }
