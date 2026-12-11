@@ -45,11 +45,13 @@ fn bad_arguments_create_nothing() {
 #[test]
 fn quic_refusals() {
     let home = Home(std::env::temp_dir().join(format!("baud-server-quic-{}", std::process::id())));
-    std::fs::create_dir(&home.0).unwrap();
+    // 0700 whatever the umask: the listener refuses a runtime directory
+    // others could write to.
+    let mut dirs = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(&home.0).unwrap();
     // An explicit runtime directory must exist.
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(home.0.join("run"))
-        .unwrap();
+    dirs.create(home.0.join("run")).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)

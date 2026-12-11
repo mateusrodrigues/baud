@@ -2,7 +2,8 @@
 //! which clients pin when they pair.
 //!
 //! It lives in the server's state directory as `host_key`, created on first
-//! use with mode 0600. The file is one line: `baud-host-key ed25519 `, then
+//! use with mode 0600: written in full to a temporary file next to it, then
+//! linked into place, so a crash or a full disk never leaves a partial key. The file is one line: `baud-host-key ed25519 `, then
 //! the 32-byte secret seed in lowercase hex. Loading refuses a file another
 //! user owns or that group or others can read or write. Sealing it with the
 //! OS keystore, and rotation (signed by the old key), come later.
@@ -22,11 +23,24 @@ const PREFIX: &str = "baud-host-key ed25519 ";
 
 /// Loads the host key at `path`, creating a new one if there is none.
 pub fn load_or_create(path: &Path) -> io::Result<SigningKey> {
-    match File::open(path) {
+    match open(path) {
         Ok(file) => load(path, file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match create(path) {
+            // Another start created it meanwhile: use that one.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => load(path, open(path)?),
+            created => created,
+        },
         Err(e) => Err(e),
     }
+}
+
+/// Opens for reading without blocking, so a FIFO in the key's place can't
+/// hang the start; `load` refuses anything but a regular file.
+fn open(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
 }
 
 fn invalid(path: &Path, why: impl std::fmt::Display) -> io::Error {
@@ -79,17 +93,30 @@ fn create(path: &Path) -> io::Result<SigningKey> {
         line.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
     }
     line.push('\n');
-    // create_new: never overwrite a key another start wrote meanwhile.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
-    }
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid(path, "not a file path"))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        // A link never replaces a key another start put there meanwhile.
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    written?;
+    File::open(dir)?.sync_all()?;
     Ok(key)
 }
 
@@ -132,6 +159,27 @@ mod tests {
         let b = load_or_create(&path).unwrap();
         assert_eq!(a.public_key(), b.public_key());
         assert_eq!(a.algorithm(), KeyAlgorithm::Ed25519);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn leaves_no_temporary_file_and_refuses_a_fifo() {
+        let dir = scratch("tmp");
+        let path = dir.join(FILE_NAME);
+        load_or_create(&path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Returns (refused) instead of blocking on the FIFO.
+        assert!(load_or_create(&path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

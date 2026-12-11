@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -265,7 +265,14 @@ impl Drop for Registration {
 
 /// Reads and parses the file, after checking it is safe to trust.
 fn load(path: &Path) -> Result<(Table, Stamp), LoadError> {
-    let file = File::open(path).map_err(LoadError::Io)?;
+    // Non-blocking, so a FIFO put in its place can't hang the open: the
+    // check below refuses anything but a regular file, which reads the same
+    // either way.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(LoadError::Io)?;
     // The checks run on the open file, so a swap after them can't matter.
     let meta = file.metadata().map_err(LoadError::Io)?;
     check_safe(path, &meta)?;

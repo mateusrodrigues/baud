@@ -1019,6 +1019,18 @@ fn listener_needs_a_trustworthy_authorized_devices() {
         Err(e) => panic!("{e}"),
     };
     assert!(start().contains("authorized_devices"));
+    assert!(
+        !dirs.root.join("host_key").exists(),
+        "a listener that can't start creates no host key"
+    );
+    // A FIFO in its place is refused at once, not waited on.
+    let made = std::process::Command::new("mkfifo")
+        .arg(dirs.devices())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(start().contains("not a regular file"), "{}", start());
+    std::fs::remove_file(dirs.devices()).unwrap();
     let device = key(KeyAlgorithm::Ed25519);
     write_devices(&dirs.devices(), &[(device.public_key(), "full")]);
     std::fs::set_permissions(dirs.devices(), std::fs::Permissions::from_mode(0o620)).unwrap();
@@ -1043,6 +1055,20 @@ fn listener_is_off_by_default() {
     let daemon = Daemon::start(config).unwrap();
     assert!(daemon.network_addr().is_none());
     assert!(daemon.host_key().is_none());
+}
+
+/// A zero reload interval is refused at start, not left to panic later.
+#[test]
+fn zero_reload_interval_is_refused() {
+    let dirs = Dirs::new();
+    let device = key(KeyAlgorithm::Ed25519);
+    write_devices(&dirs.devices(), &[(device.public_key(), "full")]);
+    let mut config = dirs.config();
+    config.network.as_mut().unwrap().reload_interval = Duration::ZERO;
+    match Daemon::start(config) {
+        Err(StartError::Network(e)) => assert!(e.contains("interval"), "{e}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The host key persists across restarts, so clients' pins stay valid.

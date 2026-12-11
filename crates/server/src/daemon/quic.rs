@@ -87,9 +87,13 @@ impl Network {
     pub(super) fn start(config: &NetworkConfig) -> Result<Self, StartError> {
         let fail =
             |what: &str, e: &dyn std::fmt::Display| StartError::Network(format!("{what}: {e}"));
-        let host = crate::network::host_key::load_or_create(&config.host_key)
-            .map_err(|e| fail("cannot load the host key", &e))?;
-        let host_key = host.public_key().clone();
+        if config.reload_interval.is_zero() {
+            return Err(StartError::Network(
+                "the authorized_devices reload interval can't be zero".into(),
+            ));
+        }
+        // The trusted devices first: a listener that can't start creates
+        // nothing, not even its host key.
         let stats = Arc::new(NetworkStats::default());
         let devices = Devices::open(&config.authorized_devices, Arc::clone(&stats))
             .map(Arc::new)
@@ -102,6 +106,9 @@ impl Network {
                     &e,
                 )
             })?;
+        let host = crate::network::host_key::load_or_create(&config.host_key)
+            .map_err(|e| fail("cannot load the host key", &e))?;
+        let host_key = host.public_key().clone();
         let tls = baud_transport::server_config(Arc::new(host), devices.clone())
             .map_err(|e| fail("cannot set up TLS", &e))?;
         let crypto =
