@@ -233,7 +233,8 @@ Open:
 - **TODO**: capability flags for optional features, or whether `api.list` is
   enough. (#31)
 - **TODO**: whether the result reports the connection's access scope (full,
-  input-only, read-only) so a client can hide what it can't do. (#31)
+  input, read-only, session:<uuid>:…; see [scopes.md](scopes.md)) so a
+  client can hide what it can't do. (#31)
 - **TODO**: whether the server may support several versions at once, and for
   how long after a bump. (#31)
 - **TODO**: the method name. `server.hello` is a placeholder. (#31)

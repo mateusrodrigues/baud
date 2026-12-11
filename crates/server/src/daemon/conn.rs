@@ -16,8 +16,15 @@
 //! The same code serves QUIC connections from the network listener
 //! ([`super::quic`]): [`serve_on`] takes the handshake's reader and writer
 //! and, for the switch to frames, a [`FramesIo`] that says where frames
-//! come from and go to. Every connection carries its [`Authority`], which
-//! [`Conn::request`] checks before dispatching any call.
+//! come from and go to.
+//!
+//! Every connection carries its [`Authority`]. Before any call runs,
+//! [`Conn::request`] looks up the access the method declares
+//! ([`Method::ACCESS`]) and asks the authority for it: a method `baud-proto`
+//! doesn't list is `method_not_found` and a refused one `permission_denied`,
+//! both before the method's code is reached. What the authority grants (a
+//! [`Reach`]) goes along to whatever resolves targets or lists sessions.
+//! Input and ack frames are checked the same way, per frame.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -39,8 +46,8 @@ use std::sync::Mutex;
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
-use crate::model::{BlockId, ClientId, Label};
-use crate::network::Authority;
+use crate::model::{BlockId, ClientId, Label, SessionId};
+use crate::network::{Authority, Reach};
 use crate::pane::{PaneInput, PaneReader};
 
 /// The longest line a client may send, newline excluded.
@@ -328,6 +335,10 @@ enum Out<W> {
 /// A block this connection streams, under its pane handle.
 struct Sub {
     block: BlockId,
+    session: SessionId,
+    /// Whether the client was told that input to this pane is refused;
+    /// it is told once, and later input is dropped quietly.
+    input_refused: bool,
     tap: Arc<Tap>,
     input: PaneInput,
     /// The input offset the next input frame must start at.
@@ -390,10 +401,19 @@ impl<W: Write> Conn<'_, W> {
             );
             return (Err(e), Step::Continue);
         }
-        if let Err(e) = self.authority.check(&req.method) {
+        // Default-deny: a method with no declared access never runs.
+        let Some(method) = methods::find(&req.method) else {
+            let e = ErrorObject::new(
+                ErrorCode::MethodNotFound,
+                format!("no method named {:?}", req.method),
+            );
             return (Err(e), Step::Continue);
-        }
-        (self.dispatch(req), Step::Continue)
+        };
+        let reach = match self.authority.permit(method.access, method.name) {
+            Ok(reach) => reach,
+            Err(e) => return (Err(e), Step::Continue),
+        };
+        (self.dispatch(req, reach), Step::Continue)
     }
 
     fn hello(&mut self, req: &Request) -> (CallResult, Step) {
@@ -439,7 +459,10 @@ impl<W: Write> Conn<'_, W> {
         (Ok(serde_json::to_value(result).expect("serializes")), step)
     }
 
-    fn dispatch(&mut self, req: &Request) -> CallResult {
+    /// Runs a call the connection's authority permitted, within `reach`.
+    /// Calls that need more than reading or input are only permitted with
+    /// [`Reach::All`], so they ignore it.
+    fn dispatch(&mut self, req: &Request, reach: Reach) -> CallResult {
         match req.method.as_str() {
             ApiList::NAME => {
                 req.params::<ApiList>()?;
@@ -456,19 +479,21 @@ impl<W: Write> Conn<'_, W> {
                 })?;
                 to_value(m.describe())
             }
-            proto_block::Subscribe::NAME => self.subscribe(req.params::<proto_block::Subscribe>()?),
+            proto_block::Subscribe::NAME => {
+                self.subscribe(req.params::<proto_block::Subscribe>()?, reach)
+            }
             proto_block::Unsubscribe::NAME => {
                 self.unsubscribe(req.params::<proto_block::Unsubscribe>()?)
             }
             proto_block::Scrollback::NAME => {
-                self.scrollback(req.params::<proto_block::Scrollback>()?)
+                self.scrollback(req.params::<proto_block::Scrollback>()?, reach)
             }
             proto::SessionCreate::NAME => {
                 self.call(Call::SessionCreate(req.params::<proto::SessionCreate>()?))
             }
             proto::SessionList::NAME => {
                 req.params::<proto::SessionList>()?;
-                self.call(Call::SessionList)
+                self.call(Call::SessionList(reach))
             }
             proto::SessionClose::NAME => {
                 self.call(Call::SessionClose(req.params::<proto::SessionClose>()?))
@@ -509,24 +534,30 @@ impl<W: Write> Conn<'_, W> {
         }
     }
 
-    /// Asks the main loop for a running block's pane.
-    fn lookup(&self, target: String) -> Result<PaneAccess, ErrorObject> {
+    /// Asks the main loop for a running block's pane, resolving the target
+    /// within `reach`.
+    fn lookup(&self, target: String, reach: Reach) -> Result<PaneAccess, ErrorObject> {
         let (reply, answer) = mpsc::sync_channel(1);
         self.tx
-            .send(Msg::Lookup { target, reply })
+            .send(Msg::Lookup {
+                target,
+                reach,
+                reply,
+            })
             .map_err(|_| shutting_down())?;
         answer.recv().map_err(|_| shutting_down())?
     }
 
-    fn subscribe(&mut self, p: proto_block::SubscribeParams) -> CallResult {
+    fn subscribe(&mut self, p: proto_block::SubscribeParams, reach: Reach) -> CallResult {
         let outbox = self.outbox(proto_block::Subscribe::NAME)?;
         self.prune_closed();
         let PaneAccess {
             block,
+            session,
             tap,
             input,
             reader,
-        } = self.lookup(p.block)?;
+        } = self.lookup(p.block, reach)?;
         if self.subs.values().any(|s| s.block == block) {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidParams,
@@ -581,6 +612,8 @@ impl<W: Write> Conn<'_, W> {
             pane,
             Sub {
                 block,
+                session,
+                input_refused: false,
                 tap,
                 input,
                 input_offset: 0,
@@ -595,7 +628,7 @@ impl<W: Write> Conn<'_, W> {
         })
     }
 
-    fn scrollback(&self, p: proto_block::ScrollbackParams) -> CallResult {
+    fn scrollback(&self, p: proto_block::ScrollbackParams, reach: Reach) -> CallResult {
         if p.count > proto_block::MAX_SCROLLBACK_READ {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidParams,
@@ -606,7 +639,7 @@ impl<W: Write> Conn<'_, W> {
                 ),
             ));
         }
-        let PaneAccess { block, reader, .. } = self.lookup(p.block)?;
+        let PaneAccess { block, reader, .. } = self.lookup(p.block, reach)?;
         let start = p.start as usize;
         let read = reader
             .scrollback_vt(
@@ -692,6 +725,26 @@ impl<W: Write> Conn<'_, W> {
             }
             return self.unknown_handle(pane);
         };
+        // The scope must allow input, and a per-session grant only to its
+        // session (the subscribe checked reading it, not writing to it).
+        let allowed = match self.authority.permit(methods::INPUT_FRAME_ACCESS, "input") {
+            Ok(Reach::All) => Ok(()),
+            Ok(Reach::Session(id)) if *sub.session.as_uuid().as_bytes() == id.0 => Ok(()),
+            Ok(Reach::Session(_)) => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("this device's session grant doesn't reach pane {pane}"),
+            )),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = allowed {
+            // Dropped, not a protocol error: a viewer that sends a key
+            // stays attached. Told once per pane.
+            let tell = !std::mem::replace(&mut sub.input_refused, true);
+            if tell {
+                let _ = self.send(&Response::error(None, e));
+            }
+            return Step::Continue;
+        }
         if offset != sub.input_offset {
             let expected = sub.input_offset;
             return self.protocol_error(
@@ -719,6 +772,14 @@ impl<W: Write> Conn<'_, W> {
     fn ack(&mut self, pane: PaneHandle, acked: frame::FrameType, seq: u64) -> Step {
         if !self.given_out(pane) {
             return self.unknown_handle(pane);
+        }
+        // Every scope may read, so this passes for any handle the
+        // connection was given; checked all the same, as every call is.
+        if let Err(e) = self
+            .authority
+            .permit(methods::ACK_FRAME_ACCESS, "an ack frame")
+        {
+            return self.protocol_error(e.code, e.message);
         }
         let Out::Frames(outbox) = &self.out else {
             unreachable!("frames are only read after switching")

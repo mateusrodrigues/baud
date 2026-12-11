@@ -25,7 +25,7 @@ use baud_proto::methods::session::SessionCreateResult;
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::listener::BindError;
-use baud_server::network::{NetworkConfig, NetworkStats};
+use baud_server::network::{NetworkConfig, NetworkStats, scopes};
 use baud_server::pty::PtyCommand;
 use baud_transport::client::{Connector, Server as Target};
 use baud_transport::{ALPN, KeySigner, SERVER_NAME, close};
@@ -295,6 +295,9 @@ struct Client {
     replies: Incoming,
     input: Option<quinn::SendStream>,
     next_id: i64,
+    /// Error responses with a `null` id that came while waiting for a
+    /// reply: errors about frames, such as refused input.
+    frame_errors: Vec<Value>,
 }
 
 impl Client {
@@ -328,6 +331,7 @@ impl Client {
             replies,
             input: None,
             next_id: 1,
+            frame_errors: Vec::new(),
         })
     }
 
@@ -347,6 +351,9 @@ impl Client {
                     let v: Value = serde_json::from_str(&text).unwrap();
                     if v["id"] == json!(id) {
                         return Ok(v);
+                    }
+                    if v["id"].is_null() {
+                        self.frame_errors.push(v["error"].clone());
                     }
                 }
                 Some(other) => return Err(format!("{other:?} on the control stream")),
@@ -538,30 +545,344 @@ async fn connection_survives_migration() {
     net.stop();
 }
 
-/// Scopes other than full may only make the handshake and introspection
-/// calls until the scope checker (#55) lands.
+/// The params each method is called with in [`every_method_every_scope`].
+/// Targets are inside the granted session, or name nothing, so whatever
+/// fails for a scope that may make the call fails with something other
+/// than `permission_denied`. A method missing here fails the test.
+fn params_for(method: &str, block: &str, pane: Option<u32>) -> Value {
+    match method {
+        "api.list" | "session.list" => json!({}),
+        "api.describe" => json!({"method": "session.list"}),
+        "server.hello" => json!({
+            "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
+            "client": {"name": "baud-test", "version": "0"}}),
+        "session.create" => json!({"label": "made-by-test"}),
+        "session.close" => json!({"session": "no-such-session"}),
+        "session.new_window" => json!({"session": "no-such-session"}),
+        "session.new_split" => json!({"block": "no-such-block", "direction": "right"}),
+        "session.resize_block" => {
+            json!({"block": "no-such-block", "direction": "right", "delta": 0.1})
+        }
+        "session.close_block" => json!({"block": "no-such-block"}),
+        "block.subscribe" => json!({"block": block}),
+        "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
+        "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
+        other => panic!("no params for {other}: add it to params_for"),
+    }
+}
+
+/// Paired devices of every scope call every method over QUIC, and send an
+/// input frame: what the server refuses is exactly what the scope checker
+/// says, always as `permission_denied` before the method runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn narrow_scopes_get_introspection_only() {
-    let device = key(KeyAlgorithm::P256);
-    let net = Net::start(&[(device.public_key(), "read-only")]);
-    let mut c = Client::connect(&connector(&device), &net.target())
+async fn every_method_every_scope() {
+    let admin = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(admin.public_key(), "full")]);
+    let mut a = Client::connect(&connector(&admin), &net.target())
         .await
         .unwrap();
-    c.ok("api.list", json!({})).await;
-    c.ok("api.describe", json!({"method": "session.list"}))
+    let granted: SessionCreateResult =
+        serde_json::from_value(a.ok("session.create", json!({"label": "granted"})).await).unwrap();
+    let uuid = granted.session.strip_prefix("session:").unwrap();
+
+    let scopes = [
+        "full".to_owned(),
+        "input".to_owned(),
+        "read-only".to_owned(),
+        format!("session:{uuid}:input"),
+        format!("session:{uuid}:read-only"),
+    ];
+    let keys: Vec<_> = scopes.iter().map(|_| key(KeyAlgorithm::P256)).collect();
+    let mut devices = vec![(admin.public_key(), "full")];
+    devices.extend(
+        keys.iter()
+            .zip(&scopes)
+            .map(|(k, s)| (k.public_key(), s.as_str())),
+    );
+    net.set_devices(&devices).await;
+
+    for (scope_text, device) in scopes.iter().zip(&keys) {
+        let scope: baud_auth::Scope = scope_text.parse().unwrap();
+        let mut c = Client::connect(&connector(device), &net.target())
+            .await
+            .unwrap();
+        let mut pane = None;
+        for m in baud_proto::methods::all() {
+            let params = params_for(m.name, &granted.block, pane);
+            let r = c.call(m.name, params).await.unwrap();
+            let denied = r["error"]["code"] == json!(ErrorCode::PermissionDenied.code());
+            let allowed = scopes::decide(scope, m.access).is_some();
+            assert_eq!(!denied, allowed, "{scope_text} {}: {r}", m.name);
+            if m.name == "server.hello" {
+                // A second hello is refused for being second, not for scope.
+                assert_eq!(r["error"]["code"], json!(ErrorCode::InvalidRequest.code()));
+            }
+            if m.name == "block.subscribe" {
+                pane = Some(r["result"]["pane"].as_u64().unwrap() as u32);
+            }
+        }
+        // Unsubscribed by now; subscribe again and type.
+        let sub: SubscribeResult = serde_json::from_value(
+            c.ok("block.subscribe", json!({"block": granted.block}))
+                .await,
+        )
+        .unwrap();
+        let pane = PaneHandle::new(sub.pane).unwrap();
+        c.send_input(&Frame::Input {
+            pane,
+            offset: 0,
+            data: b"x".to_vec(),
+        })
         .await;
-    for (method, params) in [
-        ("session.list", json!({})),
-        ("session.create", json!({})),
-        ("block.subscribe", json!({"block": "nope"})),
-    ] {
-        let e = c.err(method, params).await;
-        assert_eq!(
-            e["code"],
-            json!(ErrorCode::PermissionDenied.code()),
-            "{method}: {e}"
-        );
+        let may_type = scopes::decide(scope, baud_proto::methods::INPUT_FRAME_ACCESS).is_some();
+        if may_type {
+            // Allowed input brings no error; a call after it still works.
+            c.ok("session.list", json!({})).await;
+            assert!(
+                c.frame_errors.is_empty(),
+                "{scope_text}: {:?}",
+                c.frame_errors
+            );
+        } else {
+            let start = Instant::now();
+            while c.frame_errors.is_empty() {
+                assert!(start.elapsed() < TIMEOUT, "{scope_text}: input not refused");
+                c.ok("api.list", json!({})).await;
+            }
+            assert_eq!(
+                c.frame_errors[0]["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "{scope_text}"
+            );
+        }
+        // The connection stays open either way.
+        c.ok("session.list", json!({})).await;
+        c.conn.close(0u32.into(), b"");
     }
+    net.stop();
+}
+
+/// The output a pane stream carries until `want` shows up in it.
+async fn read_until(
+    stream: &mut Incoming,
+    client: &mut Client,
+    pane: PaneHandle,
+    want: &str,
+) -> String {
+    let mut output = Vec::new();
+    while !String::from_utf8_lossy(&output).contains(want) {
+        match stream.frame().await.unwrap() {
+            Some(Frame::Snapshot {
+                offset, more, data, ..
+            }) => {
+                output.extend_from_slice(&data);
+                if !more {
+                    client
+                        .send_input(&Frame::Ack {
+                            pane,
+                            acked: FrameType::Snapshot,
+                            seq: offset,
+                        })
+                        .await;
+                }
+            }
+            Some(Frame::Output { offset, data, .. }) => {
+                output.extend_from_slice(&data);
+                client
+                    .send_input(&Frame::Ack {
+                        pane,
+                        acked: FrameType::Output,
+                        seq: offset,
+                    })
+                    .await;
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+/// A per-session grant reaches its own session and nothing else: other
+/// sessions don't show in `session.list`, and no form of target (full ID,
+/// label, position, ID suffix) reaches a block outside it, for
+/// subscribing or reading scrollback. Every refusal is the same
+/// `permission_denied`, whether the target exists elsewhere or not. A
+/// `read-only` grant can't type into its session; an `input` grant can.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_grant_stays_in_its_session() {
+    let admin = key(KeyAlgorithm::Ed25519);
+    let viewer = key(KeyAlgorithm::P256);
+    let typist = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(admin.public_key(), "full")]);
+    let mut a = Client::connect(&connector(&admin), &net.target())
+        .await
+        .unwrap();
+    let mine: SessionCreateResult =
+        serde_json::from_value(a.ok("session.create", json!({"label": "mine"})).await).unwrap();
+    let other: SessionCreateResult =
+        serde_json::from_value(a.ok("session.create", json!({"label": "other"})).await).unwrap();
+    // A labelled block in the other session, and a second window there.
+    let secret = a
+        .ok(
+            "session.new_split",
+            json!({"block": other.block, "direction": "right", "label": "secret"}),
+        )
+        .await["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.ok("session.new_window", json!({"session": other.session}))
+        .await;
+    let uuid = mine.session.strip_prefix("session:").unwrap();
+    net.set_devices(&[
+        (admin.public_key(), "full"),
+        (viewer.public_key(), &format!("session:{uuid}:read-only")),
+        (typist.public_key(), &format!("session:{uuid}:input")),
+    ])
+    .await;
+
+    for device in [&viewer, &typist] {
+        let mut c = Client::connect(&connector(device), &net.target())
+            .await
+            .unwrap();
+        // Listing shows the granted session only.
+        let list = c.ok("session.list", json!({})).await;
+        let sessions = list["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{list}");
+        assert_eq!(sessions[0]["id"], json!(mine.session));
+        let text = list.to_string();
+        for hidden in [&other.session, &other.block, &secret, &other.window] {
+            assert!(!text.contains(hidden.as_str()), "{hidden} in {text}");
+        }
+        assert!(
+            !text.contains("secret") && !text.contains("\"other\""),
+            "{text}"
+        );
+
+        // Every way of naming a block outside the grant is refused alike.
+        let bare = secret.strip_prefix("block:").unwrap();
+        let suffix = &bare[bare.len() - 12..];
+        let outside = [
+            secret.clone(),
+            bare.to_owned(),
+            "secret".to_owned(),
+            other.block.clone(),
+            "2".to_owned(),
+            "3".to_owned(),
+            suffix.to_owned(),
+            // Names nothing at all: refused the same way.
+            "block:0193a000-0000-7000-8000-000000000000".to_owned(),
+            "nothing".to_owned(),
+        ];
+        for target in &outside {
+            for (method, params) in [
+                ("block.subscribe", json!({"block": target})),
+                (
+                    "block.scrollback",
+                    json!({"block": target, "start": 0, "count": 10}),
+                ),
+            ] {
+                let e = c.err(method, params).await;
+                assert_eq!(
+                    e["code"],
+                    json!(ErrorCode::PermissionDenied.code()),
+                    "{method} {target}: {e}"
+                );
+                assert_eq!(
+                    e["message"],
+                    json!(format!(
+                        "{target:?} names no block this device's session grant reaches"
+                    )),
+                    "{method} {target}"
+                );
+            }
+        }
+        // Session lifecycle is never in a session grant, not even for its
+        // own session.
+        for (method, params) in [
+            ("session.close", json!({"session": mine.session})),
+            ("session.close_block", json!({"block": mine.block})),
+            ("session.new_window", json!({"session": mine.session})),
+            (
+                "session.new_split",
+                json!({"block": mine.block, "direction": "down"}),
+            ),
+            ("session.create", json!({})),
+        ] {
+            let e = c.err(method, params).await;
+            assert_eq!(
+                e["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "{method}: {e}"
+            );
+        }
+        // Inside the grant, every form of target works: ID, label-free
+        // position, suffix.
+        let bare = mine.block.strip_prefix("block:").unwrap();
+        for target in [mine.block.as_str(), bare, "1", &bare[bare.len() - 12..]] {
+            c.ok(
+                "block.scrollback",
+                json!({"block": target, "start": 0, "count": 1}),
+            )
+            .await;
+        }
+        c.conn.close(0u32.into(), b"");
+    }
+
+    // Input: the viewer's is refused and never reaches the program; the
+    // typist's does. Both watch the same block.
+    let mut v = Client::connect(&connector(&viewer), &net.target())
+        .await
+        .unwrap();
+    let mut t = Client::connect(&connector(&typist), &net.target())
+        .await
+        .unwrap();
+    let vsub: SubscribeResult =
+        serde_json::from_value(v.ok("block.subscribe", json!({"block": "1"})).await).unwrap();
+    let vpane = PaneHandle::new(vsub.pane).unwrap();
+    let mut vstream = Incoming::new(
+        timeout(TIMEOUT, v.conn.accept_uni())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    v.send_input(&Frame::Input {
+        pane: vpane,
+        offset: 0,
+        data: b"from-viewer\n".to_vec(),
+    })
+    .await;
+    let start = Instant::now();
+    while v.frame_errors.is_empty() {
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "the viewer's input wasn't refused"
+        );
+        v.ok("api.list", json!({})).await;
+    }
+    assert_eq!(
+        v.frame_errors[0]["code"],
+        json!(ErrorCode::PermissionDenied.code())
+    );
+
+    let tsub: SubscribeResult =
+        serde_json::from_value(t.ok("block.subscribe", json!({"block": mine.block})).await)
+            .unwrap();
+    let tpane = PaneHandle::new(tsub.pane).unwrap();
+    t.send_input(&Frame::Input {
+        pane: tpane,
+        offset: 0,
+        data: b"from-typist\n".to_vec(),
+    })
+    .await;
+    let seen = read_until(&mut vstream, &mut v, vpane, "from-typist").await;
+    assert!(!seen.contains("from-viewer"), "{seen:?}");
+    // The viewer is still attached and may read.
+    v.ok(
+        "block.scrollback",
+        json!({"block": mine.block, "start": 0, "count": 1}),
+    )
+    .await;
     net.stop();
 }
 
@@ -993,7 +1314,8 @@ async fn reload_closes_revoked_and_rescoped_connections() {
     let mut cb = Client::connect(&connector(&b), &net.target())
         .await
         .unwrap();
-    let e = cb.err("session.list", json!({})).await;
+    cb.ok("session.list", json!({})).await;
+    let e = cb.err("session.create", json!({})).await;
     assert_eq!(e["code"], json!(ErrorCode::PermissionDenied.code()));
 
     // An unreadable file trusts nobody, and closes everyone.

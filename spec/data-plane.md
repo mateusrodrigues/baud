@@ -95,6 +95,14 @@ The server writes input frames to the pane's program in order. If the
 program has stopped reading and its input queue is full, the server drops the
 frame.
 
+Input frames need a scope that may send input to the pane's session
+([control-plane.md](control-plane.md#access-scopes)): `read-only` and
+`session:<uuid>:read-only` may subscribe and ack, but not type. The server
+drops a refused input frame without writing any of it, and the first time
+on each pane handle answers with a `permission_denied` error response
+(`null` id) on the control plane. The connection stays open and the
+subscription keeps streaming, so a viewer that sends a key stays attached.
+
 ### Snapshot-on-lag
 
 The server never lets a client hold up a pane. When a client falls too far
