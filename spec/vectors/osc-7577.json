@@ -1,0 +1,381 @@
+{
+  "description": "OSC 7577 (program resume, rev 0.5) conformance vectors. Format and rules: spec/osc-7577.md.",
+  "token": "dummy-token-replace-me",
+  "clock": 1795543200,
+  "cases": [
+    {
+      "id": "V1",
+      "steps": [
+        {
+          "body": "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+          "result": "accepted"
+        }
+      ],
+      "expect": {
+        "records": {
+          "74877": {
+            "argv": ["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"],
+            "cwd": "/home/user",
+            "cwd_source": "process"
+          }
+        }
+      }
+    },
+    {
+      "id": "V2",
+      "steps": [
+        {
+          "body": "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+          "result": "accepted",
+          "expect": { "len": 1 }
+        },
+        {
+          "body": "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
+          "result": "accepted"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "V3",
+      "steps": [
+        {
+          "body": "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
+          "result": "accepted"
+        }
+      ],
+      "expect": {
+        "records": {
+          "74877": { "argv": ["lazygit"], "cwd": "/home/user/src/project", "cwd_source": "report" }
+        }
+      }
+    },
+    {
+      "id": "V4",
+      "note": "Stored as reported. Whether it is trusted (it is not: wrapped, unless a rule names resume-wrap) is the resume engine's decision (#71).",
+      "steps": [
+        {
+          "body": "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65",
+          "result": "accepted"
+        }
+      ],
+      "expect": {
+        "records": {
+          "90412": { "argv": ["resume-wrap", "ssh", "devbox"], "cwd": "/home/user", "cwd_source": "process" }
+        }
+      }
+    },
+    {
+      "id": "R1",
+      "steps": [
+        {
+          "body": "pid=74877:time={T}:argv=bnZpbQ==:mac=0000000000000000000000000000000000000000000000000000000000000000",
+          "result": "ignored",
+          "reason": "bad_mac"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R2",
+      "steps": [{ "body": "pid=74877:time={T}:argv=bnZpbQ==", "result": "ignored", "reason": "no_mac" }],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R3",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "front", "result": "ignored", "reason": "no_mac" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R4",
+      "steps": [
+        {
+          "body": "pid=74877:time=1000000000:argv=bnZpbQ==",
+          "mac": "sign",
+          "result": "ignored",
+          "reason": "outside_window"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R5",
+      "steps": [{ "body": "pid=74877:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "no_time" }],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R6",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=Li9ydW4uc2g=", "mac": "sign", "result": "rejected", "reason": "bad_program" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R7",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        {
+          "body": "pid=74877:time={T}:argv=bnZpbQ==:clear=1",
+          "mac": "sign",
+          "result": "rejected",
+          "reason": "argv_and_clear"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R8",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        {
+          "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=cHJvamVjdA==",
+          "mac": "sign",
+          "result": "rejected",
+          "reason": "relative_cwd"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R9",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        {
+          "body": "pid=74877:time={T}:argv=bnZpbQ==:need=later",
+          "mac": "sign",
+          "result": "rejected",
+          "reason": "unknown_need"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R10",
+      "steps": [
+        {
+          "body": "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9DBB99BFB856749A87563839D7CE9062818D78CF25909DB93F309E0CD3B1909B",
+          "result": "ignored",
+          "reason": "no_mac"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R11",
+      "steps": [
+        { "body": "pid=74877:time={T-61}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "outside_window" },
+        { "body": "pid=74877:time={T+61}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "outside_window" },
+        { "body": "pid=74877:time={T-60}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" }
+      ],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "R12",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T-1}:clear=1", "mac": "sign", "result": "ignored", "reason": "replayed" }
+      ],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "R13",
+      "steps": [
+        {
+          "body": "pid=74877:time=99999999999999999999999:argv=bnZpbQ==",
+          "mac": "sign",
+          "result": "ignored",
+          "reason": "bad_time"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R14",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        {
+          "body": "pid=99999999999999999999:time={T}:argv=bnZpbQ==",
+          "mac": "sign",
+          "result": "rejected",
+          "reason": "bad_pid"
+        }
+      ],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "R15",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "rejected", "reason": "repeated_key" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=", "mac": "sign", "result": "rejected", "reason": "bad_program", "expect": { "records": {} } },
+        { "body": "pid=74877:time={T}:argv=,bnZpbQ==", "mac": "sign", "result": "rejected", "reason": "bad_program" },
+        { "body": "pid=74877:time={T}:argv=LWZvbw==", "mac": "sign", "result": "rejected", "reason": "bad_program" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R16",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ,LVM=", "mac": "sign", "result": "accepted", "expect": { "records": { "74877": { "argv": ["nvim", "-S"] } } } },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ=", "mac": "sign", "result": "rejected", "reason": "bad_text" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R17",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==,/w==", "mac": "sign", "result": "rejected", "reason": "bad_text" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==,YQpi", "mac": "sign", "result": "rejected", "reason": "bad_text" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQo=", "mac": "sign", "result": "rejected", "reason": "bad_text" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R18",
+      "steps": [{ "body": "pid=74877:time={T}:argv=bnZpbQ==:color=red", "mac": "sign", "result": "accepted" }],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "R19",
+      "steps": [{ "body": "?", "result": "ignored", "reason": "query" }],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R20",
+      "note": "The other half, a report cut off by the pane's exit before its terminator, never reaches the parser: the OSC tap only reports terminated sequences, and the server drops one cut short by another escape sequence (crates/server/tests/resume.rs).",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bGF6eWdpdA==", "mac": "sign", "pad_to": 8193, "result": "ignored", "reason": "too_long" }
+      ],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "R21",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "owner": "other_pty", "result": "rejected", "reason": "no_owner" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "owner": "other_uid", "result": "rejected", "reason": "no_owner" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "owner": "dead", "result": "rejected", "reason": "no_owner" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "R22",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "event": "owner_exit", "pid": 74877 }
+      ],
+      "expect": { "records": {} }
+    },
+    { "id": "R23", "runs_in": "not yet: the resume journal and owner-exit tracking (#71, #72)" },
+    {
+      "id": "R24",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=90412:time={T}:argv=bGF6eWdpdA==", "mac": "sign", "result": "accepted" },
+        { "event": "close" }
+      ],
+      "expect": { "records": {} }
+    },
+    { "id": "R25", "runs_in": "not yet: the resume journal (#71, #72)" },
+    { "id": "R26", "runs_in": "not yet: the resume engine (#71)" },
+    { "id": "R27", "runs_in": "crates/server/tests/resume.rs (no token as root; ignoring every report without a token); resuming nothing is #71" },
+    { "id": "R28", "runs_in": "not yet: the resume journal (#72)" },
+    { "id": "R29", "runs_in": "not yet: the resume engine (#71)" },
+    { "id": "R30", "runs_in": "not yet: the resume engine (#71)" },
+    { "id": "R31", "runs_in": "not yet: the resume engine (#71); the parser keeps such elements as literal text (B5)" },
+    { "id": "R32", "runs_in": "crates/server/tests/resume.rs" },
+    { "id": "R33", "runs_in": "partly: tokens and records redact themselves in Debug output (crates/osc unit tests); snapshot, journal and wire checks come with #71 and #72" },
+    {
+      "id": "B1",
+      "note": "256 argv elements are accepted; 257 are rejected.",
+      "steps": [
+        { "body": ["pid=74877:time={T}:argv=bnZpbQ==", { "repeat": [",YQ==", 255] }], "mac": "sign", "result": "accepted", "expect": { "len": 1 } },
+        { "body": ["pid=74877:time={T}:argv=bnZpbQ==", { "repeat": [",YQ==", 256] }], "mac": "sign", "result": "rejected", "reason": "too_many_args" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B2",
+      "note": "A sequence of exactly 8192 bytes is accepted.",
+      "steps": [{ "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "pad_to": 8192, "result": "accepted" }],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "B3",
+      "note": "A MAC made with another token, and V1 with one bit flipped in its body, are ignored.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "other_token", "result": "ignored", "reason": "bad_mac" },
+        {
+          "body": "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlu:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+          "result": "ignored",
+          "reason": "bad_mac"
+        }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B4",
+      "note": "need may list keys Baud implements; an absolute program path is accepted; clear without a record changes nothing.",
+      "steps": [
+        { "body": "pid=74877:time={T}:clear=1", "mac": "sign", "result": "accepted", "expect": { "records": {} } },
+        {
+          "body": "pid=74877:time={T}:argv=L3Vzci9iaW4vbnZpbQ==:cwd=L3RtcA:need=cwd,argv",
+          "mac": "sign",
+          "result": "accepted"
+        }
+      ],
+      "expect": { "records": { "74877": { "argv": ["/usr/bin/nvim"], "cwd": "/tmp", "cwd_source": "report" } } }
+    },
+    {
+      "id": "B5",
+      "note": "Shell syntax in an element is kept literally ($(touch /tmp/pwned)).",
+      "steps": [{ "body": "pid=74877:time={T}:argv=ZWNobw==,JCh0b3VjaCAvdG1wL3B3bmVkKQ==", "mac": "sign", "result": "accepted" }],
+      "expect": { "records": { "74877": { "argv": ["echo", "$(touch /tmp/pwned)"] } } }
+    },
+    {
+      "id": "B6",
+      "note": "A rejected report removes only its own owner's record; one with no usable pid removes nothing.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=90412:time={T}:argv=bGF6eWdpdA==", "mac": "sign", "result": "accepted" },
+        { "body": "time={T}:argv=bnZpbQ==", "mac": "sign", "result": "rejected", "reason": "no_pid", "expect": { "len": 2 } },
+        { "body": "pid=90412:time={T}:argv=bnZpbQ==:junk", "mac": "sign", "result": "rejected", "reason": "malformed" },
+        { "body": "pid=90412:time={T}:argv=bnZpbQ==:mac=00", "mac": "sign", "result": "rejected", "reason": "malformed" }
+      ],
+      "expect": { "records": { "74877": { "argv": ["nvim"] } } }
+    },
+    {
+      "id": "B7",
+      "note": "A replayed rejection removes nothing: the replay check comes before the strict parse.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T-1}:argv=Li9ydW4uc2g=", "mac": "sign", "result": "ignored", "reason": "replayed" },
+        { "body": "pid=74877:time={T}:argv=bGF6eWdpdA==", "mac": "sign", "result": "accepted" }
+      ],
+      "expect": { "records": { "74877": { "argv": ["lazygit"] } } }
+    },
+    {
+      "id": "B8",
+      "note": "time is exactly one [1-9][0-9]*: a repeat, a leading zero or a sign is ignored.",
+      "steps": [
+        { "body": "pid=74877:time={T}:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "bad_time" },
+        { "body": "pid=74877:time=0{T}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "bad_time" },
+        { "body": "pid=74877:time=+{T}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "bad_time" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B9",
+      "note": "Pairs are exactly key=value: whitespace is malformed (unlike OSC 7501), and an unknown key of any length is ignored.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:averyveryverylongunknownkey=1", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bGF6eWdpdA==: color=red", "mac": "sign", "result": "rejected", "reason": "malformed" }
+      ],
+      "expect": { "records": {} }
+    }
+  ]
+}
