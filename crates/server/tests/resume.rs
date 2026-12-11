@@ -148,14 +148,12 @@ fn resume_reports_become_events() {
         r"printf '\033]7577;pid=%s:time=%s:argv=bnZpbQ==:mac=%064d\007' $$ $(date +%s) 0;",
         r#"b="pid=$$:time=$(date +%s):clear=1"; m=$(printf "%s:%s" "$b" "$OSC7577_TOKEN" | sha256sum | cut -d" " -f1);"#,
         r#"printf '\033]7577;%s:mac=%s\033[m' "$b" "$m";"#,
-        // lazygit, from a child process on the same PTY. It stays alive
-        // until its report has been checked: a dead owner can't hold a
-        // record.
-        r#"sh -c "$R; sleep 1" r argv=bGF6eWdpdA==;"#,
         // The shell clears its own record.
         r#"set -- clear=1; eval "$R";"#,
-        r"printf '\033]2;end\007';",
-        "read line",
+        // Last, lazygit from a child process on the same PTY. It prints the
+        // end marker and stays alive until the server stops, so its report
+        // is checked while it lives: a dead owner can't hold a record.
+        r#"sh -c "$R; printf '\033]2;end\007'; read line" r argv=bGF6eWdpdA==;"#,
     ]
     .concat();
     let block = server.run(&script);
@@ -194,10 +192,10 @@ fn resume_reports_become_events() {
             .collect();
         assert_eq!(
             summary,
-            [vec![(true, true)], vec![(false, true)], vec![(true, false)]],
+            [vec![(true, true)], vec![(true, false)], vec![(false, true)]],
             "{seen:?}"
         );
-        assert_eq!(seen[0][0].owner, seen[2][0].owner);
+        assert_eq!(seen[0][0].owner, seen[1][0].owner);
     } else {
         assert!(seen.is_empty(), "{seen:?}");
     }

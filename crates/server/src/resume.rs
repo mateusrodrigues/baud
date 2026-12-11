@@ -205,6 +205,9 @@ mod procfs {
 
     /// What `/proc/<pid>/stat` says.
     struct Stat {
+        /// Exited: a zombie (`Z`) or dead (`X`, `x`). Such a process still
+        /// has its stat and status files until it is reaped.
+        gone: bool,
         ppid: i32,
         session: i32,
         tty: u64,
@@ -215,7 +218,7 @@ mod procfs {
         if pid <= 0 {
             return None;
         }
-        let stat = stat(pid)?;
+        let stat = stat(pid).filter(|s| !s.gone)?;
         let uid = uid(pid)?;
         let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
         let owner = Owner {
@@ -232,8 +235,10 @@ mod procfs {
             });
             at = s.ppid;
         }
-        // The same process from start to end, not a new one with its pid.
-        if self::stat(pid)?.start_time != stat.start_time {
+        // The same live process from start to end, not a new one with its
+        // pid, and it didn't exit while it was read.
+        let end = self::stat(pid)?;
+        if end.gone || end.start_time != stat.start_time {
             return None;
         }
         Some(Process {
@@ -263,10 +268,12 @@ mod procfs {
         let rest = &s[s.rfind(')')? + 1..];
         let f: Vec<&str> = rest.split_ascii_whitespace().collect();
         Some(Stat {
+            gone: matches!(*f.first()?, "Z" | "X" | "x"),
             ppid: f.get(1)?.parse().ok()?,
             session: f.get(3)?.parse().ok()?,
-            // A signed int in the kernel's format; negative means none.
-            tty: f.get(4)?.parse::<i64>().ok()?.try_into().unwrap_or(0),
+            // Printed as a signed 32-bit int (`new_encode_dev`), so a high
+            // minor number reads negative; 0 means none.
+            tty: u64::from(f.get(4)?.parse::<i32>().ok()?.cast_unsigned()),
             start_time: f.get(19)?.parse().ok()?,
         })
     }
@@ -353,6 +360,32 @@ mod tests {
         assert!(!me.ancestors.is_empty());
         assert_eq!(lookup(0), None);
         assert_eq!(lookup(-1), None);
+    }
+
+    /// An exited child that hasn't been reaped still has its procfs files;
+    /// it is not a live owner.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_zombie_is_not_an_owner() {
+        use std::time::{Duration, Instant};
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let zombie = loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat
+                .rfind(')')
+                .and_then(|i| stat[i + 1..].split_ascii_whitespace().next())
+                .map(str::to_owned);
+            if state.as_deref() == Some("Z") || Instant::now() > deadline {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(zombie.as_deref(), Some("Z"), "the child never exited");
+        assert_eq!(lookup(pid), None);
+        child.wait().unwrap();
     }
 
     #[test]
