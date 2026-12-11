@@ -100,15 +100,20 @@ fn create(path: &Path) -> io::Result<SigningKey> {
     let name = path
         .file_name()
         .ok_or_else(|| invalid(path, "not a file path"))?;
+    // A random suffix: a stale file left by a crash (a container restarts
+    // with the same PID) or a concurrent call can't collide with this one.
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
     let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    tmp_name.push(format!(".tmp.{:016x}", u64::from_le_bytes(suffix)));
     let tmp = dir.join(tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    // From here the temporary file is this call's to remove.
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
         // A link never replaces a key another start put there meanwhile.
