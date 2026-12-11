@@ -77,9 +77,12 @@ Push relay and distro packaging live in separate repos.
   table's changes as `StatusChanged` events. Spec and vectors in
   `spec/osc-7501.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
-  far the key and scope types and the authorized_devices parser, with a
-  cargo-fuzz target in `crates/auth/fuzz` (its own workspace, nightly; see
-  its README).
+  far the key and scope types, the authorized_devices parser
+  (`authorized_devices`), the opt-in `~/.ssh/authorized_keys` parser
+  (`authorized_keys`, read-only unless config says full), the checked file
+  reader for it (`ssh_file`: sshd-style owner and mode checks, never as
+  root) and the merge of the two files (`trust`), with cargo-fuzz targets
+  in `crates/auth/fuzz` (its own workspace, nightly; see its README).
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
