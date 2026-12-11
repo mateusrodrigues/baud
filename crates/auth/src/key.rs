@@ -40,11 +40,14 @@ pub enum KeyAlgorithm {
 
 /// A device's public key.
 ///
-/// Every `PublicKey` that comes out of a parser ([`PublicKey::from_openssh`],
-/// [`PublicKey::from_spki_der`], the authorized_devices parser) or from a
-/// [`SigningKey`](crate::SigningKey) is a valid key of its type. The
-/// variants are public, so code that builds one by hand can make a P-256
-/// value that is not a curve point; [`PublicKey::verify`] refuses those.
+/// Every P-256 `PublicKey` that comes out of a parser
+/// ([`PublicKey::from_openssh`], [`PublicKey::from_spki_der`], the
+/// authorized_devices parser) or from a [`SigningKey`](crate::SigningKey) is
+/// a point on the curve. Parsed Ed25519 keys are 32 bytes taken as they are,
+/// not checked to be a valid point. The variants are public, so code that
+/// builds one by hand can make an invalid key of either type. Don't rely on
+/// parsing to validate an Ed25519 key: [`PublicKey::verify`] refuses invalid
+/// keys of both types.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PublicKey {
     /// A 32-byte Ed25519 public key.
