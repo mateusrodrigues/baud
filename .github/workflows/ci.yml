@@ -54,10 +54,11 @@ jobs:
         #
         # Dependency edges come from the crates' manifests: baud-server
         # depends on baud-vt, baud-proto, baud-osc, baud-auth and
-        # baud-transport (which depends on baud-auth), so `server` matches
-        # those crates' directories too, and the ghostty jobs (which also
-        # build baud-server's ghostty feature) match crates/server/,
-        # crates/proto/, crates/osc/, crates/auth/ and crates/transport/.
+        # baud-transport (which depends on baud-auth and baud-proto), so
+        # `server` matches those crates' directories too, and the ghostty
+        # jobs (which also build baud-server's ghostty feature) match
+        # crates/server/, crates/proto/, crates/osc/, crates/auth/ and
+        # crates/transport/.
         # baud-cli depends on baud-proto, and its tests on baud-server, all
         # inside `server`'s pattern. baud-netsim's server_gate example runs
         # baud-server (and so everything it depends on), so `netsim`

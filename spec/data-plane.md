@@ -435,6 +435,12 @@ and resumes from no further back than 64 KiB: that is the backlog cap of a
 new subscription ([rule 4](#4-cap-the-backlog-then-snapshot)), so a longer
 replay would be dropped for a snapshot at once. A client further behind gets
 a snapshot, which on a slow link also shows the current screen sooner.
+On QUIC a reconnecting client can send its handshake and these
+subscribes as 0-RTT early data, before the TLS handshake completes, so the
+output since `k` starts coming back one round trip sooner. That resync
+request is the only thing early data may carry
+([protocol.md](protocol.md#quic)).
+
 An offset only means something for one run of the block's program: a
 client resumes only from an offset it got from this server since that
 program started. How a client tells runs apart (after a server restart, or

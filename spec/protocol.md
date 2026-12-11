@@ -65,9 +65,27 @@ and on loopback unless given an address.
   required. The client sends no SNI.
 - **Resumption**: a resumed session skips both sides' key checks, so the
   server looks the key restored from the ticket up again on every connection
-  before reading any stream, and a client builds a new TLS config (and
-  session cache) whenever the keys it pins for a server change.
-- **0-RTT**: off; #61 allows it for resync requests only.
+  before reading any stream (as soon as the ClientHello is in), and a client
+  builds a new TLS config (and session cache) whenever the keys it pins for
+  a server change. A refused resumed session is closed once its handshake is
+  over, with close code 1; nothing it sent is read.
+- **0-RTT**: a resumed connection may send one thing as early data: a
+  **resync request** on the control stream, which is exactly the handshake
+  line (`server.hello` with `"framing": "frames"`, a JSON object with nothing
+  before it), then 1 to 16 control frames, each a `block.subscribe` request
+  (with an id) whose params carry `resume` and optionally `scrollback`,
+  nothing else; 16 KiB at most. See
+  [data-plane.md](data-plane.md#resuming). Early data is replayable, so
+  until the handshake has completed successfully the server acts on that
+  request and nothing else: the rest of the control stream waits, and the
+  input stream isn't accepted. If the handshake fails, what waited is
+  dropped unread. Once it has succeeded, what waited is handled as if it had
+  come after: the server can't tell early bytes from later ones then, and
+  doesn't need to, since a replayed flight never completes a handshake.
+  Clients send nothing but the resync request early. A replayed resync is
+  harmless: `server.hello` and `block.subscribe` only add state to their
+  connection, which a replay never completes, and change no pane, session
+  or size; besides, the server hands each ticket out once for early data.
 - **Streams**: the client opens one bidirectional stream, the control
   stream: the handshake as a line each way, then control frames both ways
   (or lines, if the client didn't ask for frames). The client sends input

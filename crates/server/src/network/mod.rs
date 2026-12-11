@@ -144,17 +144,25 @@ impl Authority {
 /// What the network listener has done, for logs and tests.
 #[derive(Debug, Default)]
 pub struct NetworkStats {
-    /// Handshakes that completed (the key was then re-checked).
+    /// Handshakes that completed.
     pub handshakes: AtomicU64,
-    /// Handshakes that failed, a refused key included.
+    /// Handshakes that failed, a refused key included (but not one the
+    /// server itself ended, as the re-check does).
     pub failed_handshakes: AtomicU64,
     /// Keys the TLS verifier refused (included in `failed_handshakes`).
     pub refused_by_verifier: AtomicU64,
-    /// Completed handshakes whose key the re-check refused: a resumed
-    /// session of a device no longer authorized.
+    /// Connections whose key the re-check refused: a resumed session of a
+    /// device no longer authorized, refused on its ClientHello.
     pub refused_by_recheck: AtomicU64,
     /// Connections handed to the control plane.
     pub served: AtomicU64,
+    /// Connections whose resync request (QUIC 0-RTT) was acted on before
+    /// their handshake had completed.
+    pub early_resyncs: AtomicU64,
+    /// Connections that sent something other than a resync request before
+    /// their handshake had completed. It waited for the handshake, and was
+    /// thrown away if the handshake failed.
+    pub early_held: AtomicU64,
     /// Times authorized_devices was loaded after the start.
     pub reloads: AtomicU64,
     /// Open connections closed because their device was revoked or its

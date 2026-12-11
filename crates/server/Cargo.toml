@@ -45,7 +45,7 @@ baud-auth = { path = "../auth" }
 baud-transport = { path = "../transport" }
 getrandom = "0.4.3"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
@@ -54,4 +54,4 @@ zeroize = "1.9.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "time"] }
