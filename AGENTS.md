@@ -53,8 +53,13 @@ Push relay and distro packaging live in separate repos.
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
-  through it). The `baud-server` binary (`src/main.rs`) starts it and stops
-  on SIGTERM or SIGINT. Feature `ghostty` switches it to libghostty-vt.
+  through it), and the QUIC network listener (off unless enabled; its
+  config, the authorized_devices table it reloads, the host key and each
+  connection's `Authority` are in `network`, the listener itself in
+  `daemon::quic`, which bridges QUIC streams into the same connection
+  code). The `baud-server` binary (`src/main.rs`) starts it and stops on
+  SIGTERM or SIGINT (`--quic` turns the listener on). Feature `ghostty`
+  switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window
@@ -83,6 +88,12 @@ Push relay and distro packaging live in separate repos.
   reader for it (`ssh_file`: sshd-style owner and mode checks, never as
   root) and the merge of the two files (`trust`), with cargo-fuzz targets
   in `crates/auth/fuzz` (its own workspace, nightly; see its README).
+- `crates/transport` (`baud-transport`): the network transport shared by
+  server and clients: mutual TLS 1.3 with RFC 7250 raw public keys on
+  aws-lc-rs, the pinning verifiers (Ed25519 and P-256 only), the rustls
+  configs (ALPN `baud/1`, no SNI, no early data yet), the signer adapter
+  for `baud-auth` keys, QUIC close codes, and the client `Connector` that
+  rebuilds its config whenever a server's pins change.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
@@ -156,7 +167,8 @@ CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
 `cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
-on `crates/vt/**`, `crates/server/**`, `crates/proto/**` and `crates/osc/**`), `xtask` (clippy and tests for
+on `crates/vt/**`, `crates/server/**`, `crates/proto/**`, `crates/osc/**`,
+`crates/auth/**` and `crates/transport/**`), `xtask` (clippy and tests for
 xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
 10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
@@ -165,7 +177,8 @@ four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
 with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
-runs on server, proto, osc and vt changes, for the real server's sync gate.
+runs on server, proto, osc, auth, transport and vt changes, for the real
+server's sync gate.
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
