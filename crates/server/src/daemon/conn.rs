@@ -12,6 +12,12 @@
 //! `api.describe` itself, handles subscriptions, scrollback reads, input
 //! and acks with the help of the main loop (which only finds the pane), and
 //! sends every other call to the main loop.
+//!
+//! The same code serves QUIC connections from the network listener
+//! ([`super::quic`]): [`serve_on`] takes the handshake's reader and writer
+//! and, for the switch to frames, a [`FramesIo`] that says where frames
+//! come from and go to. Every connection carries its [`Authority`], which
+//! [`Conn::request`] checks before dispatching any call.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -28,11 +34,13 @@ use baud_proto::methods::{
 };
 use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
+use std::sync::Mutex;
 
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
 use crate::model::{BlockId, ClientId, Label};
+use crate::network::Authority;
 use crate::pane::{PaneInput, PaneReader};
 
 /// The longest line a client may send, newline excluded.
@@ -46,20 +54,112 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// whether the connection is closing.
 const WRITE_POLL: Duration = Duration::from_millis(100);
 
-/// Serves the connection until the client closes it, sends something the
-/// server can't recover from, or the server shuts it down.
+/// Serves a local socket connection until the client closes it, sends
+/// something the server can't recover from, or the server shuts it down.
+/// Peer credentials already matched the server's user, so it has
+/// [`Authority::Local`].
 pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>) {
+    let reader = BufReader::new(&stream);
+    serve_on(
+        Authority::Local,
+        reader,
+        &stream,
+        tx,
+        stats,
+        |reader, stream| {
+            // The writer doesn't count on shutting the socket down to wake
+            // a write the kernel is blocking on (it doesn't on every
+            // system): its writes time out now and then, so it sees the
+            // closed outbox.
+            stream.set_write_timeout(Some(WRITE_POLL))?;
+            Ok(FramesIo {
+                source: Box::new(UnixSource(reader)),
+                sink: Box::new(UnixSink(stream)),
+                stop: Box::new(move || {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }),
+                retired: None,
+            })
+        },
+    );
+}
+
+/// Where a connection's frames come from and go to once it switches to
+/// frames.
+pub(super) struct FramesIo<'a> {
+    /// The client's frames, in the order the connection handles them.
+    pub source: Box<dyn FrameSource + 'a>,
+    /// Sends the server's frames; moved to the writer thread.
+    pub sink: Box<dyn FrameSink + Send + 'a>,
+    /// Ends the transport, so a read or write blocked on it fails.
+    pub stop: Box<dyn Fn() + Sync + 'a>,
+    /// Where the connection reports pane handles it retired with
+    /// `block.unsubscribe`, for a sink that keeps something per pane (a
+    /// QUIC stream).
+    pub retired: Option<Arc<Mutex<Vec<PaneHandle>>>>,
+}
+
+/// The client's frames.
+pub(super) trait FrameSource {
+    /// The next frame; `Ok(None)` once the client has closed cleanly.
+    fn read(&mut self) -> Result<Option<Frame>, ReadError>;
+}
+
+/// Sends the server's frames.
+pub(super) trait FrameSink {
+    /// Sends one encoded frame. May block, but must fail once the
+    /// connection is stopped or `outbox` closed.
+    fn write(&mut self, outbox: &Outbox, frame: &[u8]) -> io::Result<()>;
+}
+
+struct UnixSource<'a>(BufReader<&'a UnixStream>);
+
+impl FrameSource for UnixSource<'_> {
+    fn read(&mut self) -> Result<Option<Frame>, ReadError> {
+        frame::read_frame(&mut self.0)
+    }
+}
+
+struct UnixSink<'a>(&'a UnixStream);
+
+impl FrameSink for UnixSink<'_> {
+    fn write(&mut self, outbox: &Outbox, frame: &[u8]) -> io::Result<()> {
+        write_frame(outbox, self.0, frame)
+    }
+}
+
+/// Serves a connection: the handshake and line-framed calls on `reader`
+/// and `writer`, then, if the client asks for frames, the frames `frames`
+/// gives (it gets the reader back, with whatever it buffered past the
+/// handshake's line, and the writer).
+pub(super) fn serve_on<'a, R: BufRead, W: Write>(
+    authority: Authority,
+    mut reader: R,
+    writer: W,
+    tx: &Sender<Msg>,
+    stats: &Arc<DataStats>,
+    frames: impl FnOnce(R, W) -> io::Result<FramesIo<'a>>,
+) {
+    let outbox = Outbox::with_stats(Arc::clone(stats));
     let mut conn = Conn {
         tx,
+        authority,
         client: None,
-        out: Out::Lines(&stream),
+        out: Out::Lines(writer),
         subs: HashMap::new(),
         next_handle: 1,
         start_after_reply: None,
+        retired: None,
     };
-    let mut reader = BufReader::new(&stream);
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
-        serve_frames(&mut conn, &mut reader, &stream, stats);
+        let Out::Lines(writer) = std::mem::replace(&mut conn.out, Out::Frames(Arc::clone(&outbox)))
+        else {
+            unreachable!("lines come before frames")
+        };
+        match frames(reader, writer) {
+            Ok(io) => serve_frames(&mut conn, io, outbox),
+            Err(e) => log(format_args!("cannot switch a connection to frames: {e}")),
+        }
     }
     if let Some(client) = conn.client {
         let _ = tx.send(Msg::Disconnect(client));
@@ -67,7 +167,7 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>
 }
 
 /// Reads lines until the connection ends or switches to frames.
-fn serve_lines(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>) -> Step {
+fn serve_lines<W: Write>(conn: &mut Conn<'_, W>, reader: &mut impl BufRead) -> Step {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -106,43 +206,36 @@ fn serve_lines(conn: &mut Conn<'_>, reader: &mut BufReader<&UnixStream>) -> Step
     }
 }
 
-/// Serves the rest of the connection with frames. The reader keeps
-/// whatever it buffered past the handshake's line: those bytes are frames.
-fn serve_frames(
-    conn: &mut Conn<'_>,
-    reader: &mut BufReader<&UnixStream>,
-    stream: &UnixStream,
-    stats: &Arc<DataStats>,
-) {
-    let outbox = Outbox::with_stats(Arc::clone(stats));
-    conn.out = Out::Frames(Arc::clone(&outbox));
+/// Serves the rest of the connection with frames.
+fn serve_frames<W: Write>(conn: &mut Conn<'_, W>, io: FramesIo<'_>, outbox: Arc<Outbox>) {
+    let FramesIo {
+        mut source,
+        sink,
+        stop,
+        retired,
+    } = io;
+    conn.retired = retired;
     thread::scope(|scope| {
         /// Stops the writer however the reader ends, a panic included, so
         /// the scope never waits on it forever: closing the outbox wakes a
-        /// writer waiting for frames, and shutting the socket down fails a
-        /// write the kernel is blocking on.
-        struct Stop<'a>(&'a Outbox, &'a UnixStream);
+        /// writer waiting for frames, and stopping the transport fails a
+        /// write it is blocking on.
+        struct Stop<'a>(&'a Outbox, &'a (dyn Fn() + Sync));
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
                 self.0.close();
-                let _ = self.1.shutdown(Shutdown::Both);
+                (self.1)();
             }
         }
-        let stop = Stop(&outbox, stream);
-        // The writer doesn't count on the shutdown above to wake a write
-        // the kernel is blocking on (it doesn't on every system): its
-        // writes time out now and then, so it sees the closed outbox.
-        if let Err(e) = stream.set_write_timeout(Some(WRITE_POLL)) {
-            log(format_args!("cannot set a connection's write timeout: {e}"));
-            return;
-        }
+        let stop = Stop(&outbox, &*stop);
         let (done_tx, done) = mpsc::sync_channel::<()>(1);
         let writer = thread::Builder::new()
             .name("baud-conn-out".into())
             .spawn_scoped(scope, {
                 let outbox = &*outbox;
+                let halt = stop.1;
                 move || {
-                    write_frames(outbox, stream);
+                    write_frames(outbox, sink, halt);
                     drop(done_tx);
                 }
             });
@@ -151,7 +244,7 @@ fn serve_frames(
             return;
         }
         let clean = loop {
-            match frame::read_frame(reader) {
+            match source.read() {
                 Ok(Some(f)) => match conn.frame(f) {
                     Step::Continue | Step::Frames => {}
                     Step::Close => break false,
@@ -174,15 +267,19 @@ fn serve_frames(
     });
 }
 
-/// The writer thread: sends frames until the outbox closes or the socket
-/// fails. A failed write ends the connection: shutting the socket down ends
-/// the reader too, so it doesn't go on handling calls whose replies can't be
-/// sent.
-fn write_frames(outbox: &Outbox, stream: &UnixStream) {
+/// The writer thread: sends frames until the outbox closes or the
+/// transport fails. A failed write ends the connection: stopping the
+/// transport ends the reader too, so it doesn't go on handling calls whose
+/// replies can't be sent.
+fn write_frames(
+    outbox: &Outbox,
+    mut sink: Box<dyn FrameSink + Send + '_>,
+    stop: &(dyn Fn() + Sync),
+) {
     while let Some(frame) = outbox.next() {
-        if write_frame(outbox, stream, &frame).is_err() {
+        if sink.write(outbox, &frame).is_err() {
             outbox.close();
-            let _ = stream.shutdown(Shutdown::Both);
+            stop();
             return;
         }
     }
@@ -223,8 +320,8 @@ enum Step {
 }
 
 /// Where replies go.
-enum Out<'a> {
-    Lines(&'a UnixStream),
+enum Out<W> {
+    Lines(W),
     Frames(Arc<Outbox>),
 }
 
@@ -237,11 +334,13 @@ struct Sub {
     input_offset: u64,
 }
 
-struct Conn<'a> {
+struct Conn<'a, W> {
     tx: &'a Sender<Msg>,
+    /// Who the peer is, and so which calls it may make.
+    authority: Authority,
     /// Set once the handshake succeeds.
     client: Option<ClientId>,
-    out: Out<'a>,
+    out: Out<W>,
     /// Subscriptions by handle, until `block.unsubscribe` or the block
     /// closes (pruned when next looked at: see `prune_closed`).
     subs: HashMap<PaneHandle, Sub>,
@@ -250,9 +349,11 @@ struct Conn<'a> {
     next_handle: u64,
     /// A pane whose output may flow once the reply being handled is queued.
     start_after_reply: Option<PaneHandle>,
+    /// See [`FramesIo::retired`].
+    retired: Option<Arc<Mutex<Vec<PaneHandle>>>>,
 }
 
-impl Conn<'_> {
+impl<W: Write> Conn<'_, W> {
     fn message(&mut self, text: &str) -> Step {
         let request = match Message::parse(text) {
             Ok(Message::Request(r)) => r,
@@ -287,6 +388,9 @@ impl Conn<'_> {
                 ErrorCode::HandshakeRequired,
                 format!("call {} first", Hello::NAME),
             );
+            return (Err(e), Step::Continue);
+        }
+        if let Err(e) = self.authority.check(&req.method) {
             return (Err(e), Step::Continue);
         }
         (self.dispatch(req), Step::Continue)
@@ -537,6 +641,12 @@ impl Conn<'_> {
         // nothing for the handle comes after it.
         sub.tap.unsubscribe(&outbox, pane);
         outbox.remove_pane(pane);
+        if let Some(retired) = &self.retired {
+            retired
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(pane);
+        }
         to_value(proto_block::UnsubscribeResult {})
     }
 
@@ -648,11 +758,11 @@ impl Conn<'_> {
 
     fn send(&mut self, response: &Response) -> io::Result<()> {
         let mut text = serde_json::to_vec(response).map_err(io::Error::other)?;
-        match &self.out {
-            Out::Lines(stream) => {
+        match &mut self.out {
+            Out::Lines(writer) => {
                 text.push(b'\n');
-                let mut stream: &UnixStream = stream;
-                stream.write_all(&text)
+                writer.write_all(&text)?;
+                writer.flush()
             }
             Out::Frames(outbox) => {
                 let text = String::from_utf8(text).expect("JSON is UTF-8");

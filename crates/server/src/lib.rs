@@ -8,7 +8,9 @@
 //! object model ([`model`]), its persistence across restarts ([`persist`])
 //! and the event bus ([`events`]) exist, and the main loop ([`daemon`])
 //! runs them together as a server that local clients drive over the
-//! control plane from `baud-proto`. The `baud-server` binary starts it.
+//! control plane from `baud-proto`. The QUIC listener ([`network`]) is off
+//! unless configured, and lets in only devices its authorized_devices file
+//! lists, over mutual TLS 1.3 with pinned keys. The `baud-server` binary starts it.
 //! The PTY layer, panes, the listener and the daemon are Unix only for now.
 //!
 //! The terminal backend is `alacritty_terminal` by default; the `ghostty`
@@ -20,6 +22,8 @@ pub mod events;
 #[cfg(unix)]
 pub mod listener;
 pub mod model;
+#[cfg(unix)]
+pub mod network;
 #[cfg(unix)]
 pub mod pane;
 pub mod persist;
