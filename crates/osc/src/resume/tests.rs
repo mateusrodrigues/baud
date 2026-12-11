@@ -220,6 +220,28 @@ fn rejects_what_the_spec_rejects() {
 }
 
 #[test]
+fn pairs_follow_the_grammar_exactly() {
+    let t = "time=1795543200";
+    // No whitespace anywhere, unlike OSC 7501.
+    assert_eq!(
+        invalid(&format!("pid=7:{t}:clear=1: x=1")),
+        Invalid::Malformed
+    );
+    assert_eq!(
+        invalid(&format!("pid=7:{t}:clear=1:x =1")),
+        Invalid::Malformed
+    );
+    assert_eq!(invalid(&format!("pid =7:{t}:clear=1")), Invalid::Malformed);
+    let spaced = signed("pid=7:time = 1795543200:clear=1");
+    assert_eq!(parse_body(&spaced, &token(), NOW), Err(Ignored::NoTime));
+    // Unknown keys of any length are ignored.
+    let long = "k".repeat(200);
+    assert_eq!(report(&format!("pid=7:{t}:clear=1:{long}=x")).pid, 7);
+    // An empty piece is malformed.
+    assert_eq!(invalid(&format!("pid=7:{t}::clear=1")), Invalid::Malformed);
+}
+
+#[test]
 fn the_owner_pid_is_kept_only_when_unambiguous() {
     let pid = |body: &str| parse_body(&signed(body), &token(), NOW).unwrap().pid;
     assert_eq!(pid("pid=7:time=1795543200:argv=Li94"), Some(7));

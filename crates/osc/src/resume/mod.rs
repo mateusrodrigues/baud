@@ -44,7 +44,7 @@ use zeroize::Zeroizing;
 
 use crate::Terminator;
 use crate::base64;
-use crate::tokenize::{Token as Piece, is_value_byte, tokens};
+use crate::tokenize::is_value_byte;
 
 /// The OSC command number.
 pub const OSC_NUMBER: u32 = 7577;
@@ -381,21 +381,36 @@ fn lower_hex(hex: &[u8]) -> Option<[u8; 32]> {
 #[allow(clippy::result_unit_err)]
 fn single<'a>(signed: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, ()> {
     let mut found = None;
-    for t in tokens(signed) {
-        if let Piece::Pair {
-            key: k,
-            value,
-            value_ok,
-        } = t
-            && k == key
-        {
-            if found.is_some() || !value_ok {
-                return Err(());
-            }
-            found = Some(value);
+    for piece in signed.split(|&b| b == b':') {
+        let Some(eq) = piece.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if &piece[..eq] != key {
+            continue;
         }
+        let value = &piece[eq + 1..];
+        if found.is_some() || !value.iter().all(|&b| is_value_byte(b)) {
+            return Err(());
+        }
+        found = Some(value);
     }
     Ok(found)
+}
+
+/// Splits the signed part of a body into `key=value` pairs exactly as the
+/// spec's grammar has them: `key := [a-z]+`, `value := [A-Za-z0-9_.,+/=-]*`,
+/// nothing else, no whitespace and no length cap on keys (unknown keys of
+/// any length are ignored). `None` for a malformed piece. OSC 7501's
+/// tokenizer is more lenient on purpose, so it isn't used here.
+fn pairs(signed: &[u8]) -> impl Iterator<Item = Option<(&[u8], &[u8])>> {
+    signed.split(|&b| b == b':').map(|piece| {
+        let eq = piece.iter().position(|&b| b == b'=')?;
+        let (key, value) = (&piece[..eq], &piece[eq + 1..]);
+        let ok = !key.is_empty()
+            && key.iter().all(u8::is_ascii_lowercase)
+            && value.iter().all(|&b| is_value_byte(b));
+        ok.then_some((key, value))
+    })
 }
 
 /// `[1-9][0-9]*` as a u64; `None` on anything else or overflow.
@@ -418,18 +433,8 @@ fn pid_value(s: &[u8]) -> Option<i32> {
 fn strict(signed: &[u8], time: u64) -> Result<ResumeReport, Invalid> {
     let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
     let (mut pid, mut argv, mut cwd, mut clear, mut need) = (None, None, None, None, None);
-    for t in tokens(signed) {
-        let Piece::Pair {
-            key,
-            value,
-            value_ok,
-        } = t
-        else {
-            return Err(Invalid::Malformed);
-        };
-        if !value_ok {
-            return Err(Invalid::Malformed);
-        }
+    for pair in pairs(signed) {
+        let (key, value) = pair.ok_or(Invalid::Malformed)?;
         if !seen.insert(key) {
             return Err(Invalid::RepeatedKey);
         }

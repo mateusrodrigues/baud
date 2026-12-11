@@ -367,6 +367,15 @@
         { "body": "pid=74877:time=+{T}:argv=bnZpbQ==", "mac": "sign", "result": "ignored", "reason": "bad_time" }
       ],
       "expect": { "records": {} }
+    },
+    {
+      "id": "B9",
+      "note": "Pairs are exactly key=value: whitespace is malformed (unlike OSC 7501), and an unknown key of any length is ignored.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:averyveryverylongunknownkey=1", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bGF6eWdpdA==: color=red", "mac": "sign", "result": "rejected", "reason": "malformed" }
+      ],
+      "expect": { "records": {} }
     }
   ]
 }
