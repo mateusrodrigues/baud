@@ -147,12 +147,13 @@ details:
 
 - **WebSocket**: the handshake as one text message, then one frame per binary
   message, header included.
-- **QUIC**: the handshake as one line on the first bidirectional stream,
-  which then carries control frames; input and acks on a client
-  unidirectional stream; each subscribed pane's output (and its `closed`
-  frame) on its own server unidirectional stream. The frames are the same,
-  and the `pane` field still names the pane, so nothing depends on which
-  stream a frame came on.
+- **QUIC** (#60; the layout in full is in
+  [protocol.md](protocol.md#quic)): the handshake as one line on the first
+  bidirectional stream, which then carries control frames; input and acks on
+  a client unidirectional stream; each subscribed pane's output (and its
+  `closed` frame) on its own server unidirectional stream. The frames are the
+  same, and the `pane` field still names the pane, so nothing depends on
+  which stream a frame came on.
 
 ## Ordering per transport
 

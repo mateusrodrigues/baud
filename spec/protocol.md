@@ -52,8 +52,39 @@ frames in both directions from then on, the control plane in control frames
 ([data-plane.md](data-plane.md#single-stream-framing)). The same section
 sketches the WebSocket and QUIC mappings.
 
-- **TODO**: QUIC stream layout in full: stream ids, who opens what, the ALPN
-  string.
+### QUIC
+
+The server listens on UDP port 19200 by default, only when configured to,
+and on loopback unless given an address.
+
+- **TLS**: TLS 1.3 only. Both sides present an Ed25519 or P-256 key as an
+  RFC 7250 raw public key, never a certificate, and sign the handshake with
+  `ed25519` or `ecdsa_secp256r1_sha256`, the only two schemes either side
+  advertises. The client accepts only a server key it pinned; the server only
+  a device key its authorized_devices file lists. ALPN is `baud/1` and
+  required. The client sends no SNI.
+- **Resumption**: a resumed session skips both sides' key checks, so the
+  server looks the key restored from the ticket up again on every connection
+  before reading any stream, and a client builds a new TLS config (and
+  session cache) whenever the keys it pins for a server change.
+- **0-RTT**: off; #61 allows it for resync requests only.
+- **Streams**: the client opens one bidirectional stream, the control
+  stream: the handshake as a line each way, then control frames both ways
+  (or lines, if the client didn't ask for frames). The client sends input
+  and ack frames on a unidirectional stream it opens (one at a time). The
+  server opens a unidirectional stream per subscribed pane, on the pane's
+  first frame, for its snapshot, output and `closed` frames, and finishes
+  it after the `closed` frame or the `block.unsubscribe` response. A server
+  allows the client one bidirectional and one unidirectional stream at a
+  time.
+- **Close codes** (application error codes): 0 done, 1 the device's key is
+  not trusted (a resumed session of a revoked device, refused before any
+  request), 2 the device was revoked or its scope changed while connected,
+  3 the server is shutting down. A key refused in the handshake itself ends
+  with a TLS alert instead, which a client can't tell from other handshake
+  failures.
+- **Connection migration** is allowed: the device key, not the address, is
+  the identity.
 
 ### Local socket
 
