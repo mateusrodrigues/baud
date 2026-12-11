@@ -55,7 +55,13 @@ Push relay and distro packaging live in separate repos.
   send it messages; pane output reaches connections without passing
   through it). The `baud-server` binary (`src/main.rs`) starts it and stops
   on SIGTERM or SIGINT. Feature `ghostty` switches it to libghostty-vt.
-- `crates/client-core` (`baud-client-core`): client logic shared by every shell.
+- `crates/client-core` (`baud-client-core`): client logic shared by every
+  shell. So far program status (`status`): the view model clients build
+  from the server's status events (per-block records, the block, window
+  and session roll-ups behind badges, blocked prompts), the blocked
+  notification policy and rate limiter (`Notifier`), when a pane counts as
+  viewed (`ViewTracker`) and sanitizing program text; pure and
+  clock-injected, on `baud-osc`'s record types.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the first `session.*` methods and the `block.*` attach methods), versions,
@@ -91,7 +97,7 @@ Push relay and distro packaging live in separate repos.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-`client-core` and `ffi` are still stubs.
+`ffi` is still a stub.
 
 Outside the crates:
 
