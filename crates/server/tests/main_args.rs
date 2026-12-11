@@ -46,6 +46,10 @@ fn bad_arguments_create_nothing() {
 fn quic_refusals() {
     let home = Home(std::env::temp_dir().join(format!("baud-server-quic-{}", std::process::id())));
     std::fs::create_dir(&home.0).unwrap();
+    // An explicit runtime directory must exist.
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(home.0.join("run"))
+        .unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)
@@ -64,8 +68,12 @@ fn quic_refusals() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if root {
         assert!(stderr.contains("as root"), "{stderr}");
-        let left: Vec<_> = std::fs::read_dir(&home.0).unwrap().collect();
-        assert!(left.is_empty(), "left {left:?}");
+        let left: Vec<_> = std::fs::read_dir(&home.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["run"], "nothing but the runtime directory");
+        assert_eq!(std::fs::read_dir(home.0.join("run")).unwrap().count(), 0);
     } else {
         assert!(stderr.contains("authorized_devices"), "{stderr}");
     }
