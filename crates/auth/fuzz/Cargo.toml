@@ -25,3 +25,10 @@ path = "fuzz_targets/authorized_devices.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "authorized_keys"
+path = "fuzz_targets/authorized_keys.rs"
+test = false
+doc = false
+bench = false

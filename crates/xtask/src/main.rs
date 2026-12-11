@@ -24,7 +24,8 @@ Commands:
           test, then the target's extra gates
 
 Targets (default: all):
-  server  baud-server, baud-proto, baud-osc, baud-auth, baud-cli
+  server  baud-server, baud-proto, baud-osc, baud-auth, baud-transport,
+          baud-cli
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
   netsim  baud-netsim; ci adds the sync gates: the protocol prototype's
           (sync_bench --gate) and the real server's (server_gate)
@@ -95,6 +96,7 @@ impl Target {
                 "baud-proto",
                 "baud-osc",
                 "baud-auth",
+                "baud-transport",
                 "baud-cli",
             ]),
             Target::Core => Some(&["baud-client-core", "baud-ffi", "baud-vt", "baud-proto"]),

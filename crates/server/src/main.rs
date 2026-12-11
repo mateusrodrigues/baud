@@ -21,6 +21,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod unix {
     use std::ffi::OsString;
+    use std::net::{IpAddr, SocketAddr};
     use std::os::fd::OwnedFd;
     use std::path::PathBuf;
     use std::process::ExitCode;
@@ -28,6 +29,7 @@ mod unix {
     use baud_proto::local;
     use baud_server::daemon::{Daemon, DaemonConfig};
     use baud_server::listener::{DEFAULT_NAME, activation};
+    use baud_server::network::{DEFAULT_BIND, DEFAULT_PORT, NetworkConfig, host_key};
     use baud_server::persist::paths;
 
     const USAGE: &str = "\
@@ -53,6 +55,22 @@ Options:
                       ~/Library/Application Support/baud on macOS, and the
                       machine key is a hash of /etc/machine-id or the like,
                       so hosts sharing a home over NFS don't collide)
+  --quic              Listen for clients over the network, on QUIC with
+                      mutual TLS 1.3: only devices listed in the
+                      authorized_devices file get in. Binds 127.0.0.1:19200
+                      (UDP) unless --quic-listen says otherwise. Off by
+                      default, and refused when running as root
+  --quic-listen ADDR  Listen on QUIC at ADDR: an IP address, with an
+                      optional port (192.0.2.1, 0.0.0.0:19200, [::]:19200;
+                      the port defaults to 19200). Implies --quic
+  --authorized-devices FILE
+                      The trusted device keys for --quic (default:
+                      $XDG_CONFIG_HOME/baud/authorized_devices, else
+                      ~/.config/baud/authorized_devices). It must exist,
+                      belong to the server's user and not be writable by
+                      others; it is re-read when it changes. The host key
+                      clients pin is <server state dir>/host_key, created
+                      on first use
   -h, --help          Print this help
   -V, --version       Print the version
 ";
@@ -61,6 +79,39 @@ Options:
         name: String,
         runtime_dir: Option<PathBuf>,
         state_dir: Option<PathBuf>,
+        /// Where QUIC listens, if it is on.
+        quic: Option<SocketAddr>,
+        authorized_devices: Option<PathBuf>,
+    }
+
+    /// `ADDR` of `--quic-listen`: an IP address, optionally with a port.
+    fn parse_listen(text: &str) -> Result<SocketAddr, String> {
+        if let Ok(addr) = text.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        text.parse::<IpAddr>()
+            .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
+            .map_err(|_| {
+                format!(
+                    "invalid --quic-listen address {text:?}: expected an IP address, \
+                     with an optional port"
+                )
+            })
+    }
+
+    /// `$XDG_CONFIG_HOME/baud/authorized_devices`, else under
+    /// `~/.config`.
+    fn default_authorized_devices() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".config"))
+            })?;
+        Some(base.join("baud").join("authorized_devices"))
     }
 
     enum Parsed {
@@ -73,6 +124,8 @@ Options:
             name: DEFAULT_NAME.to_owned(),
             runtime_dir: None,
             state_dir: None,
+            quic: None,
+            authorized_devices: None,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -101,8 +154,21 @@ Options:
                 }
                 "--runtime-dir" => out.runtime_dir = Some(value("--runtime-dir")?),
                 "--state-dir" => out.state_dir = Some(value("--state-dir")?),
+                "--quic" => {
+                    out.quic.get_or_insert(DEFAULT_BIND);
+                }
+                "--quic-listen" => {
+                    let text = value("--quic-listen")?;
+                    out.quic = Some(parse_listen(&text.to_string_lossy())?);
+                }
+                "--authorized-devices" => {
+                    out.authorized_devices = Some(value("--authorized-devices")?);
+                }
                 other => return Err(format!("unexpected argument {other:?}")),
             }
+        }
+        if out.authorized_devices.is_some() && out.quic.is_none() {
+            return Err("--authorized-devices needs --quic or --quic-listen".into());
         }
         Ok(Parsed::Run(out))
     }
@@ -160,6 +226,26 @@ Options:
         }
         let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
+        if let Some(bind) = args.quic {
+            // A terminal server on the network running as root would hand
+            // every paired device a root shell.
+            if rustix::process::geteuid().is_root() {
+                return Err("refusing to listen on the network as root".into());
+            }
+            let devices = match args.authorized_devices {
+                Some(path) => path,
+                None => default_authorized_devices().ok_or(
+                    "cannot tell where the config directory is; pass --authorized-devices",
+                )?,
+            };
+            if !devices.is_absolute() {
+                return Err("--authorized-devices must be an absolute path".into());
+            }
+            let mut network =
+                NetworkConfig::new(devices, config.state_dir.join(host_key::FILE_NAME));
+            network.bind = bind;
+            config.network = Some(network);
+        }
         // A socket handed over by systemd already exists where systemd made
         // it, so there is nothing to create.
         if let (Some(found), None) = (&found, &activated) {
@@ -195,6 +281,12 @@ Options:
             "baud-server: listening on {}{how}",
             daemon.socket_path().display()
         );
+        if let (Some(addr), Some(key)) = (daemon.network_addr(), daemon.host_key()) {
+            eprintln!(
+                "baud-server: listening on QUIC {addr} (UDP), host key {}",
+                key.fingerprint()
+            );
+        }
         daemon.run()?;
         eprintln!("baud-server: stopped");
         Ok(())

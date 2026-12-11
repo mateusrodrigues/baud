@@ -200,6 +200,15 @@ impl Label {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A key's fingerprint as a label, for a key whose source gives no
+    /// label. A fingerprint is `SHA256:` and 43 base64 characters, so it
+    /// always meets the rules.
+    pub(crate) fn from_fingerprint(fp: &crate::Fingerprint) -> Self {
+        let s = fp.to_string();
+        debug_assert!(check_label(&s).is_ok());
+        Self(s)
+    }
 }
 
 impl fmt::Display for Label {
@@ -424,6 +433,14 @@ impl Parsed {
 
 /// Parses an authorized_devices file.
 pub fn parse(input: &[u8]) -> Parsed {
+    parse_with_blocked(input).0
+}
+
+/// Parses an authorized_devices file, and also returns every key that no
+/// line may grant: each key on a rejected line or on more than one line,
+/// with the first such line. [`crate::trust`] uses it so another source
+/// can't trust a key this file refused.
+pub(crate) fn parse_with_blocked(input: &[u8]) -> (Parsed, HashMap<PublicKey, usize>) {
     let mut parsed = Parsed::default();
     // The lines each key is on, for duplicate detection: a valid line's
     // key, and every key a rejected line mentions (see `keys_mentioned`).
@@ -475,7 +492,15 @@ pub fn parse(input: &[u8]) -> Parsed {
         });
         parsed.errors.sort_by_key(|e| e.line);
     }
-    parsed
+    let rejected: std::collections::HashSet<usize> = parsed.errors.iter().map(|e| e.line).collect();
+    let blocked = key_lines
+        .into_iter()
+        .filter_map(|(key, lines)| {
+            let first = lines.iter().copied().find(|l| rejected.contains(l))?;
+            Some((key, first))
+        })
+        .collect();
+    (parsed, blocked)
 }
 
 /// Parses a file already read as text. Same as [`parse`].
@@ -494,7 +519,7 @@ type Fields = (PublicKey, Label, Scope, Date, Option<PushRegistration>);
 /// the same key in force. Reading the raw bytes this way doesn't depend on
 /// why the line was rejected. At worst it drops a device whose key is
 /// quoted in some broken line, which fails closed.
-fn keys_mentioned(raw: &[u8]) -> Vec<PublicKey> {
+pub(crate) fn keys_mentioned(raw: &[u8]) -> Vec<PublicKey> {
     // Longer than any supported key's base64 (P-256 is 140 characters).
     const MAX_KEY_B64: usize = 256;
     let is_b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
@@ -538,7 +563,7 @@ fn is_blank(c: char) -> bool {
 }
 
 /// OpenSSH authorized_keys options that take no value.
-const OPENSSH_FLAG_OPTIONS: &[&str] = &[
+pub(crate) const OPENSSH_FLAG_OPTIONS: &[&str] = &[
     "agent-forwarding",
     "cert-authority",
     "no-agent-forwarding",

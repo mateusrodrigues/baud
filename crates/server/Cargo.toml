@@ -28,9 +28,6 @@ crc32fast = "1.5.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 uuid = { version = "1.29.3", features = ["v7"] }
-# OSC 7577 tokens: 32 bytes from the OS CSPRNG, wiped after use.
-getrandom = "0.4.3"
-zeroize = "1.9.2"
 
 # libc: signal dispositions and getpwuid_r for the PTY layer, and getpeereid
 # for the local listener's peer check on macOS and the BSDs.
@@ -40,4 +37,22 @@ rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "pty"
 # The daemon's SIGTERM and SIGINT handling: a handler that writes to the main
 # loop's wake-up socket, and nothing else.
 signal-hook = { version = "0.4.6", default-features = false }
+# The network listener (Unix only, like the daemon): device keys, scopes and
+# the authorized_devices parser; QUIC on its own small Tokio runtime with
+# mutual TLS 1.3 and pinned keys from baud-transport. The host key's file is
+# read and written through zeroized buffers. getrandom and zeroize also make
+# and wipe each PTY's OSC 7577 token (`resume`, Unix only too).
+baud-auth = { path = "../auth" }
+baud-transport = { path = "../transport" }
+getrandom = "0.4.3"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.2"
 
+[dev-dependencies]
+# The network tests' clients: raw quinn and rustls for the malformed ones,
+# rcgen for keys and certificates baud-auth doesn't make (P-384, X.509).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
