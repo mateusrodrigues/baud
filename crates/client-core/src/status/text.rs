@@ -55,14 +55,16 @@ fn push(out: &mut String, c: char, escape: Option<&str>) {
 /// formatting characters the implementation note lists (U+200B to U+200F,
 /// U+202A to U+202E, U+2066 to U+2069), plus the other invisible ones that
 /// do the same tricks: the Arabic letter mark, word joiner and invisible
-/// operators (U+2060 to U+2064), and the BOM (U+FEFF).
+/// operators (U+2060 to U+2064), and the BOM (U+FEFF). The line and
+/// paragraph separators (U+2028, U+2029) too: they aren't controls, but
+/// text layout breaks lines at them.
 fn needs_escape(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{061C}'
                 | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
@@ -95,6 +97,11 @@ mod tests {
             let s = sanitize(&format!("a{c}b"), 100);
             assert_eq!(s, format!("a<U+{:04X}>b", u32::from(c)));
         }
+    }
+
+    #[test]
+    fn line_and_paragraph_separators_are_escaped() {
+        assert_eq!(sanitize("a\u{2028}b\u{2029}c", 100), "a<U+2028>b<U+2029>c");
     }
 
     #[test]

@@ -16,7 +16,8 @@ it), it should:
   (sidebar rows), with `Summary::accessible_label` as the accessible name.
 - Tell the `Notifier` and a `ViewTracker` which pane is focused in a
   visible, active window (`None` when the window is hidden, unfocused or the
-  screen locks), and arm a GLib timeout for `ViewTracker::deadline`.
+  screen locks), pass it every `StatusUpdate` too (`ViewTracker::on_update`),
+  and arm a GLib timeout for `ViewTracker::deadline`.
 - Carry out `NotifyAction`s with `GNotification`:
   `g_application_send_notification` with the `NotificationId` as the id,
   the headline as title and the origin as body, priority `HIGH` for

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use super::BlockId;
+use baud_osc::status::StatusState;
+
+use super::{BlockId, StatusModel, StatusUpdate};
 
 /// How long a pane must stay focused and visible to count as viewed: the
 /// implementation note's 1 second (a working assumption there, not yet in
@@ -17,7 +19,11 @@ pub const VIEWED_AFTER: Duration = Duration::from_secs(1);
 /// The shell calls [`set`](Self::set) whenever focus or visibility changes,
 /// arms a timer for [`deadline`](Self::deadline), and calls
 /// [`poll`](Self::poll) when it fires. Each stretch of viewing reports its
-/// block once.
+/// block once, and again after each [`StatusUpdate`] that sets a done or
+/// error record in it, passed to [`on_update`](Self::on_update): those
+/// records last until the pane is viewed, so one that appears while the
+/// person is already looking at its pane is cleared after it has been in
+/// view for the same second.
 #[derive(Clone, Debug)]
 pub struct ViewTracker {
     after: Duration,
@@ -50,6 +56,24 @@ impl ViewTracker {
         }
         self.pending = block.clone().map(|b| (b, now));
         self.current = block;
+    }
+
+    /// A status update, after `model` has applied it. If it set a done or
+    /// error record in the block in view, the block will be reported again
+    /// once that record has been in view for the full time, even when this
+    /// stretch of viewing already reported it.
+    pub fn on_update(&mut self, now: Duration, model: &StatusModel, update: &StatusUpdate) {
+        if self.current.as_ref() != Some(&update.block) {
+            return;
+        }
+        let lasting = update.set.iter().any(|id| {
+            model
+                .record(&update.block, id)
+                .is_some_and(|r| matches!(r.state, StatusState::Done | StatusState::Error))
+        });
+        if lasting {
+            self.pending = Some((update.block.clone(), now));
+        }
     }
 
     /// The block in view, if any.
@@ -119,6 +143,65 @@ mod tests {
         v.set(s(3000), Some("block:a".into()));
         assert_eq!(v.poll(s(3999)), None);
         assert_eq!(v.poll(s(4000)), Some("block:a".into()));
+    }
+
+    #[test]
+    fn done_in_the_pane_in_view_is_viewed_a_second_later() {
+        use baud_osc::status::{IdPath, StatusChange, StatusRecord};
+        let record = |state, seq| StatusChange {
+            id: IdPath::root(),
+            record: Some(StatusRecord {
+                state,
+                kind: None,
+                progress: None,
+                app: None,
+                title: None,
+                msg: None,
+                seq,
+            }),
+        };
+        let mut m = StatusModel::new();
+        let mut v = ViewTracker::default();
+        v.set(s(0), Some("block:a".into()));
+        assert!(v.poll(s(1000)).is_some());
+        // Working doesn't re-arm: it isn't cleared by viewing.
+        let u = m.apply(
+            "s".into(),
+            "w".into(),
+            "block:a".into(),
+            [record(StatusState::Working, 1)],
+        );
+        v.on_update(s(2000), &m, &u);
+        assert_eq!(v.deadline(), None);
+        // Done does, from when it arrived.
+        let u = m.apply(
+            "s".into(),
+            "w".into(),
+            "block:a".into(),
+            [record(StatusState::Done, 2)],
+        );
+        v.on_update(s(5000), &m, &u);
+        assert_eq!(v.poll(s(5999)), None);
+        assert_eq!(v.poll(s(6000)), Some("block:a".into()));
+        // An update for another block doesn't.
+        let u = m.apply(
+            "s".into(),
+            "w".into(),
+            "block:b".into(),
+            [record(StatusState::Error, 1)],
+        );
+        v.on_update(s(7000), &m, &u);
+        assert_eq!(v.deadline(), None);
+        // Nor does one when nothing is in view.
+        v.set(s(8000), None);
+        let u = m.apply(
+            "s".into(),
+            "w".into(),
+            "block:a".into(),
+            [record(StatusState::Error, 3)],
+        );
+        v.on_update(s(8000), &m, &u);
+        assert_eq!(v.deadline(), None);
     }
 
     #[test]

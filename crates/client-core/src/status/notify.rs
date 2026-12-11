@@ -103,7 +103,6 @@ impl Default for NotifyPolicy {
 /// A record the notifier has seen, keyed by block and record id.
 #[derive(Clone, Debug)]
 struct Tracked {
-    session: SessionId,
     /// What it said when it was last judged: a report that changes none of
     /// this is a repeat, not news.
     state: StatusState,
@@ -237,15 +236,6 @@ impl Notifier {
             }
         }
 
-        // A move carries the block's records to another session.
-        if update.moved_from.is_some() {
-            for ((b, _), t) in self.tracked.iter_mut() {
-                if b == block {
-                    t.session = update.session.clone();
-                }
-            }
-        }
-
         for id in &update.set {
             let Some(view) = model.view(block, id) else {
                 continue;
@@ -277,7 +267,6 @@ impl Notifier {
             self.tracked.insert(
                 key,
                 Tracked {
-                    session: update.session.clone(),
                     state: view.state,
                     kind: view.kind,
                     msg: view.msg.clone(),
