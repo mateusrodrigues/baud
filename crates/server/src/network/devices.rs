@@ -84,8 +84,9 @@ impl Stamp {
 pub struct Devices {
     path: PathBuf,
     table: RwLock<Arc<Table>>,
-    /// The version loaded last; `None` if the file couldn't be read then.
-    stamp: Mutex<Option<Stamp>>,
+    /// The file as it was at the last load or attempt (`None`: missing),
+    /// so an unchanged file, readable or not, isn't read again.
+    seen: Mutex<Option<Stamp>>,
     stats: Arc<NetworkStats>,
     open: Mutex<HashMap<u64, OpenConn>>,
     next: AtomicU64,
@@ -119,7 +120,7 @@ impl Devices {
         Ok(Self {
             path: path.to_owned(),
             table: RwLock::new(Arc::new(table)),
-            stamp: Mutex::new(Some(stamp)),
+            seen: Mutex::new(Some(stamp)),
             stats,
             open: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
@@ -144,22 +145,21 @@ impl Devices {
         self.len() == 0
     }
 
-    /// Re-reads the file if it changed since the last load, then closes the
-    /// open connections of devices that are gone or whose scope changed.
+    /// Re-reads the file if it changed since the last load or attempt
+    /// (appeared, disappeared or was modified), then closes the open
+    /// connections of devices that are gone or whose scope changed.
     /// Returns whether it reloaded.
     pub fn reload_if_changed(&self) -> bool {
         let now = std::fs::metadata(&self.path).ok().map(|m| Stamp::of(&m));
         {
-            let mut stamp = self.stamp.lock().unwrap_or_else(PoisonError::into_inner);
-            if *stamp == now && now.is_some() {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if *seen == now {
                 return false;
             }
-            if stamp.is_none() && now.is_none() {
-                return false;
-            }
+            *seen = now;
             let table = match load(&self.path) {
                 Ok((table, loaded)) => {
-                    *stamp = Some(loaded);
+                    *seen = Some(loaded);
                     log(format_args!(
                         "reloaded {}: {} trusted devices",
                         self.path.display(),
@@ -168,8 +168,8 @@ impl Devices {
                     table
                 }
                 Err(e) => {
-                    // Fail closed: nobody gets in until the file is fixed.
-                    *stamp = None;
+                    // Fail closed: nobody gets in until the file changes
+                    // and loads.
                     log(format_args!(
                         "cannot reload {}: {e}; refusing every network connection until it is fixed",
                         self.path.display()
