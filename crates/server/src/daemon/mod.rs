@@ -2,8 +2,9 @@
 //! [model](crate::model), [panes](crate::pane), [persistence](crate::persist)
 //! and the [event bus](crate::events) run together as one daemon.
 //!
-//! [`Daemon::start`] binds the local socket, opens the state directory and
-//! recovers the model; [`Daemon::run`] serves until [`ShutdownHandle::shutdown`]
+//! [`Daemon::start`] binds the local socket, opens the state directory,
+//! recovers the model and, if [`DaemonConfig::network`] asks for it, starts
+//! the QUIC listener (see [`crate::network`]); [`Daemon::run`] serves until [`ShutdownHandle::shutdown`]
 //! is called or, with [`DaemonConfig::stop_on_signals`], SIGTERM or SIGINT
 //! arrives. The `baud-server` binary is a thin wrapper around this.
 //!
@@ -23,7 +24,10 @@
 //!                                                           event bus ◀┘
 //! ```
 //!
-//! - **Connection threads**, one per client, read requests, answer the
+//! - **Connection threads**, one per client (local or QUIC: a QUIC
+//!   connection's streams are bridged to the same code, see `quic`),
+//!   read requests, check them against the connection's
+//!   [`Authority`](crate::network::Authority), answer the
 //!   handshake and introspection calls themselves, and send everything that
 //!   reads or changes the model to the main loop as a typed call. A
 //!   connection that asked for frames in the handshake also has a writer
@@ -89,7 +93,8 @@
 //!
 //! # Shutdown
 //!
-//! In this order: stop accepting connections, close the open ones, stop
+//! In this order: stop accepting connections (on the socket and on QUIC),
+//! close the open ones, stop
 //! every program (their exits are not recorded, so the layout survives the
 //! restart), record the model a last time, then remove the socket (unless
 //! a service manager bound it: under socket activation it stays, for the
@@ -106,10 +111,12 @@
 mod conn;
 mod core;
 mod data;
+mod quic;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -123,12 +130,15 @@ use rustix::event::{PollFd, PollFlags, poll};
 use crate::events::EventBus;
 use crate::listener::{AcceptError, BindError, Listener, ListenerConfig};
 use crate::model::SizePolicy;
+use crate::network::{NetworkConfig, NetworkStats};
 use crate::pane::PaneConfig;
 use crate::persist::{self, PersistError, Recovery, Store};
 use crate::pty::PtyCommand;
 
 use self::core::{Core, Msg};
 pub use self::data::DataStats;
+use self::quic::Network;
+use baud_auth::PublicKey;
 
 /// The name the server gives in the handshake.
 pub const SERVER_NAME: &str = "baud-server";
@@ -158,6 +168,10 @@ pub struct DaemonConfig {
     /// daemon is done. Off by default: a process has one set of signal
     /// handlers, so only the program that owns the process should ask.
     pub stop_on_signals: bool,
+    /// The QUIC listener, off (`None`) by default. When set, the daemon
+    /// doesn't start unless the listener can: its host key, its
+    /// authorized_devices file and its UDP socket.
+    pub network: Option<NetworkConfig>,
 }
 
 impl DaemonConfig {
@@ -171,6 +185,7 @@ impl DaemonConfig {
             size_policy: SizePolicy::default(),
             persist: persist::Options::default(),
             stop_on_signals: false,
+            network: None,
         }
     }
 
@@ -204,6 +219,8 @@ pub enum StartError {
     Bind(BindError),
     /// The saved state couldn't be read or repaired.
     Persist(PersistError),
+    /// The network listener couldn't start.
+    Network(String),
     Io(io::Error),
 }
 
@@ -213,6 +230,7 @@ impl fmt::Display for StartError {
             Self::Config(e) => f.write_str(e),
             Self::Bind(e) => e.fmt(f),
             Self::Persist(e) => write!(f, "cannot load saved state: {e}"),
+            Self::Network(e) => write!(f, "cannot start the network listener: {e}"),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -221,7 +239,7 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(_) => None,
+            Self::Config(_) | Self::Network(_) => None,
             Self::Bind(e) => Some(e),
             Self::Persist(e) => Some(e),
             Self::Io(e) => Some(e),
@@ -244,6 +262,7 @@ pub struct Daemon {
     bus: EventBus,
     recovery: Recovery,
     stats: Arc<DataStats>,
+    network: Option<Network>,
     wake: Wake,
     _signals: Signals,
 }
@@ -294,6 +313,7 @@ impl Daemon {
         let (store, model) =
             Store::open(&config.state_dir, config.persist.clone()).map_err(StartError::Persist)?;
         let recovery = store.recovery().clone();
+        let network = config.network.as_ref().map(Network::start).transpose()?;
         let bus = EventBus::new();
         let (tx, rx) = mpsc::channel();
         let core = Core::new(model, store, bus.clone(), tx.clone(), &config);
@@ -305,6 +325,7 @@ impl Daemon {
             bus,
             recovery,
             stats: Arc::default(),
+            network,
             wake,
             _signals: signals,
         })
@@ -330,6 +351,22 @@ impl Daemon {
         Arc::clone(&self.stats)
     }
 
+    /// The UDP address the QUIC listener is bound to, if it runs.
+    pub fn network_addr(&self) -> Option<SocketAddr> {
+        self.network.as_ref().and_then(|n| n.local_addr().ok())
+    }
+
+    /// The server's host key, which clients pin, if the QUIC listener
+    /// runs.
+    pub fn host_key(&self) -> Option<&PublicKey> {
+        self.network.as_ref().map(Network::host_key)
+    }
+
+    /// What the QUIC listener has done so far, if it runs.
+    pub fn network_stats(&self) -> Option<Arc<NetworkStats>> {
+        self.network.as_ref().map(Network::stats)
+    }
+
     /// A handle that stops [`run`](Self::run) from any thread.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle {
@@ -348,6 +385,7 @@ impl Daemon {
             bus: _,
             recovery: _,
             stats,
+            network,
             wake,
             _signals,
         } = self;
@@ -355,6 +393,9 @@ impl Daemon {
             stats,
             ..Connections::default()
         };
+        if let Some(network) = &network {
+            network.serve(tx.clone(), conns.clone(), Arc::clone(&conns.stats));
+        }
         let acceptor = {
             let conns = conns.clone();
             thread::Builder::new()
@@ -371,10 +412,15 @@ impl Daemon {
         // Calls still queued are dropped with the channel, which wakes their
         // connection threads.
         drop(rx);
-        let listener = acceptor
-            .join()
-            .map_err(|_| io::Error::other("the accept thread panicked"))?;
+        let listener = acceptor.join();
+        if let Some(network) = &network {
+            network.stop_accepting();
+        }
         conns.close_all();
+        if let Some(network) = network {
+            network.shutdown();
+        }
+        let listener = listener.map_err(|_| io::Error::other("the accept thread panicked"))?;
         core.shutdown();
         drop(listener);
         Ok(())
@@ -448,10 +494,13 @@ struct Connections {
     stats: Arc<DataStats>,
 }
 
+/// Ends a connection's transport, so its thread's blocked read fails.
+type Closer = Box<dyn Fn() + Send>;
+
 #[derive(Default)]
 struct ConnState {
     next: u64,
-    open: HashMap<u64, (UnixStream, JoinHandle<()>)>,
+    open: HashMap<u64, (Closer, JoinHandle<()>)>,
     closing: bool,
 }
 
@@ -462,26 +511,40 @@ impl Connections {
 
     /// Serves `stream` on a new thread.
     fn spawn(&self, stream: UnixStream, tx: Sender<Msg>) -> io::Result<()> {
+        let handle = stream.try_clone()?;
+        let stats = Arc::clone(&self.stats);
+        self.spawn_with(
+            Box::new(move || {
+                let _ = handle.shutdown(std::net::Shutdown::Both);
+            }),
+            move || conn::serve(stream, &tx, &stats),
+        )
+    }
+
+    /// Runs `serve` on a new connection thread; `close` ends its
+    /// transport at shutdown. Once shutdown has begun, closes it at once
+    /// instead.
+    fn spawn_with(&self, close: Closer, serve: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let mut state = self.lock();
         if state.closing {
+            close();
             return Ok(());
         }
         let id = state.next;
         state.next += 1;
-        let handle = stream.try_clone()?;
         let this = self.clone();
         let thread = thread::Builder::new()
             .name(format!("baud-conn-{id}"))
             .spawn(move || {
-                conn::serve(stream, &tx, &this.stats);
+                serve();
                 // Forget it unless shutdown has taken it to join.
                 this.lock().open.remove(&id);
             })?;
-        state.open.insert(id, (handle, thread));
+        state.open.insert(id, (close, thread));
         Ok(())
     }
 
-    /// Shuts every connection's socket down, which ends its thread's read,
+    /// Ends every connection's transport, which ends its thread's read,
     /// and waits for the threads.
     fn close_all(&self) {
         let open = {
@@ -489,8 +552,8 @@ impl Connections {
             state.closing = true;
             std::mem::take(&mut state.open)
         };
-        for (stream, _) in open.values() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        for (close, _) in open.values() {
+            close();
         }
         for (_, (_, thread)) in open {
             let _ = thread.join();
@@ -567,6 +630,6 @@ fn accept_loop(
 }
 
 /// Logs to stderr, which the service manager collects.
-fn log(args: fmt::Arguments<'_>) {
+pub(crate) fn log(args: fmt::Arguments<'_>) {
     eprintln!("{SERVER_NAME}: {args}");
 }

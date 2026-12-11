@@ -1,0 +1,20 @@
+[package]
+name = "baud-transport"
+version = "0.1.0"
+description = "Baud's network transport: mutual TLS 1.3 with pinned raw public keys over QUIC"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+baud-auth = { path = "../auth" }
+# aws-lc-rs is the provider rustls recommends and the only one with
+# post-quantum key exchange; ring stays the fallback if a cross-build fails
+# (spikes/rustls-rpk). No TLS 1.2: raw public keys are TLS 1.3 only.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

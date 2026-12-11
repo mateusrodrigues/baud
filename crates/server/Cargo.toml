@@ -37,4 +37,21 @@ rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "pty"
 # The daemon's SIGTERM and SIGINT handling: a handler that writes to the main
 # loop's wake-up socket, and nothing else.
 signal-hook = { version = "0.4.6", default-features = false }
+# The network listener (Unix only, like the daemon): device keys, scopes and
+# the authorized_devices parser; QUIC on its own small Tokio runtime with
+# mutual TLS 1.3 and pinned keys from baud-transport. The host key's file is
+# read and written through zeroized buffers.
+baud-auth = { path = "../auth" }
+baud-transport = { path = "../transport" }
+getrandom = "0.4.3"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.2"
 
+[dev-dependencies]
+# The network tests' clients: raw quinn and rustls for the malformed ones,
+# rcgen for keys and certificates baud-auth doesn't make (P-384, X.509).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
