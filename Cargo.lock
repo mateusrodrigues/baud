@@ -254,8 +254,10 @@ name = "baud-netsim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baud-auth",
  "baud-proto",
  "baud-server",
+ "baud-transport",
  "bytes",
  "quinn",
  "rcgen",

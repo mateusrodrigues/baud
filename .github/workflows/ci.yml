@@ -60,8 +60,9 @@ jobs:
         # crates/proto/, crates/osc/, crates/auth/ and crates/transport/.
         # baud-cli depends on baud-proto, and its tests on baud-server, all
         # inside `server`'s pattern. baud-netsim's server_gate example runs
-        # baud-server (and so everything it depends on), so `netsim`
-        # matches those too. When a crate gains a
+        # baud-server (and so everything it depends on) and, with --quic,
+        # clients on baud-transport and baud-auth, so `netsim` matches those
+        # too. When a crate gains a
         # path dependency on another workspace crate, add that crate's
         # directory to the dependent target's pattern.
         #
@@ -129,7 +130,8 @@ jobs:
 
   # fmt, clippy -D warnings, tests and the sync gates (simulated LAN and
   # 3G): the protocol prototype's, as the old netsim workflow ran it, and
-  # the real server's (#34), which is why server changes run this job too.
+  # the real server's (#34), on the local socket and over its QUIC
+  # listener (#180), which is why server changes run this job too.
   netsim:
     needs: changes
     if: needs.changes.outputs.netsim == 'true'
