@@ -1571,6 +1571,54 @@ async fn revoked_device_with_ticket_has_its_early_resync_dropped() {
     net.stop();
 }
 
+/// A refused resumed session whose handshake doesn't finish (here the gate
+/// holds the client's Finished) is closed anyway after the server's limit,
+/// 10 seconds. The close itself can't reach this client: the server hasn't
+/// validated its address, and has spent what it may send unvalidated. So
+/// the test lets the Finished through after the limit: the server's
+/// connection is gone by then, so the handshake never completes and the
+/// client never gets the code it would have had (1, after the handshake).
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_session_that_never_finishes_its_handshake_is_closed() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let other = key(KeyAlgorithm::P256);
+    let net = Net::start(&[(device.public_key(), "full"), (other.public_key(), "full")]);
+    let gate = Gate::new(net.addr).await;
+    let target = Target {
+        addr: gate.addr,
+        ..net.target()
+    };
+    let connector = connector(&device);
+    let (block, end) = session_with_output(&connector, &target).await;
+    net.set_devices(&[(other.public_key(), "full")]).await;
+
+    gate.hold();
+    let r = connector
+        .resync(&target, &resync_request(&block, end))
+        .await
+        .expect("the client's side of the handshake completes");
+    assert!(r.early);
+    wait_for(|| net.get(|s| &s.refused_by_recheck) == 1).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    gate.release();
+
+    let closed = timeout(Duration::from_secs(20), r.connection.closed())
+        .await
+        .expect("the client's connection didn't end");
+    eprintln!("the client's connection ended: {closed}");
+    assert!(
+        !matches!(
+            &closed,
+            quinn::ConnectionError::ApplicationClosed(c) if c.error_code == close::UNAUTHORIZED.into()
+        ),
+        "the server was still waiting for the handshake"
+    );
+    assert_eq!(net.get(|s| &s.handshakes), 1, "only the first connection");
+    assert_eq!(net.get(|s| &s.early_resyncs), 0);
+    assert_eq!(net.get(|s| &s.failed_handshakes), 0);
+    net.stop();
+}
+
 /// The client side of the resumption gap, with 0-RTT: a client that kept
 /// its session cache would send its early data to a server whose pin it
 /// dropped. The connector rebuilds its config when the pins change, so the

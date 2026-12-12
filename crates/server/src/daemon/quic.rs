@@ -15,9 +15,10 @@
 //!    ticket restored is looked up again as soon as the ClientHello is in;
 //!    a new session's once the handshake has succeeded. The connection is
 //!    registered for revocation first and checked after, so a reload can't
-//!    slip in between. A refused resumed session is closed only once its
+//!    slip in between. A refused resumed session is closed once its
 //!    handshake is over, so the client gets the close code (a close during
-//!    the handshake carries none); nothing it sent is read meanwhile.
+//!    the handshake carries none), or after 10 seconds if it isn't over by
+//!    then; nothing it sent is read meanwhile.
 //! 3. The control stream: the first bidirectional stream the client opens.
 //!    A resumed connection may open it in 0-RTT early data, with a resync
 //!    request (see below): then it is served from here on before the
@@ -101,6 +102,10 @@ const FRAME_QUEUE: usize = 64;
 /// How long a finished control stream may take to reach the client before
 /// the connection closes anyway.
 const LINGER: Duration = Duration::from_secs(2);
+
+/// How long a refused resumed session may take to finish its handshake
+/// before it is closed anyway (without a code the client can read).
+const REFUSED_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 
 /// The running listener.
 pub(super) struct Network {
@@ -327,12 +332,16 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
         match recheck(&connection, &ctx) {
             Ok(t) => trusted = Some(t),
             Err(why) => {
-                // Nothing is read. The close waits for the handshake, so a
-                // live client gets the code: a close during the handshake
-                // carries none (RFC 9000, section 10.2.3).
+                // Nothing is read. The close waits for the handshake, for
+                // at most REFUSED_HANDSHAKE_LIMIT, so a live client gets the
+                // code: a close during the handshake carries none (RFC 9000,
+                // section 10.2.3).
                 refused(&ctx, remote, &why);
-                if let Some(pending) = established.take() {
-                    pending.await;
+                if let Some(pending) = established.take()
+                    && tokio::time::timeout(REFUSED_HANDSHAKE_LIMIT, pending)
+                        .await
+                        .is_ok()
+                {
                     count(&ctx.stats, &connection, remote, outcome(&connection));
                 }
                 connection.close(close::UNAUTHORIZED.into(), b"not authorized");

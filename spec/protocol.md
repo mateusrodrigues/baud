@@ -68,13 +68,21 @@ and on loopback unless given an address.
   before reading any stream (as soon as the ClientHello is in), and a client
   builds a new TLS config (and session cache) whenever the keys it pins for
   a server change. A refused resumed session is closed once its handshake is
-  over, with close code 1; nothing it sent is read.
+  over, with close code 1, or after 10 seconds if it isn't over by then
+  (that close carries no code); nothing it sent is read. Tickets live in the
+  server's memory and each one works once: after a server restart a client
+  makes a full handshake. Stateless tickets, which would survive a restart,
+  are ruled out: they make early data replayable against the same server,
+  and rustls refuses early data with them.
 - **0-RTT**: a resumed connection may send one thing as early data: a
   **resync request** on the control stream, which is exactly the handshake
   line (`server.hello` with `"framing": "frames"`, a JSON object with nothing
   before it), then 1 to 16 control frames, each a `block.subscribe` request
   (with an id) whose params carry `resume` and optionally `scrollback`,
-  nothing else; 16 KiB at most. See
+  nothing else; 16 KiB at most. One subscribe per pane: a client resyncing
+  more than 16 panes subscribes to the rest after the handshake. The request
+  relies on pipelining (the subscribes follow the hello without waiting for
+  its answer). See
   [data-plane.md](data-plane.md#resuming). Early data is replayable, so
   until the handshake has completed successfully the server acts on that
   request and nothing else: the rest of the control stream waits, and the
@@ -166,8 +174,10 @@ bytes.
 
 1. The transport connects and authenticates (or, locally, the server checks
    peer credentials).
-2. The client sends the version handshake (below). Nothing else is allowed
-   until it succeeds.
+2. The client sends the version handshake (below). Nothing else takes
+   effect until it succeeds, but a client may send its next messages right
+   behind it without waiting for the answer (pipelining; see the rules
+   below).
 3. The client attaches to panes (`block.subscribe`) and receives a snapshot
    of each, then their output, on the data plane. See
    [data-plane.md](data-plane.md#attach).
@@ -234,6 +244,16 @@ connection:
 Rules:
 
 - The client MUST send `server.hello` before anything else, and only once.
+- The client MAY pipeline: send further messages right after the hello,
+  without waiting for its response, on any transport. The server handles them
+  in order after the hello, in the framing the hello asked for. QUIC 0-RTT
+  depends on this ([QUIC](#quic)).
+- If the hello fails, the server closes the connection after its error when
+  the failure is `unsupported_version`, and pipelined messages get no answer.
+  On any other failure the connection stays on lines: a pipelined request
+  gets `handshake_required`, and pipelined frames, which aren't lines, get
+  `parse_error`. A client that pipelined SHOULD close the connection on a
+  failed hello.
 - The server MUST answer any other request before a successful handshake with
   `handshake_required` (-32000), and MUST ignore notifications sent before it.
 - The server sends nothing on the data plane before the handshake succeeds.
