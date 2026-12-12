@@ -981,8 +981,28 @@ impl Gate {
             let (mut up_queue, mut down_queue): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (vec![], vec![]);
             let mut seen_0rtt = false;
             let (mut up, mut down) = (vec![0u8; 65536], vec![0u8; 65536]);
+            // The state the packets are handled in: changed only by
+            // `hold`/`release`, which go first, so a packet is never
+            // handled against a newer hold than `seen_0rtt` belongs to.
+            let mut holding = false;
             loop {
                 tokio::select! {
+                    biased;
+                    r = rx.changed() => {
+                        if r.is_err() { return }
+                        holding = *rx.borrow_and_update();
+                        seen_0rtt = false;
+                        if !holding {
+                            for d in up_queue.drain(..) {
+                                let _ = back.send(&d).await;
+                            }
+                            if let Some(c) = client {
+                                for d in down_queue.drain(..) {
+                                    let _ = front.send_to(&d, c).await;
+                                }
+                            }
+                        }
+                    }
                     r = front.recv_from(&mut up) => {
                         let Ok((n, src)) = r else { return };
                         client = Some(src);
@@ -991,7 +1011,6 @@ impl Gate {
                         if types.first().is_some_and(|&t| t <= 1) {
                             recorded.lock().unwrap().push(dgram.to_vec());
                         }
-                        let holding = *rx.borrow();
                         if holding && types.iter().any(|&t| t >= 2) {
                             up_queue.push(dgram.to_vec());
                         } else {
@@ -1006,25 +1025,10 @@ impl Gate {
                     }
                     r = back.recv(&mut down) => {
                         let Ok(n) = r else { return };
-                        if *rx.borrow() && !seen_0rtt {
+                        if holding && !seen_0rtt {
                             down_queue.push(down[..n].to_vec());
                         } else if let Some(c) = client {
                             let _ = front.send_to(&down[..n], c).await;
-                        }
-                    }
-                    r = rx.changed() => {
-                        if r.is_err() { return }
-                        if *rx.borrow() {
-                            seen_0rtt = false;
-                        } else {
-                            for d in up_queue.drain(..) {
-                                let _ = back.send(&d).await;
-                            }
-                            if let Some(c) = client {
-                                for d in down_queue.drain(..) {
-                                    let _ = front.send_to(&d, c).await;
-                                }
-                            }
                         }
                     }
                 }
@@ -1414,6 +1418,109 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
     assert_eq!(net.get(|s| &s.handshakes), handshakes + 1);
     c.conn.close(0u32.into(), b"");
     sessions.conn.close(0u32.into(), b"");
+    net.stop();
+}
+
+/// The same client as above, but its handshake fails while what it sent
+/// beyond the resync is held: the device is revoked mid-handshake. The
+/// held call and the input stream are dropped unread: no session is made
+/// and the pane gets no input.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_early_data_is_dropped_when_the_handshake_fails() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let watcher = key(KeyAlgorithm::P256);
+    let net = Net::start(&[
+        (device.public_key(), "full"),
+        (watcher.public_key(), "full"),
+    ]);
+    let gate = Gate::new(net.addr).await;
+    let tls = baud_transport::client_config(signer(&device), vec![net.host.clone()]).unwrap();
+    let config =
+        quinn::ClientConfig::new(Arc::new(baud_transport::quic_client_crypto(tls).unwrap()));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connect = || {
+        ep.connect_with(config.clone(), gate.addr, SERVER_NAME)
+            .unwrap()
+    };
+    let mut first = Client::hello(connect().await.unwrap()).await.unwrap();
+    let new: SessionCreateResult =
+        serde_json::from_value(first.ok("session.create", json!({})).await).unwrap();
+    first.conn.close(0u32.into(), b"");
+
+    // The watcher (another device, not through the gate) sees the sessions
+    // and the pane's output offset.
+    let mut watch = Client::connect(&connector(&watcher), &net.target())
+        .await
+        .unwrap();
+    let count = |list: &Value| list["sessions"].as_array().map(Vec::len);
+    let offset = |sub: Value| -> (u64, u32) {
+        let sub: SubscribeResult = serde_json::from_value(sub).unwrap();
+        (sub.offset, sub.pane)
+    };
+    assert_eq!(count(&watch.ok("session.list", json!({})).await), Some(1));
+    let (before, pane) = offset(
+        watch
+            .ok("block.subscribe", json!({"block": new.block}))
+            .await,
+    );
+    watch.ok("block.unsubscribe", json!({"pane": pane})).await;
+
+    gate.hold();
+    let (conn, _accepted) = connect().into_0rtt().unwrap_or_else(|_| panic!("no 0-RTT"));
+    let (mut control, _recv) = conn.open_bi().await.unwrap();
+    let mut early = resync_request(&new.block, 0).as_bytes().to_vec();
+    early.extend(
+        Frame::Control(
+            json!({"jsonrpc": "2.0", "id": 7, "method": "session.create", "params": {}})
+                .to_string(),
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    control.write_all(&early).await.unwrap();
+    let mut input = conn.open_uni().await.unwrap();
+    let pane = PaneHandle::new(1).unwrap();
+    input
+        .write_all(
+            &Frame::Input {
+                pane,
+                offset: 0,
+                data: b"early-input\n".to_vec(),
+            }
+            .to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_for(|| net.get(|s| &s.early_held) == 1).await;
+    assert_eq!(net.get(|s| &s.early_resyncs), 1);
+    let handshakes = net.get(|s| &s.handshakes);
+
+    // Revoked mid-handshake: the server closes the connection, so its
+    // handshake fails. Then the held packets go through, too late.
+    net.set_devices(&[(watcher.public_key(), "full")]).await;
+    wait_for(|| net.get(|s| &s.closed_by_reload) == 1).await;
+    gate.release();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(
+        net.get(|s| &s.handshakes),
+        handshakes,
+        "the handshake completed"
+    );
+    assert_eq!(
+        count(&watch.ok("session.list", json!({})).await),
+        Some(1),
+        "the held session.create ran"
+    );
+    let (after, _) = offset(
+        watch
+            .ok("block.subscribe", json!({"block": new.block}))
+            .await,
+    );
+    assert_eq!(after, before, "the held input reached the pane");
+    conn.close(0u32.into(), b"");
+    watch.conn.close(0u32.into(), b"");
     net.stop();
 }
 

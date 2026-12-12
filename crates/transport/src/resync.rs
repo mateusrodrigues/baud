@@ -17,8 +17,8 @@
 //!    `"framing": "frames"`, as a JSON object with nothing before it,
 //!    then `\n`;
 //! 2. one to [`MAX_SUBSCRIBES`] control frames, each a `block.subscribe`
-//!    request whose params carry `resume` (and optionally `scrollback`,
-//!    nothing else),
+//!    request (with an id, a number or a string) whose params carry
+//!    `resume` (and optionally `scrollback`, nothing else),
 //!
 //! [`MAX_EARLY_BYTES`] at most in all. Nothing else is part of it: not a
 //! subscribe without `resume`, not `block.scrollback`, not a notification,
@@ -51,7 +51,7 @@
 use baud_proto::frame::{self, Frame};
 use baud_proto::methods::block::{Subscribe, SubscribeParams};
 use baud_proto::methods::{Framing, Hello, HelloParams, Method};
-use baud_proto::{Id, Message, Request};
+use baud_proto::{Message, Request};
 
 /// The most `block.subscribe` requests one resync request carries.
 pub const MAX_SUBSCRIBES: usize = 16;
@@ -281,7 +281,7 @@ impl Scanner {
 /// `text` as a request (with an id) for `method`.
 fn request(text: &str, method: &str) -> Option<Request> {
     match Message::parse(text) {
-        Ok(Message::Request(r)) if r.method == method && !matches!(r.id, Id::String(_)) => Some(r),
+        Ok(Message::Request(r)) if r.method == method => Some(r),
         _ => None,
     }
 }
@@ -433,8 +433,6 @@ mod tests {
                 "protocol": {"min": 0, "max": 0}, "client": {"name": "t", "version": "0"}}})), 0),
             ("a hello notification", line(json!({"jsonrpc": "2.0", "method": "server.hello", "params": {
                 "protocol": {"min": 0, "max": 0}, "client": {"name": "t", "version": "0"}, "framing": "frames"}})), 0),
-            ("a hello with a string id", line(json!({"jsonrpc": "2.0", "id": "x", "method": "server.hello", "params": {
-                "protocol": {"min": 0, "max": 0}, "client": {"name": "t", "version": "0"}, "framing": "frames"}})), 0),
             ("not JSON", b"hello\n".to_vec(), 0),
             ("a subscribe without resume", [h.clone(), sub(json!({"block": "b"}))].concat(), h.len()),
             ("a subscribe with null resume", [h.clone(), sub(json!({"block": "b", "resume": null}))].concat(), h.len()),
@@ -449,6 +447,19 @@ mod tests {
         for (what, bytes, released) in cases {
             assert_eq!(scan(&bytes), (released, Scan::Stop), "{what}");
         }
+    }
+
+    /// Request ids may be strings, as anywhere in JSON-RPC.
+    #[test]
+    fn string_ids_are_released() {
+        let bytes = [
+            line(json!({"jsonrpc": "2.0", "id": "h", "method": "server.hello", "params": {
+                "protocol": {"min": 0, "max": 0}, "client": {"name": "t", "version": "0"}, "framing": "frames"}})),
+            control(json!({"jsonrpc": "2.0", "id": "s1", "method": "block.subscribe",
+                "params": {"block": "b", "resume": 3}})),
+        ]
+        .concat();
+        assert_eq!(scan(&bytes), (bytes.len(), Scan::NeedMore));
     }
 
     #[test]

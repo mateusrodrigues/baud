@@ -159,6 +159,19 @@ impl Connector {
                             early: true,
                         });
                     }
+                    // The handshake ended, refusing the early data, before
+                    // the stream was opened: it is a live 1-RTT stream, and
+                    // the request already went out on it. (On a client,
+                    // `is_0rtt()` says whether the stream was opened before
+                    // the handshake completed.)
+                    (Ok((send, recv)), false) if !recv.is_0rtt() => {
+                        return Ok(Resynced {
+                            connection,
+                            send,
+                            recv,
+                            early: false,
+                        });
+                    }
                     (Err(e), true) => return Err(e),
                     // The server refused the early data, and quinn dropped
                     // the streams opened in it: send it again.
