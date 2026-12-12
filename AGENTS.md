@@ -53,14 +53,16 @@ Push relay and distro packaging live in separate repos.
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
-  through it), and the QUIC network listener (off unless enabled; its
+  through it), the QUIC network listener (off unless enabled; its
   config, the authorized_devices table it reloads, the host key and each
   connection's `Authority` are in `network`, the listener itself in
   `daemon::quic`, which bridges QUIC streams into the same connection
   code, and before the handshake completes lets 0-RTT data through only as
-  far as a resync request). The `baud-server` binary (`src/main.rs`) starts it and stops on
-  SIGTERM or SIGINT (`--quic` turns the listener on). Feature `ghostty`
-  switches it to libghostty-vt.
+  far as a resync request), and OSC 7577 in the server (`resume`: each
+  PTY's token, none as root, and checking a report's owner; it keeps
+  records and resumes nothing yet). The `baud-server` binary
+  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
+  the listener on). Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window
@@ -78,10 +80,12 @@ Push relay and distro packaging live in separate repos.
   plane's binary frames, snapshot header included (`frame`, spec in
   `spec/data-plane.md`).
 - `crates/osc` (`baud-osc`): OSC 7501 (program status): the parser and
-  the per-block `StatusTable` with roll-up; pure, no I/O, hostile input
-  never panics. The server parses on each pane thread and publishes the
-  table's changes as `StatusChanged` events. Spec and vectors in
-  `spec/osc-7501.md` and `spec/vectors/`.
+  the per-block `StatusTable` with roll-up; and OSC 7577 (program resume,
+  `resume`): the token, the MAC check, the strict parser and the per-block
+  `ResumeTable` of records. Pure, no I/O, hostile input never panics. The
+  server parses both on each pane thread and publishes the tables' changes
+  as `StatusChanged` and `ResumeChanged` events. Spec and vectors in
+  `spec/osc-7501.md`, `spec/osc-7577.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
   far the key and scope types, the authorized_devices parser
   (`authorized_devices`), the opt-in `~/.ssh/authorized_keys` parser

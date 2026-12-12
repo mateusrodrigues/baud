@@ -1,4 +1,6 @@
-//! The `key=value:key=value` body shared by OSC 7501 and OSC 7577.
+//! The `key=value:key=value` body of OSC 7501. (OSC 7577 uses the same
+//! grammar strictly, without stripping whitespace or capping keys, so it
+//! splits its own pairs; see `resume`.)
 //!
 //! ```text
 //! pairs := pair (":" pair)*
