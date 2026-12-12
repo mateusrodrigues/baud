@@ -318,8 +318,10 @@ name = "baud-transport"
 version = "0.1.0"
 dependencies = [
  "baud-auth",
+ "baud-proto",
  "quinn",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

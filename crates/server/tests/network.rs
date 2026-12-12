@@ -2,10 +2,10 @@
 //! on loopback, and clients built from `baud-transport`, as a paired device
 //! would be.
 //!
-//! Ported from the rustls spike (`spikes/rustls-rpk/tests`, issue #8): the
-//! negative handshake cases (unpinned keys both ways, wrong key types, no
-//! certificate fallback, no client key, wrong or missing ALPN) and the
-//! resumption gap on both sides. Every listener binds 127.0.0.1 and
+//! Ported from the rustls spike (issue #8, PR #132): the negative handshake
+//! cases (unpinned keys both ways, wrong key types, no certificate
+//! fallback, no client key, wrong or missing ALPN), the resumption gap on
+//! both sides, and the 0-RTT tests with the `Gate` relay. Every listener binds 127.0.0.1 and
 //! requires a pinned key; none runs without key authentication.
 
 #![cfg(unix)]
@@ -19,15 +19,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
+use baud_proto::VersionRange;
 use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::SubscribeResult;
 use baud_proto::methods::session::SessionCreateResult;
+use baud_proto::methods::{Framing, HelloParams, Software};
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::listener::BindError;
 use baud_server::network::{NetworkConfig, NetworkStats};
 use baud_server::pty::PtyCommand;
-use baud_transport::client::{Connector, Server as Target};
+use baud_transport::client::{ConnectError, Connector, Resynced, Server as Target};
+use baud_transport::resync::{ResumePane, Resync};
 use baud_transport::{ALPN, KeySigner, SERVER_NAME, close};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -300,11 +303,7 @@ struct Client {
 impl Client {
     /// Connects and says hello, asking for frames.
     async fn connect(connector: &Connector, target: &Target<'_>) -> Result<Self, String> {
-        let conn = connector
-            .connect(target)
-            .map_err(|e| e.to_string())?
-            .await
-            .map_err(|e| e.to_string())?;
+        let conn = connector.connect(target).await.map_err(|e| e.to_string())?;
         Self::hello(conn).await
     }
 
@@ -498,11 +497,7 @@ async fn paired_device_attaches_over_quic() {
 async fn unsupported_version_reaches_the_client() {
     let device = key(KeyAlgorithm::Ed25519);
     let net = Net::start(&[(device.public_key(), "full")]);
-    let conn = connector(&device)
-        .connect(&net.target())
-        .unwrap()
-        .await
-        .unwrap();
+    let conn = connector(&device).connect(&net.target()).await.unwrap();
     let (mut control, recv) = conn.open_bi().await.unwrap();
     let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "server.hello", "params": {
         "protocol": {"min": 999, "max": 999},
@@ -763,7 +758,7 @@ async fn client_refuses_wrong_servers() {
             addr,
             pins: &pins,
         };
-        let r = connector.connect(&target).unwrap().await;
+        let r = connector.connect(&target).await;
         let e = r.expect_err(what).to_string();
         assert!(
             accept.await.unwrap().is_err(),
@@ -819,11 +814,8 @@ async fn revoked_device_with_ticket_is_refused_by_recheck() {
         0,
         "the handshake resumed, so the verifier never saw the key"
     );
-    assert_eq!(
-        net.get(|s| &s.handshakes),
-        2,
-        "TLS accepted the resumed session"
-    );
+    // The refusal waits for the end of the handshake, to send its code.
+    wait_for(|| net.get(|s| &s.handshakes) == 2).await;
     assert_eq!(
         net.get(|s| &s.served),
         1,
@@ -831,7 +823,7 @@ async fn revoked_device_with_ticket_is_refused_by_recheck() {
     );
 
     // The close says why: the connection was established, then refused.
-    let conn = connector.connect(&net.target()).unwrap().await.unwrap();
+    let conn = connector.connect(&net.target()).await.unwrap();
     assert_eq!(closed_code(&conn).await, Some(close::UNAUTHORIZED));
 
     // Without a ticket the verifier refuses it in the handshake.
@@ -898,7 +890,7 @@ async fn client_rebuilds_config_when_server_pins_change() {
         pins: &rotated,
         ..net.target()
     };
-    let e = match connector.connect(&target).unwrap().await {
+    let e = match connector.connect(&target).await {
         Ok(conn) => Client::hello(conn).await.err().unwrap(),
         Err(e) => e.to_string(),
     };
@@ -953,6 +945,968 @@ impl rustls::client::danger::ServerCertVerifier for Toggle {
     fn requires_raw_public_keys(&self) -> bool {
         true
     }
+}
+
+// ---- 0-RTT: early data carries a resync request only ----
+
+/// A loopback UDP relay between a client and the server that can hold back
+/// the client's Handshake and 1-RTT packets, so the client's Finished
+/// doesn't reach the server: the server then handles 0-RTT data while its
+/// handshake is still running, whatever the timing. It can also record the
+/// client's first flight (Initial and 0-RTT packets), to replay it.
+/// From the rustls spike (issue #8).
+///
+/// While holding, it also keeps the server's packets back until the client
+/// has sent a 0-RTT packet: a client that gets the server's flight first
+/// has 1-RTT keys by the time it writes, and sends its "early" data as
+/// 1-RTT (which a busy test machine makes happen now and then).
+struct Gate {
+    addr: SocketAddr,
+    hold: tokio::sync::watch::Sender<bool>,
+    flight: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Gate {
+    async fn new(server: SocketAddr) -> Self {
+        use tokio::net::UdpSocket;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(server).await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let (hold, mut rx) = tokio::sync::watch::channel(false);
+        let flight = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&flight);
+        tokio::spawn(async move {
+            let mut client = None;
+            let (mut up_queue, mut down_queue): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (vec![], vec![]);
+            let mut seen_0rtt = false;
+            let (mut up, mut down) = (vec![0u8; 65536], vec![0u8; 65536]);
+            // The state the packets are handled in: changed only by
+            // `hold`/`release`, which go first, so a packet is never
+            // handled against a newer hold than `seen_0rtt` belongs to.
+            let mut holding = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    r = rx.changed() => {
+                        if r.is_err() { return }
+                        holding = *rx.borrow_and_update();
+                        seen_0rtt = false;
+                        if !holding {
+                            for d in up_queue.drain(..) {
+                                let _ = back.send(&d).await;
+                            }
+                            if let Some(c) = client {
+                                for d in down_queue.drain(..) {
+                                    let _ = front.send_to(&d, c).await;
+                                }
+                            }
+                        }
+                    }
+                    r = front.recv_from(&mut up) => {
+                        let Ok((n, src)) = r else { return };
+                        client = Some(src);
+                        let dgram = &up[..n];
+                        let types = packet_types(dgram);
+                        if types.first().is_some_and(|&t| t <= 1) {
+                            recorded.lock().unwrap().push(dgram.to_vec());
+                        }
+                        if holding && types.iter().any(|&t| t >= 2) {
+                            up_queue.push(dgram.to_vec());
+                        } else {
+                            let _ = back.send(dgram).await;
+                        }
+                        if holding && !seen_0rtt && types.contains(&1) {
+                            seen_0rtt = true;
+                            for d in down_queue.drain(..) {
+                                let _ = front.send_to(&d, src).await;
+                            }
+                        }
+                    }
+                    r = back.recv(&mut down) => {
+                        let Ok(n) = r else { return };
+                        if holding && !seen_0rtt {
+                            down_queue.push(down[..n].to_vec());
+                        } else if let Some(c) = client {
+                            let _ = front.send_to(&down[..n], c).await;
+                        }
+                    }
+                }
+            }
+        });
+        Self { addr, hold, flight }
+    }
+
+    /// Starts holding: the client's Handshake and 1-RTT packets, and the
+    /// server's packets until the client has sent 0-RTT.
+    fn hold(&self) {
+        self.hold.send_replace(true);
+    }
+
+    /// Forwards the queued packets and stops holding.
+    fn release(&self) {
+        self.hold.send_replace(false);
+    }
+
+    /// Forgets the recorded flights.
+    fn clear(&self) {
+        self.flight.lock().unwrap().clear();
+    }
+
+    /// The client's datagrams that started with an Initial or 0-RTT
+    /// packet, since the last `clear`.
+    fn flight(&self) -> Vec<Vec<u8>> {
+        self.flight.lock().unwrap().clone()
+    }
+}
+
+/// QUIC variable-length integer: (value, bytes used).
+fn varint(b: &[u8]) -> Option<(usize, usize)> {
+    let first = *b.first()?;
+    let len = 1usize << (first >> 6);
+    let mut v = u64::from(first & 0x3f);
+    for &x in b.get(1..len)? {
+        v = (v << 8) | u64::from(x);
+    }
+    Some((usize::try_from(v).ok()?, len))
+}
+
+/// The packet types in a (possibly coalesced) QUIC v1 datagram: 0 Initial,
+/// 1 0-RTT, 2 Handshake, 3 Retry, 4 a short header (1-RTT), which ends it.
+/// Unparseable input counts as 1-RTT, so the gate errs on holding.
+fn packet_types(mut d: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    while let Some(&b0) = d.first() {
+        if b0 & 0x80 == 0 {
+            types.push(4);
+            break;
+        }
+        let ty = (b0 >> 4) & 0x03;
+        let parse = || -> Option<usize> {
+            let mut i = 5; // first byte + version
+            i += 1 + usize::from(*d.get(i)?); // DCID
+            i += 1 + usize::from(*d.get(i)?); // SCID
+            if ty == 0 {
+                let (tok, n) = varint(d.get(i..)?)?; // Initial token
+                i += n + tok;
+            }
+            let (len, n) = varint(d.get(i..)?)?;
+            Some(i + n + len)
+        };
+        match parse() {
+            Some(end) if end <= d.len() => {
+                types.push(ty);
+                d = &d[end..];
+            }
+            _ => {
+                types.push(4);
+                break;
+            }
+        }
+    }
+    types
+}
+
+fn resync_hello() -> HelloParams {
+    HelloParams {
+        protocol: VersionRange {
+            min: PROTOCOL_VERSION,
+            max: PROTOCOL_VERSION,
+        },
+        client: Software {
+            name: "baud-test".into(),
+            version: "0".into(),
+        },
+        framing: Framing::Frames,
+    }
+}
+
+/// The resync request for `block` from output offset `resume`.
+fn resync_request(block: &str, resume: u64) -> Resync {
+    let pane = ResumePane {
+        block: block.to_owned(),
+        resume,
+        scrollback: None,
+    };
+    Resync::new(&resync_hello(), &[pane]).unwrap()
+}
+
+/// A session whose pane's output is `ready\r\nready\r\n` (the terminal's
+/// echo, then `cat`'s), made over a connection with a full handshake, which
+/// also leaves the connector a ticket. Returns the block and its output
+/// offset.
+async fn session_with_output(connector: &Connector, target: &Target<'_>) -> (String, u64) {
+    let mut c = Client::connect(connector, target).await.unwrap();
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({})).await).unwrap();
+    let sub: SubscribeResult =
+        serde_json::from_value(c.ok("block.subscribe", json!({"block": new.block})).await).unwrap();
+    let pane = PaneHandle::new(sub.pane).unwrap();
+    let mut stream = Incoming::new(
+        timeout(TIMEOUT, c.conn.accept_uni())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    c.send_input(&Frame::Input {
+        pane,
+        offset: 0,
+        data: b"ready\n".to_vec(),
+    })
+    .await;
+    let mut output = Vec::new();
+    let mut end = 0;
+    while String::from_utf8_lossy(&output).matches("ready").count() < 2 {
+        match stream.frame().await.unwrap() {
+            Some(Frame::Snapshot { offset, more, .. }) if !more => {
+                c.send_input(&Frame::Ack {
+                    pane,
+                    acked: FrameType::Snapshot,
+                    seq: offset,
+                })
+                .await;
+            }
+            Some(Frame::Output { offset, data, .. }) => {
+                c.send_input(&Frame::Ack {
+                    pane,
+                    acked: FrameType::Output,
+                    seq: offset,
+                })
+                .await;
+                end = offset + data.len() as u64;
+                output.extend_from_slice(&data);
+            }
+            Some(_) => {}
+            None => panic!("the pane's stream ended"),
+        }
+    }
+    c.ok("block.unsubscribe", json!({"pane": pane.get()})).await;
+    c.conn.close(0u32.into(), b"");
+    (new.block, end)
+}
+
+/// Reads a resync's replies: the handshake's line, then the subscribe's
+/// result, and returns a client to go on with.
+async fn resync_replies(r: Resynced) -> (Client, SubscribeResult) {
+    let mut replies = Incoming::new(r.recv);
+    let hello = replies.line().await.unwrap();
+    assert_eq!(hello["id"], json!(Resync::HELLO_ID), "{hello}");
+    assert_eq!(
+        hello["result"]["protocol"],
+        json!(PROTOCOL_VERSION),
+        "{hello}"
+    );
+    let sub = match replies.frame().await.unwrap() {
+        Some(Frame::Control(text)) => {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["id"], json!(Resync::subscribe_id(0)), "{v}");
+            serde_json::from_value(v["result"].clone()).unwrap_or_else(|e| panic!("{e}: {v}"))
+        }
+        other => panic!("expected the subscribe's result, got {other:?}"),
+    };
+    let client = Client {
+        conn: r.connection,
+        control: r.send,
+        replies,
+        input: None,
+        next_id: 100,
+    };
+    (client, sub)
+}
+
+/// Reads a pane's stream until its output (from `from`) contains `want`.
+async fn read_output(c: &Client, from: u64, want: &str) -> Incoming {
+    let mut stream = Incoming::new(
+        timeout(TIMEOUT, c.conn.accept_uni())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let mut output = Vec::new();
+    while !String::from_utf8_lossy(&output).contains(want) {
+        match stream.frame().await.unwrap() {
+            Some(Frame::Output { offset, data, .. }) => {
+                assert_eq!(offset, from + output.len() as u64);
+                output.extend_from_slice(&data);
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+    }
+    stream
+}
+
+/// Waits until the server has acted on an early resync, checks its
+/// handshake hasn't completed, and lets the client's held packets through.
+async fn release_after_early_resync(net: &Net, gate: &Gate, early: u64, handshakes: u64) {
+    wait_for(|| net.get(|s| &s.early_resyncs) == early).await;
+    assert_eq!(
+        net.get(|s| &s.handshakes),
+        handshakes,
+        "the server's handshake completed while the gate held the client's Finished"
+    );
+    gate.release();
+}
+
+/// A resync request goes out as 0-RTT once the client holds a ticket, and
+/// the server acts on it while its handshake is still running (the gate
+/// holds the client's Finished): the replies and the pane's output from
+/// the resumed offset come back, with no snapshot. Without a ticket the
+/// same call makes a full handshake first. Both key types.
+#[tokio::test(flavor = "multi_thread")]
+async fn resync_in_zero_rtt_is_served_before_the_handshake_completes() {
+    for alg in [KeyAlgorithm::Ed25519, KeyAlgorithm::P256] {
+        let device = key(alg);
+        let net = Net::start(&[(device.public_key(), "full")]);
+        let gate = Gate::new(net.addr).await;
+        let target = Target {
+            addr: gate.addr,
+            ..net.target()
+        };
+        let connector = connector(&device);
+        let (block, end) = session_with_output(&connector, &target).await;
+
+        // No ticket (a new connector): the resync waits for the handshake.
+        let fresh = self::connector(&device);
+        let r = fresh
+            .resync(&target, &resync_request(&block, end))
+            .await
+            .unwrap();
+        assert!(!r.early, "{alg:?}: 0-RTT without a ticket");
+        let (c, sub) = resync_replies(r).await;
+        assert!(!sub.snapshot && sub.offset == end, "{alg:?}: {sub:?}");
+        c.conn.close(0u32.into(), b"");
+        assert_eq!(net.get(|s| &s.early_resyncs), 0);
+
+        // With a ticket, and the client's Finished held back: from offset
+        // 0, so the output comes again.
+        let handshakes = net.get(|s| &s.handshakes);
+        gate.hold();
+        let request = resync_request(&block, 0);
+        let (r, ()) = tokio::join!(
+            connector.resync(&target, &request),
+            release_after_early_resync(&net, &gate, 1, handshakes),
+        );
+        let r = r.unwrap();
+        assert!(r.early, "{alg:?}: the resync didn't go out as 0-RTT");
+        let (mut c, sub) = resync_replies(r).await;
+        assert!(!sub.snapshot && sub.offset == 0, "{alg:?}: {sub:?}");
+        read_output(&c, 0, "ready\r\nready").await;
+
+        // The connection goes on as any other once the handshake is done.
+        wait_for(|| net.get(|s| &s.handshakes) == handshakes + 1).await;
+        let list = c.ok("session.list", json!({})).await;
+        assert!(list.to_string().contains(&block), "{list}");
+        assert_eq!(net.get(|s| &s.early_held), 0);
+        assert_eq!(net.get(|s| &s.failed_handshakes), 0);
+        c.conn.close(0u32.into(), b"");
+        net.stop();
+    }
+}
+
+/// A 0-RTT client that sends more than a resync: a call and input on the
+/// control stream after the resync, and an input stream. Before its
+/// handshake completes the server acts on the resync only; the rest waits
+/// until the handshake has succeeded. (The server can't tell 0-RTT bytes
+/// from 1-RTT ones once it has, so they are handled then, late.)
+#[tokio::test(flavor = "multi_thread")]
+async fn early_data_beyond_a_resync_waits_for_the_handshake() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let watcher = key(KeyAlgorithm::P256);
+    let net = Net::start(&[
+        (device.public_key(), "full"),
+        (watcher.public_key(), "full"),
+    ]);
+    let gate = Gate::new(net.addr).await;
+
+    // A raw client on the transport's config, which can send anything in
+    // 0-RTT: the connector only sends a resync.
+    let tls = baud_transport::client_config(signer(&device), vec![net.host.clone()]).unwrap();
+    let config =
+        quinn::ClientConfig::new(Arc::new(baud_transport::quic_client_crypto(tls).unwrap()));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connect = || {
+        ep.connect_with(config.clone(), gate.addr, SERVER_NAME)
+            .unwrap()
+    };
+    let mut first = Client::hello(connect().await.unwrap()).await.unwrap();
+    let new: SessionCreateResult =
+        serde_json::from_value(first.ok("session.create", json!({})).await).unwrap();
+    first.conn.close(0u32.into(), b"");
+
+    let mut sessions = Client::connect(&connector(&watcher), &net.target())
+        .await
+        .unwrap();
+    let count = |list: &Value| list["sessions"].as_array().map(Vec::len);
+    assert_eq!(
+        count(&sessions.ok("session.list", json!({})).await),
+        Some(1)
+    );
+
+    gate.hold();
+    let handshakes = net.get(|s| &s.handshakes);
+    let (conn, accepted) = connect().into_0rtt().unwrap_or_else(|_| panic!("no 0-RTT"));
+    let (mut control, recv) = conn.open_bi().await.unwrap();
+    let pane = PaneHandle::new(1).unwrap();
+    let mut early = resync_request(&new.block, 0).as_bytes().to_vec();
+    early.extend(
+        Frame::Control(
+            json!({"jsonrpc": "2.0", "id": 7, "method": "session.create", "params": {}})
+                .to_string(),
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    control.write_all(&early).await.unwrap();
+    let mut input = conn.open_uni().await.unwrap();
+    input
+        .write_all(
+            &Frame::Input {
+                pane,
+                offset: 0,
+                data: b"early-input\n".to_vec(),
+            }
+            .to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // The server acted on the resync, held the rest, and hasn't finished
+    // its handshake.
+    wait_for(|| net.get(|s| &s.early_held) == 1).await;
+    assert_eq!(net.get(|s| &s.early_resyncs), 1);
+    assert_eq!(net.get(|s| &s.handshakes), handshakes);
+    let mut replies = Incoming::new(recv);
+    assert_eq!(replies.line().await.unwrap()["id"], json!(Resync::HELLO_ID));
+    match replies.frame().await.unwrap() {
+        Some(Frame::Control(t)) => {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["id"], json!(1), "{v}");
+            assert_eq!(v["result"]["pane"], json!(1), "{v}");
+        }
+        other => panic!("expected the subscribe's result, got {other:?}"),
+    }
+    assert_eq!(
+        count(&sessions.ok("session.list", json!({})).await),
+        Some(1),
+        "session.create ran before the handshake completed"
+    );
+
+    // Once the handshake has succeeded, what waited is handled.
+    gate.release();
+    assert!(accepted.await, "the server refused the early data");
+    match replies.frame().await.unwrap() {
+        Some(Frame::Control(t)) => {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["id"], json!(7), "{v}");
+            assert!(v.get("result").is_some(), "{v}");
+        }
+        other => panic!("expected session.create's result, got {other:?}"),
+    }
+    assert_eq!(
+        count(&sessions.ok("session.list", json!({})).await),
+        Some(2)
+    );
+    let c = Client {
+        conn,
+        control,
+        replies,
+        input: None,
+        next_id: 100,
+    };
+    read_output(&c, 0, "early-input\r\nearly-input").await;
+    assert_eq!(net.get(|s| &s.handshakes), handshakes + 1);
+    c.conn.close(0u32.into(), b"");
+    sessions.conn.close(0u32.into(), b"");
+    net.stop();
+}
+
+/// The same client as above, but its handshake fails while what it sent
+/// beyond the resync is held: the device is revoked mid-handshake. The
+/// held call and the input stream are dropped unread: no session is made
+/// and the pane gets no input.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_early_data_is_dropped_when_the_handshake_fails() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let watcher = key(KeyAlgorithm::P256);
+    let net = Net::start(&[
+        (device.public_key(), "full"),
+        (watcher.public_key(), "full"),
+    ]);
+    let gate = Gate::new(net.addr).await;
+    let tls = baud_transport::client_config(signer(&device), vec![net.host.clone()]).unwrap();
+    let config =
+        quinn::ClientConfig::new(Arc::new(baud_transport::quic_client_crypto(tls).unwrap()));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connect = || {
+        ep.connect_with(config.clone(), gate.addr, SERVER_NAME)
+            .unwrap()
+    };
+    let mut first = Client::hello(connect().await.unwrap()).await.unwrap();
+    let new: SessionCreateResult =
+        serde_json::from_value(first.ok("session.create", json!({})).await).unwrap();
+    first.conn.close(0u32.into(), b"");
+
+    // The watcher (another device, not through the gate) sees the sessions
+    // and the pane's output offset.
+    let mut watch = Client::connect(&connector(&watcher), &net.target())
+        .await
+        .unwrap();
+    let count = |list: &Value| list["sessions"].as_array().map(Vec::len);
+    let offset = |sub: Value| -> (u64, u32) {
+        let sub: SubscribeResult = serde_json::from_value(sub).unwrap();
+        (sub.offset, sub.pane)
+    };
+    assert_eq!(count(&watch.ok("session.list", json!({})).await), Some(1));
+    let (before, pane) = offset(
+        watch
+            .ok("block.subscribe", json!({"block": new.block}))
+            .await,
+    );
+    watch.ok("block.unsubscribe", json!({"pane": pane})).await;
+
+    gate.hold();
+    let (conn, _accepted) = connect().into_0rtt().unwrap_or_else(|_| panic!("no 0-RTT"));
+    let (mut control, _recv) = conn.open_bi().await.unwrap();
+    let mut early = resync_request(&new.block, 0).as_bytes().to_vec();
+    early.extend(
+        Frame::Control(
+            json!({"jsonrpc": "2.0", "id": 7, "method": "session.create", "params": {}})
+                .to_string(),
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    control.write_all(&early).await.unwrap();
+    let mut input = conn.open_uni().await.unwrap();
+    let pane = PaneHandle::new(1).unwrap();
+    input
+        .write_all(
+            &Frame::Input {
+                pane,
+                offset: 0,
+                data: b"early-input\n".to_vec(),
+            }
+            .to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    wait_for(|| net.get(|s| &s.early_held) == 1).await;
+    assert_eq!(net.get(|s| &s.early_resyncs), 1);
+    let handshakes = net.get(|s| &s.handshakes);
+
+    // Revoked mid-handshake: the server closes the connection, so its
+    // handshake fails. Then the held packets go through, too late.
+    net.set_devices(&[(watcher.public_key(), "full")]).await;
+    wait_for(|| net.get(|s| &s.closed_by_reload) == 1).await;
+    gate.release();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(
+        net.get(|s| &s.handshakes),
+        handshakes,
+        "the handshake completed"
+    );
+    assert_eq!(
+        count(&watch.ok("session.list", json!({})).await),
+        Some(1),
+        "the held session.create ran"
+    );
+    let (after, _) = offset(
+        watch
+            .ok("block.subscribe", json!({"block": new.block}))
+            .await,
+    );
+    assert_eq!(after, before, "the held input reached the pane");
+    conn.close(0u32.into(), b"");
+    watch.conn.close(0u32.into(), b"");
+    net.stop();
+}
+
+/// A captured 0-RTT flight, replayed: rustls hands each ticket out once
+/// for early data, so the copies resume nothing and their early data is
+/// never decrypted; and the resync itself changes nothing, so the same
+/// request acted on twice leaves the server as once.
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_zero_rtt_resync_changes_nothing() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(device.public_key(), "full")]);
+    let gate = Gate::new(net.addr).await;
+    let target = Target {
+        addr: gate.addr,
+        ..net.target()
+    };
+    let connector = connector(&device);
+    let (block, end) = session_with_output(&connector, &target).await;
+
+    // The same resync, in 0-RTT, twice (each with its own ticket): acted
+    // on both times, with the same answer, and nothing else changes.
+    let request = resync_request(&block, end);
+    let mut answers = Vec::new();
+    let mut lists = Vec::new();
+    for i in 1..=2 {
+        gate.clear();
+        gate.hold();
+        let handshakes = net.get(|s| &s.handshakes);
+        let (r, ()) = tokio::join!(
+            connector.resync(&target, &request),
+            release_after_early_resync(&net, &gate, i, handshakes),
+        );
+        let r = r.unwrap();
+        assert!(r.early);
+        let (mut c, sub) = resync_replies(r).await;
+        answers.push(sub);
+        lists.push(c.ok("session.list", json!({})).await);
+        c.conn.close(0u32.into(), b"");
+    }
+    assert_eq!(net.get(|s| &s.early_resyncs), 2);
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(lists[0], lists[1]);
+    assert!(!answers[0].snapshot && answers[0].offset == end);
+
+    // Replay the last flight's ClientHello and 0-RTT packets (those under
+    // the client's first connection ID) twice, from two new addresses,
+    // once the connection they came from is gone.
+    let flight = gate.flight();
+    let dcid = |d: &[u8]| d.get(6..6 + usize::from(d[5])).map(<[u8]>::to_vec);
+    let first = dcid(&flight[0]);
+    let flight: Vec<_> = flight.into_iter().filter(|d| dcid(d) == first).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (served, handshakes) = (net.get(|s| &s.served), net.get(|s| &s.handshakes));
+    let mut answered = Vec::new();
+    for _ in 0..2 {
+        let attacker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for d in &flight {
+            attacker.send_to(d, net.addr).await.unwrap();
+        }
+        let mut buf = [0u8; 2048];
+        let answer = timeout(Duration::from_secs(1), attacker.recv_from(&mut buf)).await;
+        answered.push(answer.is_ok());
+    }
+    // The first copy starts a new handshake, which the server answers. The
+    // second, while that one waits for a Finished that never comes, lands
+    // on it as duplicates from another address, which quinn ignores.
+    assert!(answered[0], "the server didn't answer the replayed flight");
+    // ...but never acts on its early data, and nothing is served.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(net.get(|s| &s.early_resyncs), 2);
+    assert_eq!(net.get(|s| &s.early_held), 0);
+    assert_eq!(net.get(|s| &s.served), served);
+    assert_eq!(net.get(|s| &s.handshakes), handshakes);
+
+    // The pane is where it was: a resync from its offset still resumes
+    // there with nothing in between.
+    let r = connector.resync(&target, &request).await.unwrap();
+    let (mut c, sub) = resync_replies(r).await;
+    assert_eq!(sub, answers[0]);
+    assert_eq!(c.ok("session.list", json!({})).await, lists[0]);
+    c.conn.close(0u32.into(), b"");
+    net.stop();
+}
+
+/// A device removed from authorized_devices that still holds a ticket
+/// resumes past TLS, and its 0-RTT resync reaches the server before the
+/// handshake completes; the re-check closes the connection before the
+/// resync is read. Then, without the ticket, the verifier refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_device_with_ticket_has_its_early_resync_dropped() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let other = key(KeyAlgorithm::P256);
+    let net = Net::start(&[(device.public_key(), "full"), (other.public_key(), "full")]);
+    let gate = Gate::new(net.addr).await;
+    let target = Target {
+        addr: gate.addr,
+        ..net.target()
+    };
+    let connector = connector(&device);
+    let (block, end) = session_with_output(&connector, &target).await;
+    net.set_devices(&[(other.public_key(), "full")]).await;
+
+    // The server refuses the key from the ticket as soon as the ClientHello
+    // is in, so whether the early data arrives doesn't matter; it reads
+    // nothing, and closes once the handshake is over, so the client learns
+    // why.
+    gate.hold();
+    let request = resync_request(&block, end);
+    let (r, ()) = tokio::join!(connector.resync(&target, &request), async {
+        wait_for(|| net.get(|s| &s.refused_by_recheck) == 1).await;
+        assert_eq!(net.get(|s| &s.handshakes), 1, "the handshake completed");
+        gate.release();
+    });
+    // The client may see the close before its side of the handshake is
+    // done, or only when it reads; either way with the code, and no reply.
+    match r {
+        Ok(r) => {
+            assert!(r.early, "the client's TLS took the early data");
+            let e = Incoming::new(r.recv).line().await.expect_err("got a reply");
+            eprintln!("the revoked client read: {e}");
+            assert_eq!(closed_code(&r.connection).await, Some(close::UNAUTHORIZED));
+        }
+        Err(ConnectError::Connection(quinn::ConnectionError::ApplicationClosed(c))) => {
+            assert_eq!(c.error_code, close::UNAUTHORIZED.into());
+        }
+        Err(e) => panic!("{e}"),
+    }
+    assert_eq!(
+        net.get(|s| &s.early_resyncs),
+        0,
+        "the early resync was read"
+    );
+    assert_eq!(net.get(|s| &s.served), 1, "only the first connection");
+    wait_for(|| net.get(|s| &s.handshakes) == 2).await;
+    assert_eq!(
+        net.get(|s| &s.failed_handshakes),
+        0,
+        "the server's own refusal isn't a failed handshake"
+    );
+
+    // Without the ticket, the verifier refuses it in the handshake. The
+    // client has finished its side of the handshake by then, so it may
+    // only learn of it when it reads.
+    connector.forget("test");
+    if let Ok(r) = connector
+        .resync(&target, &resync_request(&block, end))
+        .await
+    {
+        assert!(!r.early);
+        assert!(Incoming::new(r.recv).line().await.is_err(), "got in");
+    }
+    wait_for(|| net.get(|s| &s.refused_by_verifier) == 1).await;
+    assert_eq!(net.get(|s| &s.early_resyncs), 0);
+    assert_eq!(net.get(|s| &s.served), 1);
+    net.stop();
+}
+
+/// A refused resumed session whose handshake doesn't finish (here the gate
+/// holds the client's Finished) is closed anyway after the server's limit,
+/// 10 seconds. The close itself can't reach this client: the server hasn't
+/// validated its address, and has spent what it may send unvalidated. So
+/// the test lets the Finished through after the limit: the server's
+/// connection is gone by then, so the handshake never completes and the
+/// client never gets the code it would have had (1, after the handshake).
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_session_that_never_finishes_its_handshake_is_closed() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let other = key(KeyAlgorithm::P256);
+    let net = Net::start(&[(device.public_key(), "full"), (other.public_key(), "full")]);
+    let gate = Gate::new(net.addr).await;
+    let target = Target {
+        addr: gate.addr,
+        ..net.target()
+    };
+    let connector = connector(&device);
+    let (block, end) = session_with_output(&connector, &target).await;
+    net.set_devices(&[(other.public_key(), "full")]).await;
+
+    gate.hold();
+    let r = connector
+        .resync(&target, &resync_request(&block, end))
+        .await
+        .expect("the client's side of the handshake completes");
+    assert!(r.early);
+    wait_for(|| net.get(|s| &s.refused_by_recheck) == 1).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    gate.release();
+
+    let closed = timeout(Duration::from_secs(20), r.connection.closed())
+        .await
+        .expect("the client's connection didn't end");
+    eprintln!("the client's connection ended: {closed}");
+    assert!(
+        !matches!(
+            &closed,
+            quinn::ConnectionError::ApplicationClosed(c) if c.error_code == close::UNAUTHORIZED.into()
+        ),
+        "the server was still waiting for the handshake"
+    );
+    assert_eq!(net.get(|s| &s.handshakes), 1, "only the first connection");
+    assert_eq!(net.get(|s| &s.early_resyncs), 0);
+    assert_eq!(net.get(|s| &s.failed_handshakes), 0);
+    net.stop();
+}
+
+/// The client side of the resumption gap, with 0-RTT: a client that kept
+/// its session cache would send its early data to a server whose pin it
+/// dropped. The connector rebuilds its config when the pins change, so the
+/// resync gets no ticket, waits for a full handshake, and the verifier
+/// refuses the server before anything is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_early_data_to_a_server_whose_pin_was_dropped() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(device.public_key(), "full")]);
+    let connector = connector(&device);
+    let (block, end) = session_with_output(&connector, &net.target()).await;
+    let r = connector
+        .resync(&net.target(), &resync_request(&block, end))
+        .await
+        .unwrap();
+    assert!(r.early);
+    let (c, _) = resync_replies(r).await;
+    c.conn.close(0u32.into(), b"");
+
+    let rotated = [key(KeyAlgorithm::Ed25519).public_key().clone()];
+    let target = Target {
+        pins: &rotated,
+        ..net.target()
+    };
+    let e = connector
+        .resync(&target, &resync_request(&block, end))
+        .await
+        .expect_err("resynced with a server it doesn't pin")
+        .to_string();
+    assert!(e.contains("is not trusted"), "{e}");
+    assert_eq!(net.get(|s| &s.served), 2, "the third connection was served");
+    net.stop();
+}
+
+/// A server that no longer knows the client's ticket (it restarted, say)
+/// refuses the early data; the connector sends the resync request again
+/// once the handshake is done, on a new control stream, and the server
+/// gets it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_early_data_is_sent_again() {
+    let host = key(KeyAlgorithm::Ed25519);
+    let device = key(KeyAlgorithm::P256);
+    let lookup: Arc<dyn baud_transport::DeviceLookup> =
+        Arc::new(Trust(device.public_key().clone()));
+    let config = || {
+        let tls = baud_transport::server_config(signer(&host), Arc::clone(&lookup)).unwrap();
+        let crypto = baud_transport::quic_server_crypto(tls).unwrap();
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(1u8.into());
+        config.transport_config(Arc::new(transport));
+        config
+    };
+    let server = quinn::Endpoint::server(config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let request = resync_request("block:x", 7);
+    let want = request.as_bytes().to_vec();
+    let srv = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut buf = vec![0u8; want.len()];
+                recv.read_exact(&mut buf).await.unwrap();
+                got.push(buf);
+                send.write_all(b"ok\n").await.unwrap();
+                let _ = timeout(TIMEOUT, conn.closed()).await;
+            }
+            got
+        }
+    });
+
+    let connector = connector(&device);
+    let pins = [host.public_key().clone()];
+    let target = Target {
+        id: "raw",
+        addr,
+        pins: &pins,
+    };
+    let read_reply = |mut recv: quinn::RecvStream| async move {
+        let mut buf = [0u8; 3];
+        recv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok\n");
+    };
+    let r = connector.resync(&target, &request).await.unwrap();
+    assert!(!r.early, "no ticket yet");
+    read_reply(r.recv).await;
+    r.connection.close(0u32.into(), b"");
+
+    // A new session cache: the client's ticket means nothing to it.
+    server.set_server_config(Some(config()));
+    let r = connector.resync(&target, &request).await.unwrap();
+    assert!(!r.early, "the server refused the early data");
+    read_reply(r.recv).await;
+    r.connection.close(0u32.into(), b"");
+    let got = srv.await.unwrap();
+    assert_eq!(got, [request.as_bytes(), request.as_bytes()]);
+    server.close(0u32.into(), b"");
+}
+
+/// quinn's server-side `RecvStream::is_0rtt()` says whether the handshake
+/// was still running when the stream was *accepted*, not whether its data
+/// came as 0-RTT: a stream the client sent in 0-RTT, accepted after the
+/// handshake, reports `false`. Which is why the server keys its rule on
+/// the handshake's success instead. From the rustls spike (issue #8).
+#[tokio::test(flavor = "multi_thread")]
+async fn is_0rtt_reflects_accept_time() {
+    let host = key(KeyAlgorithm::Ed25519);
+    let device = key(KeyAlgorithm::Ed25519);
+    let lookup: Arc<dyn baud_transport::DeviceLookup> =
+        Arc::new(Trust(device.public_key().clone()));
+    let tls = baud_transport::server_config(signer(&host), lookup).unwrap();
+    let crypto = baud_transport::quic_server_crypto(tls).unwrap();
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let ep = server.clone();
+    let srv = tokio::spawn(async move {
+        let mut flags = vec![];
+        for _ in 0..2 {
+            let incoming = ep.accept().await.unwrap();
+            let (conn, established) = incoming.accept().unwrap().into_0rtt().unwrap();
+            // Wait for the handshake before accepting the stream. On the
+            // server this future also resolves if the handshake fails, so
+            // check the connection too.
+            established.await;
+            assert!(conn.close_reason().is_none(), "handshake failed");
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            flags.push(recv.is_0rtt());
+            recv.read_to_end(64).await.unwrap();
+            send.write_all(b"ok").await.unwrap();
+            send.finish().unwrap();
+            let _ = timeout(TIMEOUT, conn.closed()).await;
+        }
+        flags
+    });
+
+    let tls =
+        baud_transport::client_config(signer(&device), vec![host.public_key().clone()]).unwrap();
+    let config =
+        quinn::ClientConfig::new(Arc::new(baud_transport::quic_client_crypto(tls).unwrap()));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let request = |conn: quinn::Connection| async move {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"resync").await.unwrap();
+        send.finish().unwrap();
+        let reply = timeout(TIMEOUT, recv.read_to_end(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"ok");
+        conn
+    };
+    let conn = request(
+        ep.connect_with(config.clone(), addr, SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap(),
+    )
+    .await;
+    conn.close(0u32.into(), b"");
+    let (conn, accepted) = ep
+        .connect_with(config, addr, SERVER_NAME)
+        .unwrap()
+        .into_0rtt()
+        .unwrap_or_else(|_| panic!("no 0-RTT"));
+    // Written before the handshake: this goes out as 0-RTT.
+    let conn = request(conn).await;
+    assert!(accepted.await, "the server accepted the 0-RTT data");
+    conn.close(0u32.into(), b"");
+    assert_eq!(
+        srv.await.unwrap(),
+        [false, false],
+        "early data accepted after the handshake is not flagged"
+    );
+    server.close(0u32.into(), b"");
 }
 
 // ---- Revocation and reloads ----

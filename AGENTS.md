@@ -57,11 +57,12 @@ Push relay and distro packaging live in separate repos.
   config, the authorized_devices table it reloads, the host key and each
   connection's `Authority` are in `network`, the listener itself in
   `daemon::quic`, which bridges QUIC streams into the same connection
-  code), and OSC 7577 in the server (`resume`: each PTY's token, none as
-  root, and checking a report's owner; it keeps records and resumes
-  nothing yet). The `baud-server` binary (`src/main.rs`) starts it and
-  stops on SIGTERM or SIGINT (`--quic` turns the listener on). Feature
-  `ghostty` switches it to libghostty-vt.
+  code, and before the handshake completes lets 0-RTT data through only as
+  far as a resync request), and OSC 7577 in the server (`resume`: each
+  PTY's token, none as root, and checking a report's owner; it keeps
+  records and resumes nothing yet). The `baud-server` binary
+  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
+  the listener on). Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window
@@ -95,9 +96,11 @@ Push relay and distro packaging live in separate repos.
 - `crates/transport` (`baud-transport`): the network transport shared by
   server and clients: mutual TLS 1.3 with RFC 7250 raw public keys on
   aws-lc-rs, the pinning verifiers (Ed25519 and P-256 only), the rustls
-  configs (ALPN `baud/1`, no SNI, no early data yet), the signer adapter
-  for `baud-auth` keys, QUIC close codes, and the client `Connector` that
-  rebuilds its config whenever a server's pins change.
+  configs (ALPN `baud/1`, no SNI), the signer adapter for `baud-auth`
+  keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
+  carry (`resync`: its builder and the server's scanner), and the client
+  `Connector` that rebuilds its config whenever a server's pins change and
+  sends early data only through `resync`.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
@@ -125,9 +128,9 @@ Outside the crates:
 - `packaging/`: build recipes only; `systemd/` has the server's user units
   (service and socket activation) and the linger guidance, `launchd/` the
   macOS LaunchAgent and its install script.
-- `spikes/`: throwaway prototypes that answer a question with tests, each its
-  own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
-  QUIC and WebSocket). See each one's README.
+- `spikes/` (none at the moment): throwaway prototypes that answer a
+  question with tests, each its own workspace outside the root one, deleted
+  once what they found is ported into the crates.
 
 ## Commands
 
