@@ -141,8 +141,10 @@ cargo test -p baud-netsim
 
 # Sync protocol CI gate (LAN and 3G, about 1-2 min)
 cargo run --release -p baud-netsim --example sync_bench -- --gate
-# The real server's sync gate (LAN and 3G, about 1.5 min)
+# The real server's sync gate (LAN and 3G, about 1 min)
 cargo run --release -p baud-netsim --example server_gate
+# The same over the server's QUIC listener (about 1 min)
+cargo run --release -p baud-netsim --example server_gate -- --quic
 # Full suite (~15 min); update crates/netsim/results.md if numbers change
 cargo run --release -p baud-netsim --example sync_bench
 # Subset
@@ -151,7 +153,7 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
-# (server, core, netsim, all; default all). `ci netsim` runs the five above.
+# (server, core, netsim, all; default all). `ci netsim` runs the six above.
 # --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
 cargo xtask ci server --features baud-server/ghostty
