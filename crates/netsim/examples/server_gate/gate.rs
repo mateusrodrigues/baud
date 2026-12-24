@@ -8,14 +8,23 @@
 //! - a **shell pane**: a loop that prints `PROMPT<n>.`, waits for a line,
 //!   then floods output (this binary, run with [`FLOOD_CHILD`]) until Ctrl-C.
 //!
-//! Each client connects through its own [`StreamProxy`], so it sees the
-//! link's delay, rate and loss, and acks every frame as it reads it. One
-//! clock times both ends, since everything runs in this process.
+//! Each client connects through its own link proxy, so it sees the link's
+//! delay, rate and loss, and acks every frame as it reads it. One clock
+//! times both ends, since everything runs in this process.
+//!
+//! Two transports, one bar: by default each client speaks the data plane on
+//! the local socket's single byte stream, behind a [`StreamProxy`]; with
+//! `--quic` it is a paired device (`baud-transport`'s [`Connector`]) on the
+//! server's QUIC listener, behind a UDP [`Proxy`], where input has a stream
+//! of its own and each pane's output another. The scenarios and the checks
+//! are the same for both.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::DirBuilderExt;
+use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,12 +34,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use baud_netsim::{Profile, StreamProxy, profiles, spawn_stream_proxy};
+use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
+use baud_netsim::{Profile, Proxy, StreamProxy, profiles, spawn_proxy, spawn_stream_proxy};
 use baud_proto::PROTOCOL_VERSION;
 use baud_proto::frame::{self, Frame, FrameType, PaneHandle};
 use baud_server::daemon::{Daemon, DaemonConfig, DataStats, ShutdownHandle};
+use baud_server::network::NetworkConfig;
 use baud_server::pty::PtyCommand;
+use baud_transport::KeySigner;
+use baud_transport::client::{Connector, Server as Target};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// The argument that makes this binary the shell pane's flood: it writes
 /// lines of text at the given rate (bytes per second) until it is killed.
@@ -50,6 +64,8 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 3G. The QUIC prototype's limit is 100 ms; on one ordered stream a lost
 /// segment of flood output also holds up the echo behind it, which adds
 /// about 40 ms here (the server alone, with loss off, adds about 50 ms).
+/// Over QUIC the echo has a stream of its own, but the bar stays the same,
+/// so both transports are held to one.
 const FLOOD_ECHO_LIMIT: Duration = Duration::from_millis(150);
 /// How long setup steps (a call, a pane getting ready) may take.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -64,19 +80,51 @@ pub fn main() -> Result<()> {
         Some(i) => args.get(i + 1).context("--flood-mb takes MB/s")?.parse()?,
         None => 10.0,
     };
-    let gate = Gate {
-        rt: tokio::runtime::Builder::new_multi_thread()
+    let transport = if args.iter().any(|a| a == "--quic") {
+        Transport::Quic
+    } else {
+        Transport::Stream
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .build()?,
+            .build()
+    };
+    let gate = Gate {
+        rt: runtime()?,
+        clients: runtime()?,
         exe: std::env::current_exe()?,
         flood_rate: flood_mb * 1e6,
+        transport,
+        device: Arc::new(
+            SigningKey::generate(KeyAlgorithm::Ed25519).map_err(|e| anyhow!("{e:?}"))?,
+        ),
     };
     println!(
-        "baud-server over simulated links: flood {flood_mb} MB/s, {KEYS} keys {} ms apart\n",
+        "baud-server over simulated links ({}): flood {flood_mb} MB/s, {KEYS} keys {} ms apart\n",
+        transport.describe(),
         KEY_GAP.as_millis()
     );
     gate.run()
+}
+
+/// How the gate's clients reach the server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    /// The local socket: one ordered byte stream, behind a [`StreamProxy`].
+    Stream,
+    /// The QUIC listener, as a paired device, behind a UDP [`Proxy`].
+    Quic,
+}
+
+impl Transport {
+    fn describe(self) -> &'static str {
+        match self {
+            Transport::Stream => "local socket, one byte stream",
+            Transport::Quic => "QUIC, a stream per pane",
+        }
+    }
 }
 
 // ---- Checks ----
@@ -84,9 +132,14 @@ pub fn main() -> Result<()> {
 struct Gate {
     /// Runs the link proxies.
     rt: tokio::runtime::Runtime,
+    /// Runs the QUIC clients' endpoints and streams.
+    clients: tokio::runtime::Runtime,
     /// This binary, which the shell pane runs as its flood.
     exe: PathBuf,
     flood_rate: f64,
+    transport: Transport,
+    /// The paired device's key, in every server's authorized_devices (QUIC).
+    device: Arc<SigningKey>,
 }
 
 /// A measurement that never completed (no echo, no prompt) is `None`.
@@ -167,12 +220,11 @@ impl Gate {
     /// Types into an echo pane on `p`, while a shell pane on the same
     /// connection floods if `flood`.
     fn typing(&self, p: Profile, flood: bool) -> Result<Typing> {
-        let server = Server::start()?;
-        let mut setup = Client::connect(&server.socket)?;
+        let server = self.server()?;
+        let mut setup = Client::connect(&server.socket, None)?;
         let echo = setup.create(&echo_pane())?;
         let shell = setup.create(&self.shell_pane())?;
-        let proxy = self.proxy(&server, p, 1)?;
-        let mut c = Client::connect(&proxy.path)?;
+        let mut c = self.client(&server, p, 1)?;
         let e = c.subscribe(&echo)?;
         let s = c.subscribe(&shell)?;
         c.wait(e, "the echo pane", |v| v.ready)?;
@@ -190,11 +242,10 @@ impl Gate {
     /// Floods the shell pane on `p` for 2 s, then presses Ctrl-C and times
     /// the next prompt, five times.
     fn interrupt(&self, p: Profile) -> Result<(Samples, usize)> {
-        let server = Server::start()?;
-        let mut setup = Client::connect(&server.socket)?;
+        let server = self.server()?;
+        let mut setup = Client::connect(&server.socket, None)?;
         let shell = setup.create(&self.shell_pane())?;
-        let proxy = self.proxy(&server, p, 9)?;
-        let mut c = Client::connect(&proxy.path)?;
+        let mut c = self.client(&server, p, 9)?;
         let s = c.subscribe(&shell)?;
         c.wait(s, "the first prompt", |v| v.prompts.contains_key(&0))?;
         let mut rounds = vec![];
@@ -225,13 +276,12 @@ impl Gate {
     /// A client on `near` and one on `far` each type into their own echo
     /// pane while the shell pane both follow floods.
     fn mixed(&self, near: Profile, far: Profile) -> Result<(Typing, Typing, usize)> {
-        let server = Server::start()?;
-        let mut setup = Client::connect(&server.socket)?;
+        let server = self.server()?;
+        let mut setup = Client::connect(&server.socket, None)?;
         let shell = setup.create(&self.shell_pane())?;
         let (echo_a, echo_b) = (setup.create(&echo_pane())?, setup.create(&echo_pane())?);
-        let (proxy_a, proxy_b) = (self.proxy(&server, near, 2)?, self.proxy(&server, far, 3)?);
-        let mut a = Client::connect(&proxy_a.path)?;
-        let mut b = Client::connect(&proxy_b.path)?;
+        let mut a = self.client(&server, near, 2)?;
+        let mut b = self.client(&server, far, 3)?;
         let (sa, ea) = (a.subscribe(&shell)?, a.subscribe(&echo_a)?);
         let (sb, eb) = (b.subscribe(&shell)?, b.subscribe(&echo_b)?);
         a.wait(ea, "the echo pane", |v| v.ready)?;
@@ -272,10 +322,42 @@ impl Gate {
         ]
     }
 
-    fn proxy(&self, server: &Server, p: Profile, seed: u64) -> Result<StreamProxy> {
-        let path = server.run_dir().join(format!("link-{seed}.sock"));
-        self.rt
-            .block_on(async { spawn_stream_proxy(&path, &server.socket, p, seed).await })
+    fn server(&self) -> Result<Server> {
+        Server::start(match self.transport {
+            Transport::Stream => None,
+            Transport::Quic => Some(self.device.public_key()),
+        })
+    }
+
+    /// A client on its own link to `server`, on profile `p` (the link's
+    /// loss pattern from `seed`).
+    fn client(&self, server: &Server, p: Profile, seed: u64) -> Result<Client> {
+        match self.transport {
+            Transport::Stream => {
+                let path = server.run_dir().join(format!("link-{seed}.sock"));
+                let proxy: StreamProxy = self
+                    .rt
+                    .block_on(async { spawn_stream_proxy(&path, &server.socket, p, seed).await })?;
+                Client::connect(&proxy.path.clone(), Some(Box::new(proxy)))
+            }
+            Transport::Quic => {
+                let (addr, host) = server.quic.as_ref().context("no QUIC listener")?;
+                let proxy: Proxy = self
+                    .rt
+                    .block_on(async { spawn_proxy(*addr, p, seed).await })?;
+                let connector = {
+                    let _rt = self.clients.enter();
+                    let device = Arc::clone(&self.device) as Arc<dyn KeySigner>;
+                    Connector::bind("127.0.0.1:0".parse()?, device)?
+                };
+                let target = Target {
+                    id: "gate",
+                    addr: proxy.addr,
+                    pins: std::slice::from_ref(host),
+                };
+                Client::connect_quic(&self.clients, connector, &target, Box::new(proxy))
+            }
+        }
     }
 }
 
@@ -373,13 +455,17 @@ fn flood(rate: f64) -> ! {
 struct Server {
     root: PathBuf,
     socket: PathBuf,
+    /// The QUIC listener's address and host key, if it runs.
+    quic: Option<(SocketAddr, PublicKey)>,
     stats: Arc<DataStats>,
     shutdown: ShutdownHandle,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
-    fn start() -> Result<Self> {
+    /// Starts a server; with `device`, its QUIC listener too, on loopback,
+    /// trusting that key with the full scope.
+    fn start(device: Option<&PublicKey>) -> Result<Self> {
         static N: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "baud-gate-{}-{}",
@@ -396,7 +482,30 @@ impl Server {
         let mut config = DaemonConfig::named("default", root.join("run"), &root.join("state"))
             .map_err(|e| anyhow!("{e:?}"))?;
         config.command = PtyCommand::new("cat");
+        if let Some(device) = device {
+            let devices = root.join("authorized_devices");
+            std::fs::write(
+                &devices,
+                format!(
+                    "{} label=\"gate\" scope=full added=2026-12-11\n",
+                    device.to_openssh()
+                ),
+            )?;
+            std::fs::set_permissions(&devices, std::fs::Permissions::from_mode(0o600))?;
+            let mut network = NetworkConfig::new(devices, root.join("host_key"));
+            network.bind = "127.0.0.1:0".parse()?;
+            config.network = Some(network);
+        }
         let daemon = Daemon::start(config).map_err(|e| anyhow!("{e:?}"))?;
+        let quic = match device {
+            Some(_) => Some((
+                daemon
+                    .network_addr()
+                    .context("the QUIC listener's address")?,
+                daemon.host_key().context("the host key")?.clone(),
+            )),
+            None => None,
+        };
         let socket = daemon.socket_path().to_owned();
         let stats = daemon.data_stats();
         let shutdown = daemon.shutdown_handle();
@@ -408,6 +517,7 @@ impl Server {
         Ok(Self {
             root,
             socket,
+            quic,
             stats,
             shutdown,
             thread: Some(thread),
@@ -431,99 +541,231 @@ impl Drop for Server {
 
 // ---- A client ----
 
-/// A data plane client: a reader thread acks every frame as it arrives and
-/// keeps a [`PaneView`] per pane; calls and input go out from the caller.
+/// A data plane client: whatever reads its frames acks each as it arrives
+/// and keeps a [`PaneView`] per pane; calls and input go out from the
+/// caller. On the local socket one reader thread reads everything; over
+/// QUIC a task reads the control stream and one more each pane's stream.
 struct Client {
-    writer: Arc<Mutex<UnixStream>>,
+    sink: Sink,
     responses: Receiver<Value>,
     panes: Arc<Mutex<HashMap<PaneHandle, PaneView>>>,
     bytes_down: Arc<AtomicU64>,
     /// Input bytes sent per pane: the next input frame's offset.
     inputs: HashMap<PaneHandle, u64>,
     next_id: i64,
-    reader: Option<JoinHandle<()>>,
+    ends: Ends,
+    /// The link proxy, dropped once the connection is closed.
+    _link: Option<Box<dyn Any + Send>>,
+}
+
+/// Where a client's frames go: on the local socket, all on one stream;
+/// over QUIC, control frames on the control stream, and input and acks on
+/// the input stream (each written in order by a task of its own).
+#[derive(Clone)]
+enum Sink {
+    Unix(Arc<Mutex<UnixStream>>),
+    Quic {
+        control: UnboundedSender<Vec<u8>>,
+        input: UnboundedSender<Vec<u8>>,
+    },
+}
+
+impl Sink {
+    fn send(&self, f: &Frame) -> Result<()> {
+        let bytes = f.to_bytes()?;
+        match self {
+            Sink::Unix(w) => w.lock().unwrap().write_all(&bytes)?,
+            Sink::Quic { control, input } => {
+                let stream = if matches!(f, Frame::Control(_)) {
+                    control
+                } else {
+                    input
+                };
+                stream
+                    .send(bytes)
+                    .map_err(|_| anyhow!("the connection closed"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How to end a client's connection.
+enum Ends {
+    Unix {
+        stream: UnixStream,
+        reader: Option<JoinHandle<()>>,
+    },
+    Quic {
+        conn: quinn::Connection,
+        /// Its endpoint, kept until the connection is closed.
+        _connector: Connector,
+    },
+}
+
+/// What every reader does with a frame: acks it, and updates the views.
+#[derive(Clone)]
+struct Inbox {
+    sink: Sink,
+    panes: Arc<Mutex<HashMap<PaneHandle, PaneView>>>,
+    bytes_down: Arc<AtomicU64>,
+    responses: mpsc::Sender<Value>,
+}
+
+impl Inbox {
+    /// Handles `f`, read at `now`; false if the connection should end.
+    fn frame(&self, f: Frame, now: Instant) -> bool {
+        self.bytes_down
+            .fetch_add(f.wire_len() as u64, Ordering::Relaxed);
+        let ack = |pane, acked, seq| {
+            let _ = self.sink.send(&Frame::Ack { pane, acked, seq });
+        };
+        match f {
+            Frame::Control(text) => {
+                let Ok(v) = serde_json::from_str(&text) else {
+                    return false;
+                };
+                let _ = self.responses.send(v);
+            }
+            Frame::Output { pane, offset, data } => {
+                ack(pane, FrameType::Output, offset);
+                let mut panes = self.panes.lock().unwrap();
+                panes.entry(pane).or_default().output(&data, now);
+            }
+            Frame::Snapshot {
+                pane,
+                offset,
+                more,
+                data,
+            } => {
+                let mut panes = self.panes.lock().unwrap();
+                let view = panes.entry(pane).or_default();
+                view.snapshot.extend_from_slice(&data);
+                if !more {
+                    ack(pane, FrameType::Snapshot, offset);
+                    view.snapshot_done();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+fn hello() -> Value {
+    json!({"jsonrpc": "2.0", "id": 0, "method": "server.hello", "params": {
+        "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
+        "client": {"name": "baud-server-gate", "version": "0"},
+        "framing": "frames",
+    }})
 }
 
 impl Client {
-    /// Connects, and asks for frames in the handshake.
-    fn connect(path: &Path) -> Result<Self> {
+    fn new(sink: Sink, ends: Ends, link: Option<Box<dyn Any + Send>>) -> (Self, Inbox) {
+        let panes = Arc::new(Mutex::new(HashMap::new()));
+        let bytes_down = Arc::new(AtomicU64::new(0));
+        let (tx, responses) = mpsc::channel();
+        let inbox = Inbox {
+            sink: sink.clone(),
+            panes: panes.clone(),
+            bytes_down: bytes_down.clone(),
+            responses: tx,
+        };
+        let client = Self {
+            sink,
+            responses,
+            panes,
+            bytes_down,
+            inputs: HashMap::new(),
+            next_id: 1,
+            ends,
+            _link: link,
+        };
+        (client, inbox)
+    }
+
+    /// Connects to the local socket (or a stream proxy in front of it) at
+    /// `path`, and asks for frames in the handshake.
+    fn connect(path: &Path, link: Option<Box<dyn Any + Send>>) -> Result<Self> {
         let stream = UnixStream::connect(path)
             .with_context(|| format!("connecting to {}", path.display()))?;
         let mut reader = BufReader::new(stream.try_clone()?);
-        let mut writer = stream;
-        let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "server.hello", "params": {
-            "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
-            "client": {"name": "baud-server-gate", "version": "0"},
-            "framing": "frames",
-        }});
-        writer.write_all(format!("{hello}\n").as_bytes())?;
+        let mut writer = stream.try_clone()?;
+        writer.write_all(format!("{}\n", hello()).as_bytes())?;
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let r: Value = serde_json::from_str(&line)?;
         if r.get("result").is_none() {
             bail!("the handshake failed: {r}");
         }
-
-        let writer = Arc::new(Mutex::new(writer));
-        let panes = Arc::new(Mutex::new(HashMap::<PaneHandle, PaneView>::new()));
-        let bytes_down = Arc::new(AtomicU64::new(0));
-        let (tx, responses) = mpsc::channel();
-        let reader = thread::spawn({
-            let (writer, panes, bytes_down) = (writer.clone(), panes.clone(), bytes_down.clone());
-            move || {
-                while let Ok(Some(f)) = frame::read_frame(&mut reader) {
-                    let now = Instant::now();
-                    bytes_down.fetch_add(f.wire_len() as u64, Ordering::Relaxed);
-                    let ack = |pane, acked, seq| {
-                        let ack = Frame::Ack { pane, acked, seq }.to_bytes().unwrap();
-                        let _ = writer.lock().unwrap().write_all(&ack);
-                    };
-                    match f {
-                        Frame::Control(text) => {
-                            let Ok(v) = serde_json::from_str(&text) else {
-                                break;
-                            };
-                            let _ = tx.send(v);
-                        }
-                        Frame::Output { pane, offset, data } => {
-                            ack(pane, FrameType::Output, offset);
-                            let mut panes = panes.lock().unwrap();
-                            panes.entry(pane).or_default().output(&data, now);
-                        }
-                        Frame::Snapshot {
-                            pane,
-                            offset,
-                            more,
-                            data,
-                        } => {
-                            let mut panes = panes.lock().unwrap();
-                            let view = panes.entry(pane).or_default();
-                            view.snapshot.extend_from_slice(&data);
-                            if !more {
-                                ack(pane, FrameType::Snapshot, offset);
-                                view.snapshot_done();
-                            }
-                        }
-                        _ => {}
-                    }
+        let sink = Sink::Unix(Arc::new(Mutex::new(writer)));
+        let ends = Ends::Unix {
+            stream,
+            reader: None,
+        };
+        let (mut client, inbox) = Self::new(sink, ends, link);
+        let t = thread::spawn(move || {
+            while let Ok(Some(f)) = frame::read_frame(&mut reader) {
+                if !inbox.frame(f, Instant::now()) {
+                    break;
                 }
             }
         });
-        Ok(Self {
-            writer,
-            responses,
-            panes,
-            bytes_down,
-            inputs: HashMap::new(),
-            next_id: 1,
-            reader: Some(reader),
-        })
+        if let Ends::Unix { reader, .. } = &mut client.ends {
+            *reader = Some(t);
+        }
+        Ok(client)
+    }
+
+    /// Connects to `target` as a paired device, and asks for frames in the
+    /// handshake. The streams' tasks run on `rt`.
+    fn connect_quic(
+        rt: &tokio::runtime::Runtime,
+        connector: Connector,
+        target: &Target<'_>,
+        link: Box<dyn Any + Send>,
+    ) -> Result<Self> {
+        let (conn, control, replies) = rt.block_on(async {
+            let conn = tokio::time::timeout(SETUP_TIMEOUT, connector.connect(target)?)
+                .await
+                .context("the QUIC handshake timed out")??;
+            let (mut control, recv) = conn.open_bi().await?;
+            control
+                .write_all(format!("{}\n", hello()).as_bytes())
+                .await?;
+            let mut replies = Incoming::new(recv);
+            let r = replies.line().await?;
+            if r.get("result").is_none() {
+                bail!("the handshake failed: {r}");
+            }
+            anyhow::Ok((conn, control, replies))
+        })?;
+        let (control_tx, control_rx) = unbounded_channel();
+        let (input_tx, input_rx) = unbounded_channel();
+        let sink = Sink::Quic {
+            control: control_tx,
+            input: input_tx,
+        };
+        let ends = Ends::Quic {
+            conn: conn.clone(),
+            _connector: connector,
+        };
+        let (client, inbox) = Self::new(sink, ends, Some(link));
+        rt.spawn(write_control(control, control_rx));
+        rt.spawn(write_input(conn.clone(), input_rx));
+        rt.spawn(read_frames(replies, inbox.clone()));
+        rt.spawn(async move {
+            // Each pane's output, snapshots and closed frame come on a
+            // stream the server opens for it.
+            while let Ok(recv) = conn.accept_uni().await {
+                tokio::spawn(read_frames(Incoming::new(recv), inbox.clone()));
+            }
+        });
+        Ok(client)
     }
 
     fn send(&self, f: &Frame) -> Result<()> {
-        let bytes = f.to_bytes()?;
-        self.writer.lock().unwrap().write_all(&bytes)?;
-        Ok(())
+        self.sink.send(f)
     }
 
     /// Calls `method` and returns its result.
@@ -639,9 +881,103 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
-        if let Some(t) = self.reader.take() {
-            let _ = t.join();
+        match &mut self.ends {
+            Ends::Unix { stream, reader } => {
+                let _ = stream.shutdown(Shutdown::Both);
+                if let Some(t) = reader.take() {
+                    let _ = t.join();
+                }
+            }
+            Ends::Quic { conn, .. } => conn.close(0u32.into(), b""),
+        }
+    }
+}
+
+// ---- QUIC streams ----
+
+/// Writes the control stream's frames, in order.
+async fn write_control(mut send: quinn::SendStream, mut rx: UnboundedReceiver<Vec<u8>>) {
+    while let Some(bytes) = rx.recv().await {
+        if send.write_all(&bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Writes input and acks, in order, on one input stream, opened when the
+/// first frame is due (the server takes one at a time).
+async fn write_input(conn: quinn::Connection, mut rx: UnboundedReceiver<Vec<u8>>) {
+    let mut send = None;
+    while let Some(bytes) = rx.recv().await {
+        if send.is_none() {
+            match conn.open_uni().await {
+                Ok(s) => send = Some(s),
+                Err(_) => break,
+            }
+        }
+        if send.as_mut().unwrap().write_all(&bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Hands each frame on a stream to `inbox` until the stream ends.
+async fn read_frames(mut stream: Incoming, inbox: Inbox) {
+    while let Ok(Some(f)) = stream.frame().await {
+        if !inbox.frame(f, Instant::now()) {
+            break;
+        }
+    }
+}
+
+/// A QUIC stream's bytes, read as a line (the handshake) or as frames.
+struct Incoming {
+    recv: quinn::RecvStream,
+    buf: Vec<u8>,
+}
+
+impl Incoming {
+    fn new(recv: quinn::RecvStream) -> Self {
+        Self {
+            recv,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Reads more; false at the end of the stream.
+    async fn more(&mut self) -> Result<bool> {
+        let mut chunk = [0u8; 16384];
+        match self.recv.read(&mut chunk).await? {
+            None => Ok(false),
+            Some(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn line(&mut self) -> Result<Value> {
+        loop {
+            if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                return Ok(serde_json::from_slice(&line)?);
+            }
+            if !self.more().await? {
+                bail!("the stream ended before the handshake's reply");
+            }
+        }
+    }
+
+    /// The next frame, or `None` at the end of the stream.
+    async fn frame(&mut self) -> Result<Option<Frame>> {
+        loop {
+            if let Some((f, n)) = frame::decode(&self.buf).map_err(|e| anyhow!("{e:?}"))? {
+                self.buf.drain(..n);
+                return Ok(Some(f));
+            }
+            if !self.more().await? {
+                return Ok(None);
+            }
         }
     }
 }

@@ -6,7 +6,8 @@
 //! certificate, and each checks it against its own pin list instead of a
 //! CA. The server trusts the device keys in its authorized_devices file;
 //! a client trusts the server host keys it pinned when it paired. The
-//! rules, from the rustls spike (`spikes/rustls-rpk`, issue #8):
+//! rules, from the rustls spike (issue #8, PR #132; its code was removed
+//! once these crates had its tests):
 //!
 //! - TLS 1.3 only, on the aws-lc-rs provider; no certificate fallback can
 //!   be negotiated (a raw-public-key peer offers no other type).
@@ -14,8 +15,10 @@
 //!   and `signature_algorithms` names only those two.
 //! - ALPN [`ALPN`] (`baud/1`), mandatory; SNI off: the server name in
 //!   rustls is the placeholder [`SERVER_NAME`], never sent nor checked.
-//! - No early data until #61 (QUIC 0-RTT restricted to resync requests):
-//!   the server keeps `max_early_data_size` at 0 and clients don't try.
+//! - QUIC 0-RTT carries a resync request and nothing else ([`resync`]).
+//!   Both configs allow early data, but a client sends it only through
+//!   [`client::Connector::resync`], and the server acts on nothing but a
+//!   resync request until the handshake has completed successfully.
 //! - Resumption skips the verifiers on both sides. The server re-checks the
 //!   key restored from the ticket on every connection (see
 //!   [`peer_key`]); clients rebuild their config, and so their session
@@ -28,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod resync;
 pub mod sign;
 pub mod verify;
 
@@ -77,12 +81,19 @@ pub fn provider() -> CryptoProvider {
 }
 
 /// The server's TLS config: TLS 1.3 only, its host key as a raw public
-/// key, mandatory client keys checked by `devices`, ALPN `baud/1`, no
-/// early data.
+/// key, mandatory client keys checked by `devices`, ALPN `baud/1`, early
+/// data allowed on resumed connections (QUIC 0-RTT).
 ///
 /// Resumption stays on (tickets save a full handshake) but skips
 /// `devices`: whoever uses this config must re-check [`peer_key`] on every
-/// connection before handling any request.
+/// connection before acting on any request, and before the handshake has
+/// completed successfully act on nothing but a resync request
+/// ([`resync`]).
+///
+/// Tickets stay in rustls's stateful session cache (no ticketer): rustls
+/// accepts early data only on those, and takes each ticket out of the
+/// cache when it is used, so one ticket's early data is decrypted at most
+/// once per server process.
 pub fn server_config(
     host: Arc<dyn KeySigner>,
     devices: Arc<dyn DeviceLookup>,
@@ -94,16 +105,17 @@ pub fn server_config(
             certified_key(host),
         )));
     config.alpn_protocols = vec![ALPN.to_vec()];
-    // 0-RTT waits for #61, which lets early data carry a resync request
-    // only. quinn keeps this value as given, so tickets can't carry early
-    // data.
-    config.max_early_data_size = 0;
+    // QUIC allows only 0 or u32::MAX here, and quinn keeps the value as
+    // given (only its own `with_single_cert` sets u32::MAX), so 0-RTT is on
+    // only because of this line.
+    config.max_early_data_size = u32::MAX;
     Ok(config)
 }
 
 /// A client's TLS config for one server: TLS 1.3 only, the device key as a
 /// raw public key, the server trusted only if it presents one of `pins`,
-/// ALPN `baud/1`, no SNI, no early data.
+/// ALPN `baud/1`, no SNI, early data allowed (only
+/// [`client::Connector::resync`] sends any).
 ///
 /// The config owns the session cache, and resumption skips the pin check:
 /// build a new one whenever `pins` change. An empty pin list is refused.
@@ -125,8 +137,10 @@ pub fn client_config(
         )));
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.enable_sni = false;
-    // Until #61: a client sends nothing before the handshake completes.
-    config.enable_early_data = false;
+    // Offering early data needs a ticket from a server that allows it.
+    // quinn sends none unless the connection is turned into a 0-RTT one,
+    // which only `Connector::resync` does, with a resync request.
+    config.enable_early_data = true;
     Ok(config)
 }
 
@@ -182,7 +196,7 @@ mod tests {
         let client = client_config(signer(KeyAlgorithm::P256), vec![pin]).unwrap();
         assert_eq!(client.alpn_protocols, [ALPN.to_vec()]);
         assert!(!client.enable_sni);
-        assert!(!client.enable_early_data);
+        assert!(client.enable_early_data);
 
         #[derive(Debug)]
         struct Nobody;
@@ -193,7 +207,9 @@ mod tests {
         }
         let server = server_config(server_key, Arc::new(Nobody)).unwrap();
         assert_eq!(server.alpn_protocols, [ALPN.to_vec()]);
-        assert_eq!(server.max_early_data_size, 0);
+        assert_eq!(server.max_early_data_size, u32::MAX);
+        // Early data needs the stateful cache, whose tickets are single use.
+        assert!(!server.ticketer.enabled());
         quic_server_crypto(server).unwrap();
         quic_client_crypto(client).unwrap();
     }

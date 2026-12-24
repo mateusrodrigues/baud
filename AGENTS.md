@@ -53,15 +53,18 @@ Push relay and distro packaging live in separate repos.
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
-  through it), and the QUIC network listener (off unless enabled; its
+  through it), the QUIC network listener (off unless enabled; its
   config, the authorized_devices table it reloads, the host key, each
   connection's `Authority` and the scope checker (`network::scopes`: what
   each scope grants every method's declared access; a local socket
   connection is `full`) are in `network`, the listener itself in
   `daemon::quic`, which bridges QUIC streams into the same connection
-  code). The `baud-server` binary (`src/main.rs`) starts it and stops on
-  SIGTERM or SIGINT (`--quic` turns the listener on). Feature `ghostty`
-  switches it to libghostty-vt.
+  code, and before the handshake completes lets 0-RTT data through only as
+  far as a resync request), and OSC 7577 in the server (`resume`: each
+  PTY's token, none as root, and checking a report's owner; it keeps
+  records and resumes nothing yet). The `baud-server` binary
+  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
+  the listener on). Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window
@@ -80,10 +83,12 @@ Push relay and distro packaging live in separate repos.
   plane's binary frames, snapshot header included (`frame`, spec in
   `spec/data-plane.md`).
 - `crates/osc` (`baud-osc`): OSC 7501 (program status): the parser and
-  the per-block `StatusTable` with roll-up; pure, no I/O, hostile input
-  never panics. The server parses on each pane thread and publishes the
-  table's changes as `StatusChanged` events. Spec and vectors in
-  `spec/osc-7501.md` and `spec/vectors/`.
+  the per-block `StatusTable` with roll-up; and OSC 7577 (program resume,
+  `resume`): the token, the MAC check, the strict parser and the per-block
+  `ResumeTable` of records. Pure, no I/O, hostile input never panics. The
+  server parses both on each pane thread and publishes the tables' changes
+  as `StatusChanged` and `ResumeChanged` events. Spec and vectors in
+  `spec/osc-7501.md`, `spec/osc-7577.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
   far the key and scope types, the authorized_devices parser
   (`authorized_devices`), the opt-in `~/.ssh/authorized_keys` parser
@@ -94,9 +99,11 @@ Push relay and distro packaging live in separate repos.
 - `crates/transport` (`baud-transport`): the network transport shared by
   server and clients: mutual TLS 1.3 with RFC 7250 raw public keys on
   aws-lc-rs, the pinning verifiers (Ed25519 and P-256 only), the rustls
-  configs (ALPN `baud/1`, no SNI, no early data yet), the signer adapter
-  for `baud-auth` keys, QUIC close codes, and the client `Connector` that
-  rebuilds its config whenever a server's pins change.
+  configs (ALPN `baud/1`, no SNI), the signer adapter for `baud-auth`
+  keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
+  carry (`resync`: its builder and the server's scanner), and the client
+  `Connector` that rebuilds its config whenever a server's pins change and
+  sends early data only through `resync`.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
@@ -126,9 +133,9 @@ Outside the crates:
 - `packaging/`: build recipes only; `systemd/` has the server's user units
   (service and socket activation) and the linger guidance, `launchd/` the
   macOS LaunchAgent and its install script.
-- `spikes/`: throwaway prototypes that answer a question with tests, each its
-  own workspace outside the root one (`rustls-rpk/`: raw public key TLS over
-  QUIC and WebSocket). See each one's README.
+- `spikes/` (none at the moment): throwaway prototypes that answer a
+  question with tests, each its own workspace outside the root one, deleted
+  once what they found is ported into the crates.
 
 ## Commands
 
@@ -139,8 +146,10 @@ cargo test -p baud-netsim
 
 # Sync protocol CI gate (LAN and 3G, about 1-2 min)
 cargo run --release -p baud-netsim --example sync_bench -- --gate
-# The real server's sync gate (LAN and 3G, about 1.5 min)
+# The real server's sync gate (LAN and 3G, about 1 min)
 cargo run --release -p baud-netsim --example server_gate
+# The same over the server's QUIC listener (about 1 min)
+cargo run --release -p baud-netsim --example server_gate -- --quic
 # Full suite (~15 min); update crates/netsim/results.md if numbers change
 cargo run --release -p baud-netsim --example sync_bench
 # Subset
@@ -149,7 +158,7 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
-# (server, core, netsim, all; default all). `ci netsim` runs the five above.
+# (server, core, netsim, all; default all). `ci netsim` runs the six above.
 # --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
 cargo xtask ci server --features baud-server/ghostty

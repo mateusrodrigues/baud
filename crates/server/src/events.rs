@@ -21,7 +21,8 @@
 //! # Pane events name their session and window
 //!
 //! Pane events ([`TitleChanged`](Event::TitleChanged),
-//! [`StatusChanged`](Event::StatusChanged), [`CwdChanged`](Event::CwdChanged),
+//! [`StatusChanged`](Event::StatusChanged),
+//! [`ResumeChanged`](Event::ResumeChanged), [`CwdChanged`](Event::CwdChanged),
 //! [`ProcessExited`](Event::ProcessExited)) carry the block's session and
 //! window *as of when they are published*, and [`Event::objects`] includes
 //! both. So a [`Filter::object`] on a session sees pane events from every
@@ -154,6 +155,17 @@ pub enum Event {
         changes: Vec<StatusChange>,
         state: Option<StatusState>,
     },
+    /// Records in the block's program resume table (OSC 7577) changed:
+    /// set or removed, in order, as one report changed them. Only the
+    /// owners are named: a record's command and folder may hold secrets
+    /// and stay in the table (for the resume engine and the resume
+    /// inspector), never on the bus.
+    ResumeChanged {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+        changes: Vec<ResumeRecordChange>,
+    },
     /// The block's working directory changed (OSC 7, opt-in).
     CwdChanged {
         session: SessionId,
@@ -203,6 +215,7 @@ pub enum EventKind {
     WindowResized,
     TitleChanged,
     StatusChanged,
+    ResumeChanged,
     CwdChanged,
     ProcessExited,
     ClientConnected,
@@ -223,6 +236,8 @@ pub enum PaneChange {
         changes: Vec<StatusChange>,
         state: Option<StatusState>,
     },
+    /// See [`Event::ResumeChanged`].
+    Resume(Vec<ResumeRecordChange>),
     /// See [`Event::CwdChanged`].
     Cwd(PathBuf),
     /// See [`Event::ProcessExited`].
@@ -234,6 +249,27 @@ pub enum PaneChange {
 pub use baud_osc::status::StatusState;
 /// One status record's change; see [`baud_osc::status::StatusTable`].
 pub use baud_osc::status::{StatusChange, StatusRecord};
+
+/// A process that owns a resume record; see
+/// [`baud_osc::resume::ResumeTable`].
+pub use baud_osc::resume::Owner as ResumeOwner;
+
+/// One resume record's change, without its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResumeRecordChange {
+    pub owner: ResumeOwner,
+    /// Set (stored or replaced), or removed.
+    pub set: bool,
+}
+
+impl From<&baud_osc::resume::ResumeChange> for ResumeRecordChange {
+    fn from(c: &baud_osc::resume::ResumeChange) -> Self {
+        Self {
+            owner: c.owner,
+            set: c.record.is_some(),
+        }
+    }
+}
 
 /// How a block's process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -271,6 +307,7 @@ impl Event {
             Self::WindowResized { .. } => EventKind::WindowResized,
             Self::TitleChanged { .. } => EventKind::TitleChanged,
             Self::StatusChanged { .. } => EventKind::StatusChanged,
+            Self::ResumeChanged { .. } => EventKind::ResumeChanged,
             Self::CwdChanged { .. } => EventKind::CwdChanged,
             Self::ProcessExited { .. } => EventKind::ProcessExited,
             Self::ClientConnected { .. } => EventKind::ClientConnected,
@@ -323,6 +360,12 @@ impl Event {
                 ..
             }
             | Self::StatusChanged {
+                session,
+                window,
+                block,
+                ..
+            }
+            | Self::ResumeChanged {
                 session,
                 window,
                 block,
@@ -404,6 +447,12 @@ impl Event {
                 block,
                 changes,
                 state,
+            },
+            PaneChange::Resume(changes) => Event::ResumeChanged {
+                session,
+                window,
+                block,
+                changes,
             },
             PaneChange::Cwd(cwd) => Event::CwdChanged {
                 session,

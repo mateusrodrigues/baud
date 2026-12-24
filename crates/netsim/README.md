@@ -76,7 +76,7 @@ it starts `baud-server` in the process, puts each client behind
 over the local socket, acking every frame as it reads it. A shell pane prints
 a prompt, then floods 10 MB/s of text until Ctrl-C (`--flood-mb` to change
 it); an echo pane runs `cat` in raw mode, so each key typed comes back as one
-byte. It takes about a minute and a half, and fails if:
+byte. It takes about a minute, and fails if:
 
 - on 3G, typing echo under flood is more than 150 ms slower than idle at p50
   (`sync_bench` allows 100 ms: see below);
@@ -91,6 +91,24 @@ byte. It takes about a minute and a half, and fails if:
 ```sh
 cargo run --release -p baud-netsim --example server_gate
 ```
+
+With `--quic`, each client is a paired device instead: the server also
+starts its QUIC listener on 127.0.0.1, with the client's key in
+authorized_devices (scope full), and each client connects with
+`baud-transport`'s `Connector` through `spawn_proxy` on the same profile.
+Input and acks go on one input stream, and each pane's output comes on a
+stream of its own (`spec/data-plane.md`, "Ordering per transport"). The
+scenarios, checks and limits are the same as on the local socket, so both
+transports are held to one bar. It also takes about a minute.
+
+```sh
+cargo run --release -p baud-netsim --example server_gate -- --quic
+```
+
+`cargo xtask ci netsim` (and so the `netsim` CI job) runs both, adding about
+a minute to the job for QUIC (it took 3–5 minutes before, under the
+`freebsd` and `macos` jobs that server changes also run). `results.md` has
+the spread of ten runs of each, and what QUIC does better.
 
 It runs only on Unix, as the server does. On a single stream, a lost segment
 of flood output also holds up the echo behind it, which QUIC's separate

@@ -254,8 +254,10 @@ name = "baud-netsim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "baud-auth",
  "baud-proto",
  "baud-server",
+ "baud-transport",
  "bytes",
  "quinn",
  "rcgen",
@@ -270,6 +272,9 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde_json",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -315,8 +320,10 @@ name = "baud-transport"
 version = "0.1.0"
 dependencies = [
  "baud-auth",
+ "baud-proto",
  "quinn",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

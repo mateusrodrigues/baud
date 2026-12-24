@@ -101,11 +101,23 @@ pub struct PtyCommand {
     size: PtySize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum EnvOp {
     Set(OsString, OsString),
     Remove(OsString),
     Clear,
+}
+
+/// Values are left out: one may be a secret, such as a PTY's OSC 7577
+/// token.
+impl std::fmt::Debug for EnvOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set(key, _) => f.debug_tuple("Set").field(key).field(&"<value>").finish(),
+            Self::Remove(key) => f.debug_tuple("Remove").field(key).finish(),
+            Self::Clear => f.write_str("Clear"),
+        }
+    }
 }
 
 impl PtyCommand {

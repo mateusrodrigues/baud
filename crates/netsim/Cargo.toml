@@ -19,10 +19,13 @@ rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["full"] }
 
-# server_gate runs the real server, which builds only on Unix.
+# server_gate runs the real server, which builds only on Unix; with --quic,
+# its clients are paired devices on baud-transport's Connector.
 [target.'cfg(unix)'.dev-dependencies]
+baud-auth = { path = "../auth" }
 baud-proto = { path = "../proto" }
 baud-server = { path = "../server" }
+baud-transport = { path = "../transport" }
 
 [[example]]
 name = "sync_bench"

@@ -1,14 +1,20 @@
 [package]
 name = "baud-osc"
 version = "0.1.0"
-description = "Parsers and state tables for Baud's OSC 7501 (program status) support"
+description = "Parsers and state tables for Baud's OSC 7501 (program status) and OSC 7577 (program resume) support"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
 
-# No dependencies: the parsers are pure functions over untrusted bytes, and
-# the base64 decoder is our own so its padding rules are exactly the spec's.
+# The parsers are pure functions over untrusted bytes. The base64 decoder is
+# our own so its padding rules are exactly the spec's; the OSC 7577 MAC uses
+# RustCrypto's SHA-256 and a constant-time comparison, and the token is wiped
+# from memory when dropped.
+[dependencies]
+sha2 = "0.11.3"
+subtle = "2.6.1"
+zeroize = "1.9.2"
 
 [dev-dependencies]
 proptest = "1.12.0"
