@@ -218,6 +218,7 @@ fn method_params_and_results_validate() {
                 name: "baud-server".into(),
                 version: "0.1.0".into(),
             },
+            scope: "full".into(),
         })
         .unwrap(),
     );
@@ -341,8 +342,7 @@ fn integer_bounds_match_rust_types() {
     assert!(serde_json::from_value::<HelloParams>(range(json!(u32::MAX))).is_ok());
     assert!(serde_json::from_value::<HelloParams>(range(json!(u64::from(u32::MAX) + 1))).is_err());
 
-    let result =
-        |protocol: Value| json!({"protocol": protocol, "server": {"name": "a", "version": "b"}});
+    let result = |protocol: Value| json!({"protocol": protocol, "server": {"name": "a", "version": "b"}, "scope": "full"});
     let file = method_file::<Hello>("result");
     assert_valid(&file, &result(json!(u32::MAX)));
     assert_invalid(&file, &result(json!(u64::from(u32::MAX) + 1)));

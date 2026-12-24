@@ -92,6 +92,7 @@ fn response_roundtrip() {
                 name: "baud-server".into(),
                 version: "0.1.0".into(),
             },
+            scope: "full".into(),
         },
     );
     let v = roundtrip(&ok);

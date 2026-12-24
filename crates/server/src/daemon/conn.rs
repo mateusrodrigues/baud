@@ -451,6 +451,7 @@ impl<W: Write> Conn<'_, W> {
                 name: SERVER_NAME.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
+            scope: self.authority.scope().to_string(),
         };
         let step = match params.framing {
             Framing::Lines => Step::Continue,

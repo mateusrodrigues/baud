@@ -10,6 +10,10 @@
       "maximum": 4294967295,
       "minimum": 0
     },
+    "scope": {
+      "description": "The connection's access scope, as authorized_devices writes it:\n`full`, `input`, `read-only`, `session:<uuid>:read-only` or\n`session:<uuid>:input`. A local socket connection's is `full`. For\nclients to hide what they can't do; the server checks every call\nwhatever the client shows.",
+      "type": "string"
+    },
     "server": {
       "$ref": "#/$defs/Software"
     }
@@ -17,7 +21,8 @@
   "additionalProperties": false,
   "required": [
     "protocol",
-    "server"
+    "server",
+    "scope"
   ],
   "$defs": {
     "Software": {

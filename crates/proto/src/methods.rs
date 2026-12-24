@@ -152,6 +152,12 @@ pub struct HelloResult {
     #[schemars(range(max = u32::MAX))]
     pub protocol: ProtocolVersion,
     pub server: Software,
+    /// The connection's access scope, as authorized_devices writes it:
+    /// `full`, `input`, `read-only`, `session:<uuid>:read-only` or
+    /// `session:<uuid>:input`. A local socket connection's is `full`. For
+    /// clients to hide what they can't do; the server checks every call
+    /// whatever the client shows.
+    pub scope: String,
 }
 
 impl Method for Hello {

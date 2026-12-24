@@ -176,7 +176,9 @@ become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 ## Access scopes
 
 Every connection has an access scope, and the server checks every request
-against it before the method runs; the client never does. A network
+against it before the method runs; the client never does. The
+`server.hello` result reports it, so a client can hide what it can't do
+([protocol.md](protocol.md#version-handshake)). A network
 connection has its device's scope from authorized_devices. A local socket
 connection has scope `full`: its peer credentials already matched the
 server's user, who could run anything anyway.
@@ -216,8 +218,11 @@ A per-session grant reaches its own session and nothing else:
 - **Lists.** `session.list` leaves every other session out.
 - **Frames.** Input and ack frames are checked per frame, against the
   session of the pane's block ([data-plane.md](data-plane.md#panes-and-offsets)).
-- **Events.** No method streams events yet; `events.*` will declare read
-  access and leave out what the scope doesn't reach.
+- **Events.** No method streams events yet. When `events.*` lands, a
+  subscription needs read access over every session, filtered: a
+  per-session grant gets only events about its own session, and none of
+  the server-wide ones (such as other clients connecting or
+  disconnecting).
 
 The scope is fixed for a connection's life. When a device is revoked or its
 scope changes, the server closes its connections with QUIC close code 2

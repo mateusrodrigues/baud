@@ -301,6 +301,9 @@ struct Client {
     /// Error responses with a `null` id that came while waiting for a
     /// reply: errors about frames, such as refused input.
     frame_errors: Vec<Value>,
+    /// The scope the hello reported (empty for a client made from a
+    /// resync's replies).
+    scope: String,
 }
 
 impl Client {
@@ -324,6 +327,7 @@ impl Client {
         if r["result"]["protocol"] != json!(PROTOCOL_VERSION) {
             return Err(format!("hello failed: {r}"));
         }
+        let scope = r["result"]["scope"].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             conn,
             control,
@@ -331,6 +335,7 @@ impl Client {
             input: None,
             next_id: 1,
             frame_errors: Vec::new(),
+            scope,
         })
     }
 
@@ -601,6 +606,7 @@ async fn every_method_every_scope() {
         let mut c = Client::connect(&connector(device), &net.target())
             .await
             .unwrap();
+        assert_eq!(c.scope, *scope_text, "the hello reports the scope");
         let mut pane = None;
         for m in baud_proto::methods::all() {
             let params = params_for(m.name, &granted.block, pane);
@@ -1532,6 +1538,7 @@ async fn resync_replies(r: Resynced) -> (Client, SubscribeResult) {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        scope: String::new(),
     };
     (client, sub)
 }
@@ -1707,6 +1714,7 @@ async fn zero_rtt_resync_is_scope_checked() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        scope: String::new(),
     };
     wait_for(|| net.get(|s| &s.handshakes) == handshakes + 1).await;
     c.ok("block.subscribe", json!({"block": mine})).await;
@@ -1825,6 +1833,7 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        scope: String::new(),
     };
     read_output(&c, 0, "early-input\r\nearly-input").await;
     assert_eq!(net.get(|s| &s.handshakes), handshakes + 1);
