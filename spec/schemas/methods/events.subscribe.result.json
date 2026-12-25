@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubscribeResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block `block` resolved to, if given.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session": {
+      "description": "The session `session` resolved to, if given.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "subscription": {
+      "description": "Names this subscription in its notifications and in\n`events.unsubscribe`, on this connection. Never 0.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "subscription"
+  ]
+}

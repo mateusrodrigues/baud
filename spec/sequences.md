@@ -109,6 +109,8 @@ device would take the write, and a client would answer reads.
   report, OSC 9;4 stays ignored for the rest of its life.
 - Clients don't ignore OSC 52 in pane output yet: there is no client
   terminal in `crates/client-core` so far.
-- `CwdChanged` and the status events don't reach clients over the wire
-  yet (event subscriptions are a TODO in
-  [control-plane.md](control-plane.md#method-naming)).
+- `CwdChanged` and the status events reach clients through event
+  subscriptions (`cwd_changed`, `status_changed`; see
+  [control-plane.md](control-plane.md#events)), but reading a block's
+  whole status table, for a client that attaches or lagged, is not in the
+  protocol yet.

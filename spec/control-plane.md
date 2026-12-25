@@ -74,8 +74,6 @@ Families:
 | `events.*` | event subscriptions |
 
 - **TODO**: the methods in each family beyond the placeholders below.
-- **TODO**: event notifications (state changes from the server's event bus):
-  subscription, names and payloads.
 - **TODO**: pane size: which control plane calls carry it and how the
   "most recently active client sets the size" policy is expressed. (#30)
 
@@ -98,6 +96,10 @@ Their shapes may change until protocol version 1.
 | `block.subscribe` | [params](schemas/methods/block.subscribe.params.json) | [result](schemas/methods/block.subscribe.result.json) | attach: stream a block's snapshot and output to this connection; returns its pane handle and starting offset |
 | `block.unsubscribe` | [params](schemas/methods/block.unsubscribe.params.json) | [result](schemas/methods/block.unsubscribe.result.json) | stop streaming a block's output |
 | `block.scrollback` | [params](schemas/methods/block.scrollback.params.json) | [result](schemas/methods/block.scrollback.result.json) | read a range of a block's scrollback lines as VT bytes |
+| `block.capture` | [params](schemas/methods/block.capture.params.json) | [result](schemas/methods/block.capture.result.json) | read a block's screen, and optionally its newest scrollback, as plain text |
+| `block.send` | [params](schemas/methods/block.send.params.json) | [result](schemas/methods/block.send.result.json) | type text into a block, as if from its keyboard |
+| `events.subscribe` | [params](schemas/methods/events.subscribe.params.json) | [result](schemas/methods/events.subscribe.result.json) | stream the server's events to this connection, optionally for one session or block |
+| `events.unsubscribe` | [params](schemas/methods/events.unsubscribe.params.json) | [result](schemas/methods/events.unsubscribe.result.json) | end an event subscription |
 | `devices.list` | [params](schemas/methods/devices.list.params.json) | [result](schemas/methods/devices.list.result.json) | the devices the server trusts, with their open connections |
 | `devices.add` | [params](schemas/methods/devices.add.params.json) | [result](schemas/methods/devices.add.result.json) | trust a device key with a label and a scope |
 | `devices.revoke` | [params](schemas/methods/devices.revoke.params.json) | [result](schemas/methods/devices.revoke.result.json) | stop trusting a device and close its connections |
@@ -181,6 +183,113 @@ clamped to the end),
 and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
 become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 
+### Capture and typing
+
+For scripts and agents, which want text rather than a terminal to feed,
+two calls work on any connection, line-framed included, and need no
+subscription.
+
+`block.capture` takes a block target and optionally `scrollback`, the most
+lines of scrollback to include above the screen, newest first (default 0:
+the screen only). It answers with the block's ID, the output offset it read
+at, the screen's `cols` and `rows`, how many lines of scrollback the pane
+held (`scrollback`), how many of them it included (`lines`) and `text`: the
+scrollback lines, then the screen, without styles, one line per row, each
+ending with a newline and without trailing blanks. A row that soft-wraps
+runs on into the next without a newline, so a long line comes back whole.
+Blank rows at the bottom of the screen are left out. The text stays under
+512 KiB written as a JSON string, escapes counted, so the answer fits in
+one control frame: scrollback lines are left out, oldest first, to fit,
+and the screen is cut only if it alone takes more. While the
+alternate screen is active it is captured, with no scrollback.
+
+`block.send` takes a block target and `text` (UTF-8, at most 64 KiB, else
+`invalid_params`) and writes it to the block's program as if typed: Enter
+is a carriage return (`\r`), and escape sequences pass through as they
+are. It needs input access, like an input frame
+([Access scopes](#access-scopes)). A program that has stopped reading its
+input, with its input queue full, makes the call fail with
+`internal_error` and nothing typed (an input frame is dropped quietly
+instead). A block with no running program is `invalid_params`, as for
+`block.subscribe`.
+
+### Events
+
+`events.subscribe` streams the server's state changes to the connection
+that calls it, as `events.event` notifications. Like `block.subscribe` it
+needs a connection that asked for frames in the handshake; on a
+line-framed connection it fails with `method_not_found`.
+
+It takes, all optional:
+
+- `session`: a session target. Only events about that session: the
+  session itself, its windows and blocks, and pane events of the blocks in
+  it when they happen, including blocks that moved in after the
+  subscription was made.
+- `block`: a block target. Only events about that block. Not with
+  `session` (`invalid_params`).
+- `kinds`: event kinds, at least one, each once. Only events of these
+  kinds. An unknown kind is `invalid_params`.
+
+Targets resolve when the call runs, and a target that matches nothing is
+`not_found` (or `ambiguous`). The subscription sees every event published
+after its targets resolved, so a client can subscribe to a block and then
+check its state without missing a change in between. The result names the
+subscription (`subscription`, a number from 1, never reused on the
+connection) and what `session` or `block` resolved to. A connection may
+hold 16 subscriptions; another is `invalid_params`. `events.unsubscribe`
+takes the number and ends it: no notification for it follows the
+response. An unknown or ended number is `invalid_params`. Closing the
+connection ends them all.
+
+Each `events.event` notification carries `subscription`, `seq` and `event`.
+`seq` is the event's place in the server's order: one more per event the
+server publishes, from 1, across every subscription and connection, so
+every subscriber sees the same order and a filtered one sees gaps. A
+subscription's notifications come in `seq` order; two subscriptions on one
+connection may interleave theirs. `event`
+is an object whose `kind` says what happened; its other members name the
+objects involved by ID, as of when it happened:
+
+| Kind | Members | When |
+|---|---|---|
+| `session_created`, `session_closed` | `session` | a session was made or closed; a new session's window and block follow |
+| `window_created`, `window_closed` | `session`, `window` | a window was made or closed |
+| `window_resized` | `session`, `window`, `size` (`cols`, `rows`) | the window's size changed |
+| `block_created` | `session`, `window`, `block` | a block was made |
+| `block_closed` | `session`, `window`, `block` | a block was closed: its program exited, or a call closed it |
+| `block_moved` | `block`, `from_session`, `from_window`, `session`, `window` | a block moved (no call moves blocks yet) |
+| `block_restarted` | `session`, `window`, `block`, `resumed`, `reason`? | a restored block got a program again after a restart ([osc-7577.md](osc-7577.md#resume-engine)) |
+| `label_changed` | `object`, `label`? | a label was set or cleared (no call sets labels yet) |
+| `title_changed` | `session`, `window`, `block`, `title` | the terminal title changed (OSC 0 or 2) |
+| `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them |
+| `resume_changed` | `session`, `window`, `block`, `changes` | OSC 7577 records changed; only their owners (`pid`, `start_time`) and whether each was set |
+| `cwd_changed` | `session`, `window`, `block`, `cwd` | the working directory changed (OSC 7, when the server turns it on) |
+| `process_exited` | `session`, `window`, `block`, `code`? or `signal`? | the block's program exited; `block_closed` follows |
+| `client_connected`, `client_disconnected` | `client` | a client finished its handshake, or left |
+| `client_attached`, `client_detached` | `client`, `session` | a client attached to or detached from a session |
+
+The [events.event schema](schemas/notifications/events.event.params.json)
+has every member. Program text (titles, status `title` and `msg`) arrives
+as the program sent it: show it sanitized. A resume record's command and
+folder never leave the server this way. A client ignores kinds and members
+it doesn't know: the server adds both.
+
+A subscriber that falls behind never slows the server. Each subscription
+queues at most 1,024 events on the server; when it overflows, its backlog
+is dropped and it gets one `events.lagged` notification with how many
+events it `missed`, then the events after them. It should read the state
+again (`session.list`) rather than replay. The connection queues few
+notifications at a time, so a client that doesn't read lags this way
+rather than growing a queue on the server.
+
+A block's program exiting closes the block, so a block that exited is gone
+by the time anyone asks: to learn a program's exit status, subscribe to its
+block (or to every `process_exited`) before it exits.
+
+- **TODO**: reading a block's whole status table, for a client that
+  attaches or lagged.
+
 ### Devices and the host key
 
 The `devices.*` methods manage the server's authorized_devices file, the
@@ -241,6 +350,8 @@ notification it doesn't know.
 |---|---|---|
 | `client.set_clipboard` | [params](schemas/notifications/client.set_clipboard.params.json) | a program wrote the clipboard with OSC 52: put `data` (base64) in the named `selections` |
 | `client.host_key_rotated` | [params](schemas/notifications/client.host_key_rotated.params.json) | the server's host key is now `key`; `previous` signed it ([protocol.md](protocol.md#host-key-rotation)) |
+| `events.event` | [params](schemas/notifications/events.event.params.json) | an event for one of the connection's subscriptions ([Events](#events)) |
+| `events.lagged` | [params](schemas/notifications/events.lagged.params.json) | a subscription fell behind and lost `missed` events: read the state again |
 
 `client.set_clipboard` goes to one connection, the person's active client,
 and only on frames connections. [sequences.md](sequences.md#osc-52-clipboard)
@@ -292,11 +403,13 @@ A per-session grant reaches its own session and nothing else:
 - **Lists.** `session.list` leaves every other session out.
 - **Frames.** Input and ack frames are checked per frame, against the
   session of the pane's block ([data-plane.md](data-plane.md#panes-and-offsets)).
-- **Events.** No method streams events yet. When `events.*` lands, a
-  subscription needs read access over every session, filtered: a
-  per-session grant gets only events about its own session, and none of
-  the server-wide ones (such as other clients connecting or
-  disconnecting).
+- **Events.** `events.subscribe` needs read access over every session,
+  filtered: a per-session grant gets only events about its own session,
+  and none of the server-wide ones (clients connecting, disconnecting,
+  attaching or detaching, nor an event that also names another session,
+  such as a block moving between sessions). Its `session` and `block`
+  targets resolve within the grant like any target, and anything outside
+  it is `permission_denied`.
 
 The scope is fixed for a connection's life. When a device is revoked or its
 scope changes, the server closes its connections with QUIC close code 2

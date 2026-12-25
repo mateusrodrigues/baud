@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubscribeParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Only events about this block. A target, resolved like\n`session.close_block`'s. Not with `session`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kinds": {
+      "description": "Only events of these kinds. Left out: every kind. Not empty.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/EventKind"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "session": {
+      "description": "Only events about this session: its windows and blocks, and pane\nevents of blocks in it when they happen. A target, resolved like\n`session.close`'s. Not with `block`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "EventKind": {
+      "description": "Which kind an event is: its `kind` member, and what `events.subscribe`'s\n`kinds` filter takes.",
+      "type": "string",
+      "enum": [
+        "session_created",
+        "session_closed",
+        "window_created",
+        "window_closed",
+        "window_resized",
+        "block_created",
+        "block_closed",
+        "block_moved",
+        "block_restarted",
+        "label_changed",
+        "title_changed",
+        "status_changed",
+        "resume_changed",
+        "cwd_changed",
+        "process_exited",
+        "client_connected",
+        "client_disconnected",
+        "client_attached",
+        "client_detached"
+      ]
+    }
+  }
+}

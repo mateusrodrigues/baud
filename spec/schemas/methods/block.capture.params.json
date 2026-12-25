@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CaptureParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block: a target, resolved like `session.close_block`'s.",
+      "type": "string"
+    },
+    "scrollback": {
+      "description": "Lines of scrollback to include above the screen, at most: the\nnewest ones. Default 0, the screen only.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

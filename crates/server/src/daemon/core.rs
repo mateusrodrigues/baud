@@ -17,6 +17,7 @@ use baud_osc::resume::{ResumeRecord, ResumeTable};
 use baud_osc::status::{self as osc7501, ProgressReport, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
+use baud_proto::methods::events as proto_events;
 use baud_proto::methods::session as proto;
 use baud_vt::OscTerminator;
 use serde::Serialize;
@@ -28,7 +29,7 @@ use super::conn::Cutoff;
 use super::data::Tap;
 use super::quic::Admin;
 use super::{DaemonConfig, log};
-use crate::events::{Event, EventBus, ExitInfo, PaneChange};
+use crate::events::{Event, EventBus, ExitInfo, Filter, PaneChange, Subscription};
 use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
     Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
@@ -73,6 +74,16 @@ pub(super) enum Msg {
         cutoff: Cutoff,
         reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
+    /// A connection asks for an event subscription (`events.subscribe`).
+    /// Its targets are resolved within `reach` and the bus subscription is
+    /// made in the same step, so it misses no event after they resolved.
+    /// Refused, like `Call`, if `cutoff` is set by then.
+    Subscribe {
+        params: proto_events::SubscribeParams,
+        reach: Reach,
+        cutoff: Cutoff,
+        reply: SyncSender<Result<NewFeed, ErrorObject>>,
+    },
     /// A pane reported something. `key` names the pane, not the block: a
     /// pane starts before its block exists.
     Pane { key: u64, report: PaneReport },
@@ -106,6 +117,18 @@ pub(super) struct PaneAccess {
     pub(super) tap: Arc<Tap>,
     pub(super) input: PaneInput,
     pub(super) reader: PaneReader,
+}
+
+/// An event subscription the main loop made, for a connection to forward
+/// (see `feed`).
+pub(super) struct NewFeed {
+    pub(super) subscription: Subscription,
+    /// What the `session` param resolved to.
+    pub(super) session: Option<SessionId>,
+    /// What the `block` param resolved to.
+    pub(super) block: Option<BlockId>,
+    /// The session of a per-session grant, whose events alone may go out.
+    pub(super) grant: Option<SessionId>,
 }
 
 /// A call's result as JSON, or the error to answer with.
@@ -244,6 +267,19 @@ impl Core {
                     Err(cut_off())
                 } else {
                     self.lookup(&target, reach)
+                };
+                let _ = reply.send(result);
+            }
+            Msg::Subscribe {
+                params,
+                reach,
+                cutoff,
+                reply,
+            } => {
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.subscribe(params, reach)
                 };
                 let _ = reply.send(result);
             }
@@ -586,6 +622,59 @@ impl Core {
         })
     }
 
+    /// Resolves `events.subscribe`'s targets within `reach` and subscribes
+    /// to the bus with the filter they make.
+    fn subscribe(
+        &self,
+        p: proto_events::SubscribeParams,
+        reach: Reach,
+    ) -> Result<NewFeed, ErrorObject> {
+        if p.session.is_some() && p.block.is_some() {
+            return Err(invalid_params("give session or block, not both"));
+        }
+        let mut filter = Filter::all();
+        if let Some(kinds) = &p.kinds {
+            if kinds.is_empty() {
+                return Err(invalid_params(
+                    "kinds is empty: leave it out for every kind",
+                ));
+            }
+            for (i, kind) in kinds.iter().enumerate() {
+                if kinds[..i].contains(kind) {
+                    return Err(invalid_params(format!(
+                        "kinds lists {} twice",
+                        kind.as_str()
+                    )));
+                }
+                filter = filter.kind(super::feed::bus_kind(*kind));
+            }
+        }
+        let grant = match reach {
+            Reach::All => None,
+            Reach::Session(id) => Some(session_id(id)),
+        };
+        let session = p
+            .session
+            .map(|t| self.resolve_session_within(&t, reach))
+            .transpose()?;
+        let block = p
+            .block
+            .map(|t| self.resolve_within(&t, reach))
+            .transpose()?;
+        filter = match (session, block, grant) {
+            (Some(s), _, _) => filter.object(s),
+            (_, Some(b), _) => filter.object(b),
+            (None, None, Some(g)) => filter.object(g),
+            (None, None, None) => filter,
+        };
+        Ok(NewFeed {
+            subscription: self.bus.subscribe(filter),
+            session,
+            block,
+            grant,
+        })
+    }
+
     fn disconnect(&mut self, client: ClientId) {
         self.recipients.remove(&client);
         let Ok(c) = self.model.disconnect_client(client) else {
@@ -916,6 +1005,26 @@ impl Core {
             Ok(_) | Err(ResolveError::NotFound(_)) => Err(ErrorObject::new(
                 ErrorCode::PermissionDenied,
                 format!("{target:?} names no block this device's session grant reaches"),
+            )),
+        }
+    }
+
+    /// Resolves a session target for a call that may reach only `reach`:
+    /// for a per-session grant, among its own session only, and every
+    /// failure is the same `permission_denied` (see
+    /// [`resolve_within`](Self::resolve_within)).
+    fn resolve_session_within(&self, target: &str, reach: Reach) -> Result<SessionId, ErrorObject> {
+        let own = match reach {
+            Reach::All => {
+                return self.model.resolve_session(target).map_err(resolve_error);
+            }
+            Reach::Session(id) => session_id(id),
+        };
+        match self.model.resolve_session_among(target, own) {
+            Ok(session) if session == own => Ok(session),
+            _ => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("{target:?} names no session this device's session grant reaches"),
             )),
         }
     }

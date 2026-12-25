@@ -9,9 +9,11 @@
 //! [`Outbox`] holds (control replies, then pane output).
 //!
 //! The connection thread answers `server.hello`, `api.list` and
-//! `api.describe` itself, handles subscriptions, scrollback reads, input
-//! and acks with the help of the main loop (which only finds the pane), and
-//! sends every other call to the main loop.
+//! `api.describe` itself, handles subscriptions, scrollback reads,
+//! captures, input and acks with the help of the main loop (which only
+//! finds the pane), starts the forwarders of its event subscriptions (the
+//! main loop makes the bus subscription; see [`super::feed`]), and sends
+//! every other call to the main loop.
 //!
 //! The same code serves QUIC connections from the network listener
 //! ([`super::quic`]): [`serve_on`] takes the handshake's reader and writer
@@ -26,7 +28,7 @@
 //! [`Reach`]) goes along to whatever resolves targets or lists sessions.
 //! Input and ack frames are checked the same way, per frame.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -39,7 +41,7 @@ use std::time::Duration;
 use baud_proto::frame::{self, Frame, PaneHandle, ReadError, SnapshotHeader};
 use baud_proto::methods::{
     self, ApiDescribe, ApiList, Framing, Hello, Method, block as proto_block, devices,
-    server as proto_server, session as proto,
+    events as proto_events, server as proto_server, session as proto,
 };
 use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
@@ -47,9 +49,10 @@ use std::sync::Mutex;
 
 use super::admin::AdminCall;
 use super::clipboard::{self, Activity, Recipient};
-use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
+use super::core::{Call, CallResult, Msg, NewFeed, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
-use super::{SERVER_NAME, log};
+use super::{SERVER_NAME, feed, log};
+use crate::events::Subscription;
 use crate::model::{BlockId, ClientId, Label, SessionId};
 use crate::network::{Authority, Reach};
 use crate::pane::{PaneInput, PaneReader};
@@ -185,6 +188,9 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
         subs: HashMap::new(),
         next_handle: 1,
         start_after_reply: None,
+        feeds: BTreeSet::new(),
+        next_feed: 1,
+        feed_after_reply: None,
         retired: None,
         activity: None,
     };
@@ -395,6 +401,13 @@ struct Conn<'a, W> {
     next_handle: u64,
     /// A pane whose output may flow once the reply being handled is queued.
     start_after_reply: Option<PaneHandle>,
+    /// This connection's event subscriptions, until `events.unsubscribe`.
+    feeds: BTreeSet<u32>,
+    /// The next event subscription number to give out.
+    next_feed: u32,
+    /// An event subscription to start forwarding once the reply being
+    /// handled is queued, so its first event follows the reply.
+    feed_after_reply: Option<(u32, Subscription, Option<SessionId>)>,
     /// See [`FramesIo::retired`].
     retired: Option<Arc<Mutex<Vec<PaneHandle>>>>,
     /// When this connection last carried input, if it may be handed
@@ -424,6 +437,16 @@ impl<W: Write> Conn<'_, W> {
         let sent = self.reply(response);
         if let (Some(pane), Out::Frames(outbox)) = (self.start_after_reply.take(), &self.out) {
             outbox.start_pane(pane);
+        }
+        if let (Some((id, subscription, grant)), Out::Frames(outbox)) =
+            (self.feed_after_reply.take(), &self.out)
+        {
+            let outbox = Arc::clone(outbox);
+            if let Err(e) = feed::start(Arc::clone(&outbox), id, subscription, grant) {
+                log(format_args!("cannot start an event subscription: {e}"));
+                outbox.remove_event_sub(id);
+                self.feeds.remove(&id);
+            }
         }
         match (sent, step) {
             (Step::Continue, step) => step,
@@ -529,6 +552,18 @@ impl<W: Write> Conn<'_, W> {
             }
             proto_block::Scrollback::NAME => {
                 self.scrollback(req.params::<proto_block::Scrollback>()?, reach)
+            }
+            proto_block::Capture::NAME => {
+                self.capture(req.params::<proto_block::Capture>()?, reach)
+            }
+            proto_block::SendText::NAME => {
+                self.send_text(req.params::<proto_block::SendText>()?, reach)
+            }
+            proto_events::Subscribe::NAME => {
+                self.events_subscribe(req.params::<proto_events::Subscribe>()?, reach)
+            }
+            proto_events::Unsubscribe::NAME => {
+                self.events_unsubscribe(req.params::<proto_events::Unsubscribe>()?)
             }
             devices::DevicesList::NAME => {
                 req.params::<devices::DevicesList>()?;
@@ -740,6 +775,109 @@ impl<W: Write> Conn<'_, W> {
         })
     }
 
+    fn capture(&self, p: proto_block::CaptureParams, reach: Reach) -> CallResult {
+        let PaneAccess { block, reader, .. } = self.lookup(p.block, reach)?;
+        let want = p.scrollback.unwrap_or(0) as usize;
+        let c = reader
+            .at_offset(move |offset, term| capture(offset, term, want))
+            .map_err(|_| not_running(block))?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        to_value(proto_block::CaptureResult {
+            block: block.to_string(),
+            offset: c.offset,
+            cols: c.cols,
+            rows: c.rows,
+            scrollback: count(c.scrollback),
+            lines: count(c.lines),
+            text: c.text,
+        })
+    }
+
+    fn send_text(&self, p: proto_block::SendTextParams, reach: Reach) -> CallResult {
+        if p.text.len() > proto_block::MAX_SEND {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "text is {} bytes, more than {}",
+                    p.text.len(),
+                    proto_block::MAX_SEND
+                ),
+            ));
+        }
+        let PaneAccess { block, input, .. } = self.lookup(p.block, reach)?;
+        match input.write(p.text.into_bytes()) {
+            Ok(()) => to_value(proto_block::SendTextResult {
+                block: block.to_string(),
+            }),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(ErrorObject::new(
+                ErrorCode::InternalError,
+                format!("the program in {block} isn't reading its input; nothing was typed"),
+            )),
+            Err(_) => Err(not_running(block)),
+        }
+    }
+
+    fn events_subscribe(&mut self, p: proto_events::SubscribeParams, reach: Reach) -> CallResult {
+        let outbox = self.outbox(proto_events::Subscribe::NAME)?;
+        if self.feeds.len() >= proto_events::MAX_SUBSCRIPTIONS {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "this connection already has {} event subscriptions",
+                    proto_events::MAX_SUBSCRIPTIONS
+                ),
+            ));
+        }
+        let id = self.next_feed;
+        let Some(next) = id.checked_add(1) else {
+            return Err(ErrorObject::new(
+                ErrorCode::InternalError,
+                "this connection has used up its event subscription numbers",
+            ));
+        };
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Subscribe {
+                params: p,
+                reach,
+                cutoff: self.cutoff.clone(),
+                reply,
+            })
+            .map_err(|_| shutting_down())?;
+        let NewFeed {
+            subscription,
+            session,
+            block,
+            grant,
+        } = answer.recv().map_err(|_| shutting_down())??;
+        self.next_feed = next;
+        self.feeds.insert(id);
+        outbox.add_event_sub(id);
+        self.feed_after_reply = Some((id, subscription, grant));
+        to_value(proto_events::SubscribeResult {
+            subscription: id,
+            session: session.map(|s| s.to_string()),
+            block: block.map(|b| b.to_string()),
+        })
+    }
+
+    fn events_unsubscribe(&mut self, p: proto_events::UnsubscribeParams) -> CallResult {
+        let outbox = self.outbox(proto_events::Unsubscribe::NAME)?;
+        if !self.feeds.remove(&p.subscription) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "no event subscription {} on this connection",
+                    p.subscription
+                ),
+            ));
+        }
+        // Its queued notifications go, and no more are queued: none goes
+        // out after this response. The forwarder sees that and stops.
+        outbox.remove_event_sub(p.subscription);
+        to_value(proto_events::UnsubscribeResult {})
+    }
+
     fn unsubscribe(&mut self, p: proto_block::UnsubscribeParams) -> CallResult {
         let outbox = self.outbox(proto_block::Unsubscribe::NAME)?;
         self.prune_closed();
@@ -945,6 +1083,112 @@ fn lag_snapshotter(tap: &Arc<Tap>, reader: &PaneReader) -> Snapshotter {
     })
 }
 
+/// What `block.capture` read.
+struct Captured {
+    offset: u64,
+    cols: u16,
+    rows: u16,
+    scrollback: usize,
+    lines: usize,
+    text: String,
+}
+
+/// The screen and up to `want` newest lines of scrollback as text, within
+/// [`proto_block::MAX_CAPTURE_TEXT`]. Runs on the pane thread.
+fn capture(offset: u64, term: &dyn baud_vt::Terminal, want: usize) -> Captured {
+    let snap = term.snapshot();
+    let mut screen = String::new();
+    for row in &snap.rows {
+        push_row(&mut screen, row);
+    }
+    // Blank rows at the bottom don't count; the last line still ends with
+    // a newline.
+    screen.truncate(screen.trim_end_matches('\n').len());
+    if !screen.is_empty() {
+        screen.push('\n');
+    }
+    let fit = json_fit(&screen, proto_block::MAX_CAPTURE_TEXT);
+    screen.truncate(fit);
+    let scrollback = term.scrollback_len();
+    let first = scrollback - want.min(scrollback);
+    let mut budget = proto_block::MAX_CAPTURE_TEXT - json_len(&screen);
+    // Newest first, a chunk at a time, until the budget runs out: a large
+    // `want` reads only what fits.
+    const CHUNK: usize = 256;
+    let mut pieces = Vec::new();
+    let mut end = scrollback;
+    'read: while end > first {
+        let start = end.saturating_sub(CHUNK).max(first);
+        for row in term.scrollback(start..end).iter().rev() {
+            let mut piece = String::new();
+            push_row(&mut piece, row);
+            let len = json_len(&piece);
+            if len > budget {
+                break 'read;
+            }
+            budget -= len;
+            pieces.push(piece);
+        }
+        end = start;
+    }
+    let lines = pieces.len();
+    let mut text: String = pieces.into_iter().rev().collect();
+    text.push_str(&screen);
+    Captured {
+        offset,
+        cols: snap.size.cols,
+        rows: snap.size.rows,
+        scrollback,
+        lines,
+        text,
+    }
+}
+
+/// The bytes a character takes inside a JSON string as serde_json writes
+/// it: two for `"`, `\\` and the short escapes, six for other controls.
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The bytes `s` takes inside a JSON string, quotes not counted.
+fn json_len(s: &str) -> usize {
+    s.chars().map(json_char_len).sum()
+}
+
+/// The longest prefix of `s`, in bytes, that takes at most `budget` bytes
+/// inside a JSON string.
+fn json_fit(s: &str, budget: usize) -> usize {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += json_char_len(c);
+        if used > budget {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// Appends a row's text: trailing blanks removed and a newline, unless it
+/// soft-wraps into the next row, which then carries on its line.
+fn push_row(out: &mut String, row: &baud_vt::Row) {
+    if row.wrapped {
+        for cell in &row.cells {
+            match (cell.width, cell.text.is_empty()) {
+                (0, _) => {}
+                (_, true) => out.push(' '),
+                (_, false) => out.push_str(&cell.text),
+            }
+        }
+    } else {
+        out.push_str(&row.text());
+        out.push('\n');
+    }
+}
+
 /// A snapshot's data: its header, then the terminal as VT bytes with up to
 /// `lines` lines of scrollback.
 fn snapshot(term: &dyn baud_vt::Terminal, lines: usize) -> Vec<u8> {
@@ -968,4 +1212,38 @@ fn to_value<T: serde::Serialize>(value: T) -> CallResult {
 
 fn shutting_down() -> ErrorObject {
     ErrorObject::new(ErrorCode::InternalError, "the server is shutting down")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json_fit, json_len};
+
+    #[test]
+    fn json_len_matches_serde_json() {
+        for s in [
+            "",
+            "plain",
+            "line\nquote\" back\\slash\ttab\r",
+            "\u{1b}[31m\u{0}\u{7f}\u{8}\u{c}",
+            "é→😀\u{9b}\u{2028}",
+        ] {
+            let encoded = serde_json::to_string(s).unwrap();
+            assert_eq!(json_len(s), encoded.len() - 2, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn json_fit_cuts_on_a_char_within_the_budget() {
+        let s = "a\nb\u{1b}é";
+        // a=1, \n=2, b=1, ESC=6, é=2
+        assert_eq!(json_fit(s, 0), 0);
+        assert_eq!(json_fit(s, 2), 1);
+        assert_eq!(json_fit(s, 3), 2);
+        assert_eq!(json_fit(s, 9), 3);
+        assert_eq!(json_fit(s, 10), 4);
+        assert_eq!(json_fit(s, 11), 4);
+        assert_eq!(json_fit(s, 12), s.len());
+        let fit = json_fit(s, 11);
+        assert!(json_len(&s[..fit]) <= 11);
+    }
 }

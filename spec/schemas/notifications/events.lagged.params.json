@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LaggedParams",
+  "type": "object",
+  "properties": {
+    "missed": {
+      "description": "How many events it missed. The events after this notification are\nnewer than all of them.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 1
+    },
+    "subscription": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "subscription",
+    "missed"
+  ]
+}

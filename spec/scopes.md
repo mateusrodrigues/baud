@@ -19,13 +19,17 @@ for the rules.
 |---|---|---|---|---|---|---|
 | `api.describe` | a connection | yes | yes | yes | yes | yes |
 | `api.list` | a connection | yes | yes | yes | yes | yes |
+| `block.capture` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.scrollback` | read output: the `block` param | yes | yes | yes | own session | own session |
+| `block.send` | send input: the `block` param | yes | yes | no | own session | no |
 | `block.subscribe` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.unsubscribe` | read output: a subscribed pane handle | yes | yes | yes | own session | own session |
 | `devices.add` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.list` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.revoke` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.set_scope` | pair, revoke or rescope devices | yes | no | no | no | no |
+| `events.subscribe` | read output: every session, filtered | yes | yes | yes | own session | own session |
+| `events.unsubscribe` | read output: an event subscription of this connection | yes | yes | yes | own session | own session |
 | `server.hello` | a connection | yes | yes | yes | yes | yes |
 | `server.rotate_host_key` | server API and config | yes | no | no | no | no |
 | `session.close` | start or kill sessions | yes | no | no | no | no |
