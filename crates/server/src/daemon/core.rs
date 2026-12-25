@@ -62,11 +62,10 @@ pub(super) enum Msg {
         cutoff: Cutoff,
         reply: SyncSender<CallResult>,
     },
-    /// A connection finished its handshake: register it as a client. The
-    /// reply carries the client's ID and the server's [`LatestActive`].
+    /// A connection finished its handshake: register it as a client.
     Connect {
         label: Option<Label>,
-        reply: SyncSender<(ClientId, LatestActive)>,
+        reply: SyncSender<Connected>,
     },
     /// A connection that switched to frames, and may be handed clipboard
     /// writes. Comes after the client's `Connect`, from the same thread.
@@ -210,6 +209,14 @@ pub(super) struct LivePane {
     resume: ResumeTable,
 }
 
+/// The answer to [`Msg::Connect`].
+pub(super) struct Connected {
+    pub client: ClientId,
+    pub latest: LatestActive,
+    /// This run of the server, as `server.hello` names it.
+    pub instance: Arc<str>,
+}
+
 pub(super) struct Core {
     model: Model<LivePane>,
     store: Store,
@@ -236,6 +243,8 @@ pub(super) struct Core {
     latest: LatestActive,
     /// The network listener's devices and host key, if it is on.
     admin: Option<Admin>,
+    /// This run of the server, as `server.hello` names it.
+    instance: Arc<str>,
 }
 
 impl Core {
@@ -263,6 +272,7 @@ impl Core {
             recipients: HashMap::new(),
             latest: LatestActive::default(),
             admin,
+            instance: uuid::Uuid::now_v7().to_string().into(),
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -288,7 +298,11 @@ impl Core {
             Msg::Connect { label, reply } => {
                 let client = self.model.connect_client(label);
                 self.commit(vec![Event::ClientConnected { client }]);
-                let _ = reply.send((client, Arc::clone(&self.latest)));
+                let _ = reply.send(Connected {
+                    client,
+                    latest: Arc::clone(&self.latest),
+                    instance: Arc::clone(&self.instance),
+                });
             }
             Msg::Frames { client, recipient } => {
                 self.recipients.insert(client, recipient);

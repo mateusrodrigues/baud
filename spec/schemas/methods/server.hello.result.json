@@ -3,6 +3,13 @@
   "title": "HelloResult",
   "type": "object",
   "properties": {
+    "instance": {
+      "description": "Which run of the server this is: an opaque string, made when\nthe server starts and never used again. While it stays the same, so do the\nprograms in its blocks, and output offsets a client got on an\nearlier connection still count; with another one (or none, from a\nserver that doesn't say) the client takes a snapshot instead of\nresuming.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "protocol": {
       "description": "The version both sides use from here on: the highest one in both\nranges.",
       "type": "integer",

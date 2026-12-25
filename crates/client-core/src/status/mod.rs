@@ -29,14 +29,13 @@
 //! for records that aren't there are ignored, and time running backwards
 //! only delays notifications.
 
-mod ids;
 mod model;
 mod notify;
 mod text;
 mod view;
 
+pub use crate::ids::{BlockId, SessionId, WindowId};
 pub use baud_osc::status::{App, IdPath, Kind, StatusChange, StatusRecord, StatusState};
-pub use ids::{BlockId, SessionId, WindowId};
 pub use model::{RecordView, StatusModel, StatusUpdate, Summary, state_label};
 pub use notify::{Notification, NotificationId, Notifier, NotifyAction, NotifyPolicy, Urgency};
 pub use text::{MAX_TEXT_CHARS, sanitize};

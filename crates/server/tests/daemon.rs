@@ -784,6 +784,25 @@ fn restart_recovers_the_layout_without_processes() {
 }
 
 #[test]
+fn hello_names_the_run_of_the_server() {
+    let dirs = Dirs::new();
+    let hello = |socket: &Path| {
+        let r = Client::connect(socket).ok("server.hello", hello_params(0, 0));
+        r["instance"].as_str().unwrap().to_owned()
+    };
+    let server = Server::start(dirs.config());
+    let first = hello(&dirs.socket());
+    assert_eq!(hello(&dirs.socket()), first);
+    server.stop();
+    let daemon = restart(dirs.config());
+    let shutdown = daemon.shutdown_handle();
+    let thread = thread::spawn(move || daemon.run());
+    assert_ne!(hello(&dirs.socket()), first);
+    shutdown.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
 fn a_second_server_is_refused_before_touching_state() {
     let dirs = Dirs::new();
     let _server = Server::start(dirs.config());

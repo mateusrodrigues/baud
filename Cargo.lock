@@ -266,7 +266,13 @@ name = "baud-client-core"
 version = "0.1.0"
 dependencies = [
  "baud-osc",
+ "baud-proto",
+ "baud-server",
+ "baud-vt",
+ "libc",
  "proptest",
+ "rustix",
+ "serde_json",
 ]
 
 [[package]]
