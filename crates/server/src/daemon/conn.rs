@@ -615,6 +615,22 @@ impl<W: Write> Conn<'_, W> {
             proto::CloseBlock::NAME => {
                 self.call(Call::CloseBlock(req.params::<proto::CloseBlock>()?))
             }
+            proto::SelectWindow::NAME => self.call(Call::SelectWindow(
+                req.params::<proto::SelectWindow>()?,
+                reach,
+            )),
+            proto::FocusBlock::NAME => {
+                self.call(Call::FocusBlock(req.params::<proto::FocusBlock>()?, reach))
+            }
+            proto::SetLabel::NAME => {
+                self.call(Call::SetSessionLabel(req.params::<proto::SetLabel>()?))
+            }
+            proto::SetWindowLabel::NAME => {
+                self.call(Call::SetWindowLabel(req.params::<proto::SetWindowLabel>()?))
+            }
+            proto_block::SetLabel::NAME => {
+                self.call(Call::SetBlockLabel(req.params::<proto_block::SetLabel>()?))
+            }
             proto::Attach::NAME => {
                 let p = req.params::<proto::Attach>()?;
                 self.outbox(proto::Attach::NAME)?;

@@ -51,7 +51,9 @@
 //! - **The main loop** handles one message at a time. A model change is
 //!   recorded with [`Store::record`] (durable before anyone hears of it),
 //!   then its events are published, then the panes whose size changed are
-//!   resized. Pane events are placed in their block's current session and
+//!   resized. Layout, focus, active window and label events come from
+//!   comparing the model with what was last published (see
+//!   `layout_events`), so no operation can forget one. Pane events are placed in their block's current session and
 //!   window as they are published ([`Event::pane`]).
 //!
 //! Messages rather than a lock on the model: the pane threads must never
@@ -147,6 +149,7 @@ mod conn;
 mod core;
 mod data;
 mod feed;
+mod layout_events;
 mod quic;
 
 use std::collections::HashMap;

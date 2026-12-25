@@ -27,6 +27,23 @@
     "event"
   ],
   "$defs": {
+    "BlockArea": {
+      "description": "A block's place in its window's layout.",
+      "type": "object",
+      "properties": {
+        "area": {
+          "description": "Its cell rect within the window's effective size.",
+          "$ref": "#/$defs/CellArea"
+        },
+        "block": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "block",
+        "area"
+      ]
+    },
     "BlockedKind": {
       "description": "What a `blocked` record waits for (OSC 7501 `kind`).",
       "type": "string",
@@ -34,6 +51,43 @@
         "permission",
         "question",
         "auth"
+      ]
+    },
+    "CellArea": {
+      "description": "A block's area in whole cells, from its window's top left corner.",
+      "type": "object",
+      "properties": {
+        "col": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "row": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "col",
+        "row",
+        "cols",
+        "rows"
       ]
     },
     "CellSize": {
@@ -139,7 +193,7 @@
           ]
         },
         {
-          "description": "A window's size in cells changed. Every window of a session gets one.",
+          "description": "A window's size in cells changed. Every window of a session gets one.\nA `layout_changed` with the new cell rects follows.",
           "type": "object",
           "properties": {
             "kind": {
@@ -161,6 +215,92 @@
             "session",
             "window",
             "size"
+          ]
+        },
+        {
+          "description": "Where a window's blocks sit changed: a block was split off, closed or\nmoved, a divider moved, or the window was resized. Also sent for a\nnew window. It has the whole layout, as `session.list` gives it, so\nit replaces whatever the client had.",
+          "type": "object",
+          "properties": {
+            "blocks": {
+              "description": "Every block of the window, in reading order.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BlockArea"
+              }
+            },
+            "effective_size": {
+              "description": "The size the blocks are laid out at (see `session.list`).",
+              "$ref": "#/$defs/CellSize"
+            },
+            "kind": {
+              "type": "string",
+              "const": "layout_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "size": {
+              "$ref": "#/$defs/CellSize"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "size",
+            "effective_size",
+            "blocks"
+          ]
+        },
+        {
+          "description": "A window's focused block changed. Also sent for a new window.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "description": "The block that has the focus now.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "focus_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block"
+          ]
+        },
+        {
+          "description": "A session's active window changed. Also sent for a new session.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "active_window_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "description": "The window that is active now.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window"
           ]
         },
         {
@@ -282,7 +422,7 @@
           ]
         },
         {
-          "description": "An object's label was set, or cleared (`label` left out).",
+          "description": "A session's, window's or block's label was set, or cleared (`label`\nleft out). Also sent for a new object made with a label.",
           "type": "object",
           "properties": {
             "kind": {
@@ -296,11 +436,17 @@
               ]
             },
             "object": {
+              "description": "The object's ID, whose `<kind>:` prefix says what it is.",
+              "type": "string"
+            },
+            "session": {
+              "description": "The session the object is, or is in.",
               "type": "string"
             }
           },
           "required": [
             "kind",
+            "session",
             "object"
           ]
         },

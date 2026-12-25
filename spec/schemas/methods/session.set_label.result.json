@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetLabelResult",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The session `session` resolved to.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session"
+  ]
+}

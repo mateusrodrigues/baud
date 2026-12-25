@@ -473,7 +473,28 @@ fn server_notifications_validate_and_round_trip() {
     );
     assert_valid(
         &file,
-        &event(json!({"kind": "label_changed", "object": "o"})),
+        &event(json!({"kind": "label_changed", "session": "s", "object": "o"})),
+    );
+    let layout = |area: Value| {
+        event(
+            json!({"kind": "layout_changed", "session": "s", "window": "w",
+                     "size": {"cols": 80, "rows": 24},
+                     "effective_size": {"cols": 80, "rows": 24},
+                     "blocks": [{"block": "b", "area": area}]}),
+        )
+    };
+    assert_valid(
+        &file,
+        &layout(json!({"col": 0, "row": 0, "cols": 80, "rows": 24})),
+    );
+    assert_invalid(&file, &layout(json!({"cols": 80, "rows": 24})));
+    assert_valid(
+        &file,
+        &event(json!({"kind": "focus_changed", "session": "s", "window": "w", "block": "b"})),
+    );
+    assert_valid(
+        &file,
+        &event(json!({"kind": "active_window_changed", "session": "s", "window": "w"})),
     );
     assert_invalid(
         &file,

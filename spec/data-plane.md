@@ -489,7 +489,7 @@ always arrives first. Over QUIC it travels on the input stream and the
 call on the control stream, so it may arrive after the call, and
 `session.attach` can still return the old sizes; the windows then resize
 when it lands. Either way a client follows sizes from its panes' resized
-frames (and `window_resized` events), not from the attach result alone.
+frames (and `layout_changed` events), not from the attach result alone.
 
 A viewport frame needs a scope that may send input
 ([control-plane.md](control-plane.md#access-scopes)): through the policy it
@@ -532,9 +532,9 @@ per-session override is saved with the session (no call sets it yet).
   `size`, its `effective_size` (the size, grown where its layout needs more
   to give every block 2x1 cells) and each block's cell rect within it.
   Clients draw these rects rather than round the layout themselves.
-  Window sizes change for every attached client at once; a client that
-  needs to follow them without a pane stream watches the `window_resized`
-  event (#36).
+  Window sizes change for every attached client at once, and splits,
+  closes and dividers move the rects: a client follows both with the
+  `layout_changed` event ([control-plane.md](control-plane.md#events)).
 - **Who sets it.** A client sets the size when the window's size is its
   viewport. Otherwise it letterboxes a smaller window (draws it at its
   real size, centered, on the theme background) or scales a larger one

@@ -147,6 +147,7 @@ pub fn table() -> String {
 fn describe(access: Access) -> String {
     let target = |t: Target| match t {
         Target::BlockParam => "the `block` param",
+        Target::WindowParam => "the `window` param",
         Target::PaneHandle => "a subscribed pane handle",
         Target::Filtered => "every session, filtered",
         Target::SessionParam => "the `session` param",
@@ -203,6 +204,7 @@ mod tests {
         for (_, scope) in table_scopes() {
             for t in [
                 Target::BlockParam,
+                Target::WindowParam,
                 Target::PaneHandle,
                 Target::Filtered,
                 Target::SessionParam,
