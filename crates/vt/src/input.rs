@@ -302,13 +302,17 @@ mod legacy {
         let mut out = Vec::new();
         if held(event).alt {
             // Alt is an ESC before the text (or, with no text, before the
-            // key's character).
-            if !event.text.is_empty() {
-                out.push(0x1b);
-                out.extend_from_slice(event.text.as_bytes());
-            } else if let Some(c) = event.unshifted {
+            // key's character). On macOS, Option may have turned the text
+            // into another character (Option+E types an accent), so there
+            // only a single byte is taken as typed.
+            let translated = cfg!(target_os = "macos") && event.text.len() != 1;
+            let key_char = event.unshifted.filter(|&c| c != '\0');
+            if let Some(c) = key_char.filter(|_| translated || event.text.is_empty()) {
                 out.push(0x1b);
                 out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            } else if !event.text.is_empty() {
+                out.push(0x1b);
+                out.extend_from_slice(event.text.as_bytes());
             }
             return out;
         }
