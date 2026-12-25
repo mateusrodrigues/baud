@@ -1019,7 +1019,10 @@ impl<W: Write> Conn<'_, W> {
         if let (Some(client), Some(latest)) = (self.client, &self.latest) {
             let known = *latest.lock().unwrap_or_else(|e| e.into_inner()) == Some(client);
             if !known {
-                let _ = self.tx.send(Msg::Touch(client));
+                let _ = self.tx.send(Msg::Touch {
+                    client,
+                    cutoff: self.cutoff.clone(),
+                });
             }
         }
         match sub.input.write(data) {
@@ -1064,6 +1067,7 @@ impl<W: Write> Conn<'_, W> {
             client,
             size,
             cause,
+            cutoff: self.cutoff.clone(),
         });
         Step::Continue
     }

@@ -76,16 +76,18 @@ pub(super) enum Msg {
     },
     /// A connection closed.
     Disconnect(ClientId),
-    /// A connection reported its viewport (a viewport frame).
+    /// A connection reported its viewport (a viewport frame). Ignored, like
+    /// `Call`, if `cutoff` is set by the time the main loop gets to it.
     Viewport {
         client: ClientId,
         size: Option<Size>,
         cause: SizeCause,
+        cutoff: Cutoff,
     },
     /// A connection carried the person's input while [`LatestActive`]
     /// named another client: it is now the most recently active client, for
-    /// the size policy.
-    Touch(ClientId),
+    /// the size policy. Ignored if `cutoff` is set by then.
+    Touch { client: ClientId, cutoff: Cutoff },
     /// A connection asks for a running block's pane, to stream it or read
     /// its terminal. The target is resolved within `reach` (see
     /// [`Core::resolve_within`]).
@@ -296,14 +298,17 @@ impl Core {
                 client,
                 size,
                 cause,
+                cutoff,
             } => {
-                if self.model.set_client_size(client, size, cause).is_ok() {
+                // A revoked or rescoped device's viewport, sent before the
+                // cut, must not resize windows after the admin call answered.
+                if !cutoff.is_cut() && self.model.set_client_size(client, size, cause).is_ok() {
                     self.publish_latest();
                     self.commit_resized();
                 }
             }
-            Msg::Touch(client) => {
-                if self.model.touch_client(client).is_ok() {
+            Msg::Touch { client, cutoff } => {
+                if !cutoff.is_cut() && self.model.touch_client(client).is_ok() {
                     self.publish_latest();
                     self.commit_resized();
                 }
