@@ -191,7 +191,11 @@ with `method_not_found`.
 
 - **Device targets.** `devices.revoke` and `devices.set_scope` take a
   `device`: a key fingerprint as `ssh-keygen -lf` prints it (`SHA256:`
-  and 43 base64 characters), or a label. Labels may repeat: a label more
+  and 43 base64 characters), or a label. A fingerprint wins over a label
+  with the same text, so any device can be named by its fingerprint. Only
+  trusted devices can be named: a key the file refuses (on a rejected
+  line, or on several lines) is already trusted by no one, and is cleaned
+  up by editing the file. Labels may repeat: a label more
   than one device has is `ambiguous`, and the error's `data`
   ([schema](schemas/errors/ambiguous_device.data.json)) lists their
   fingerprints. No match is `not_found`.
@@ -207,9 +211,8 @@ with `method_not_found`.
   the file already mentions, on any line, is `invalid_params`. Pairing
   (`baud pair`) will be the usual way in; this is for a device that can't
   scan a code, and for recovery.
-- **Revoking.** `devices.revoke` removes every line that mentions the key,
-  rejected lines included, then closes the device's open connections with
-  QUIC close code 2 before it answers. The result counts them (`closed`).
+- **Revoking.** `devices.revoke` removes the device's line, then closes
+  its open connections with QUIC close code 2 before it answers. The result counts them (`closed`).
   What a revoked connection sent that the server hadn't handled yet is
   dropped, so its input can't reach a pane after the revocation.
 - **Rescoping.** `devices.set_scope` rewrites the device's line with the

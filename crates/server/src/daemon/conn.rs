@@ -100,7 +100,11 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>
 /// or rescoped), just before its transport is closed. From then on the
 /// connection thread handles nothing more, not even what the client sent
 /// earlier that is still queued, so a revoked device's input can't reach a
-/// pane after the revocation. A local socket connection's is never set.
+/// pane after the revocation. Calls go to the main loop with it, which
+/// refuses those it gets after the cut: one the connection thread sent
+/// while the main loop was revoking its device waits behind the
+/// revocation, and must not run after it. A local socket connection's is
+/// never set.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Cutoff(Arc<AtomicBool>);
 
@@ -571,7 +575,11 @@ impl<W: Write> Conn<'_, W> {
     fn call(&self, call: Call) -> CallResult {
         let (reply, answer) = mpsc::sync_channel(1);
         self.tx
-            .send(Msg::Call { call, reply })
+            .send(Msg::Call {
+                call,
+                cutoff: self.cutoff.clone(),
+                reply,
+            })
             .map_err(|_| shutting_down())?;
         answer.recv().map_err(|_| shutting_down())?
     }
@@ -616,6 +624,7 @@ impl<W: Write> Conn<'_, W> {
             .send(Msg::Lookup {
                 target,
                 reach,
+                cutoff: self.cutoff.clone(),
                 reply,
             })
             .map_err(|_| shutting_down())?;

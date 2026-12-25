@@ -2627,17 +2627,22 @@ async fn local_socket_recovers_when_the_only_full_device_is_lost() {
 }
 
 /// A label two devices share names neither: the error lists both
-/// fingerprints, and nothing is revoked.
+/// fingerprints, and nothing is revoked. A fingerprint names its device
+/// even when another device has that fingerprint as its label.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_label_is_ambiguous() {
     let a = key(KeyAlgorithm::Ed25519);
     let b = key(KeyAlgorithm::P256);
+    let c = key(KeyAlgorithm::Ed25519);
     let net = Net::start(&[(a.public_key(), "full")]);
+    let a_fp = a.public_key().fingerprint().to_string();
     let text = format!(
         "{} label=\"Phone\" scope=full added=2026-12-25\n\
-         {} label=\"Phone\" scope=input added=2026-12-25\n",
+         {} label=\"Phone\" scope=input added=2026-12-25\n\
+         {} label=\"{a_fp}\" scope=read-only added=2026-12-25\n",
         a.public_key().to_openssh(),
-        b.public_key().to_openssh()
+        b.public_key().to_openssh(),
+        c.public_key().to_openssh()
     );
     net.set_devices_raw(&text).await;
     let r = net
@@ -2662,7 +2667,20 @@ async fn shared_label_is_ambiguous() {
     want.sort_unstable();
     assert_eq!(fps, want);
     let r = net.local("devices.list", json!({})).await;
-    assert_eq!(r["result"]["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(r["result"]["devices"].as_array().unwrap().len(), 3);
+
+    // a's fingerprint names a, not c (whose label it is).
+    let narrower = json!({"device": a_fp, "scope": "input"});
+    let r = net.local("devices.set_scope", narrower).await;
+    assert_eq!(
+        r["result"]["device"]["key"],
+        a.public_key().to_openssh(),
+        "{r}"
+    );
+    // c is still reachable by its own fingerprint.
+    let c_fp = c.public_key().fingerprint().to_string();
+    let r = net.local("devices.revoke", json!({"device": c_fp})).await;
+    assert_eq!(r["result"]["device"]["label"], a_fp, "{r}");
     net.stop();
 }
 

@@ -226,15 +226,21 @@ impl Devices {
         count(&self.lock_open(), key)
     }
 
-    /// The trusted device `target` names: its key's fingerprint, or its
-    /// label if no other device has it.
+    /// The trusted device `target` names: its key's fingerprint, or else
+    /// its label if no other device has it. A fingerprint wins over a
+    /// label that happens to be the same text (a label may look like a
+    /// fingerprint), so a device can always be named by its fingerprint.
     pub fn find(&self, target: &str) -> Result<Entry, FindError> {
-        let fp = target.parse::<Fingerprint>().ok();
         let loaded = self.loaded();
+        if let Ok(fp) = target.parse::<Fingerprint>()
+            && let Some(entry) = loaded.entries.iter().find(|e| e.key.fingerprint() == fp)
+        {
+            return Ok(entry.clone());
+        }
         let found: Vec<&Entry> = loaded
             .entries
             .iter()
-            .filter(|e| Some(e.key.fingerprint()) == fp || e.label == target)
+            .filter(|e| e.label == target)
             .collect();
         match found[..] {
             [] => Err(FindError::NotFound),
@@ -303,8 +309,11 @@ impl Devices {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(ChangeError::Write(e));
             }
-            sync_dir(&path).map_err(ChangeError::Write)?;
-            return Ok(self.reload_locked(&mut seen));
+            // The file is in place: apply it even if the sync fails.
+            let synced = sync_dir(&path);
+            let closed = self.reload_locked(&mut seen);
+            synced.map_err(ChangeError::Write)?;
+            return Ok(closed);
         }
         Err(ChangeError::Busy)
     }

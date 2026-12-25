@@ -112,9 +112,11 @@ impl Method for DevicesAdd {
 
 // ---- devices.revoke ----
 
-/// `devices.revoke`: stop trusting a device. Every line of the file that
-/// mentions its key goes, and its open connections are closed (code 2)
-/// before the reply.
+/// `devices.revoke`: stop trusting a device. Its line goes, and its open
+/// connections are closed (code 2) before the reply. Only a trusted
+/// device can be named: a key the file refuses (on a rejected line, or on
+/// more than one line) is trusted by no one already, and is cleaned up by
+/// editing the file.
 pub struct DevicesRevoke;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

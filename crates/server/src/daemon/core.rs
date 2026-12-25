@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use super::admin::{self, AdminCall};
 use super::clipboard::{self, Recipient};
+use super::conn::Cutoff;
 use super::data::Tap;
 use super::quic::Admin;
 use super::{DaemonConfig, log};
@@ -43,8 +44,10 @@ use crate::resume::{self, Token};
 /// What the main loop is sent.
 pub(super) enum Msg {
     /// A control plane call that reads or changes the model.
+    /// Refused if `cutoff` is set by the time the main loop gets to it.
     Call {
         call: Call,
+        cutoff: Cutoff,
         reply: SyncSender<CallResult>,
     },
     /// A connection finished its handshake: register it as a client.
@@ -66,6 +69,8 @@ pub(super) enum Msg {
     Lookup {
         target: String,
         reach: Reach,
+        /// As for `Call`.
+        cutoff: Cutoff,
         reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
     /// A pane reported something. `key` names the pane, not the block: a
@@ -208,8 +213,17 @@ impl Core {
     /// Handles one message. Breaks on shutdown.
     pub(super) fn handle(&mut self, msg: Msg) -> ControlFlow<()> {
         match msg {
-            Msg::Call { call, reply } => {
-                let _ = reply.send(self.call(call));
+            Msg::Call {
+                call,
+                cutoff,
+                reply,
+            } => {
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.call(call)
+                };
+                let _ = reply.send(result);
             }
             Msg::Connect { label, reply } => {
                 let client = self.model.connect_client(label);
@@ -223,9 +237,15 @@ impl Core {
             Msg::Lookup {
                 target,
                 reach,
+                cutoff,
                 reply,
             } => {
-                let _ = reply.send(self.lookup(&target, reach));
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.lookup(&target, reach)
+                };
+                let _ = reply.send(result);
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
             Msg::Shutdown => return ControlFlow::Break(()),
@@ -1024,6 +1044,16 @@ fn session_id(uuid: SessionUuid) -> SessionId {
 }
 
 /// The error for a block with no running program to stream or read.
+/// The refusal for a call from a connection whose device was revoked or
+/// rescoped after it sent the call. The connection is closing; this
+/// reply most likely never arrives.
+fn cut_off() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        "this connection's device is no longer trusted with its scope",
+    )
+}
+
 pub(super) fn not_running(block: BlockId) -> ErrorObject {
     invalid_params(format!("{block} has no running program"))
 }
