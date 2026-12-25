@@ -1,4 +1,4 @@
-//! OSC 7577, program resume (rev 0.5): the parser, the token and MAC, and
+//! OSC 7577, program resume (rev 0.6): the parser, the token and MAC, and
 //! the per-block [`ResumeTable`].
 //!
 //! A program that can be resumed later reports how with
@@ -23,13 +23,18 @@
 //!    [`Invalid`] report: it passed the MAC and the clock, so its owner's
 //!    records are removed ([`ResumeTable::apply`]).
 //!
+//! Whether `argv[0]` and `cwd` are absolute depends on the platform: they
+//! are checked under [`PathStyle::HOST`] (see [`PathStyle`]).
+//!
 //! Nothing here decides whether a record is ever resumed: that is the
 //! resume engine's job, with its default-deny trust rules, and it never
 //! resumes as root. Records hold a command that may carry secrets, so their
 //! `Debug` output shows no `argv` or `cwd`, and the token's shows nothing.
 
+mod paths;
 mod table;
 
+pub use paths::{PathStyle, is_bare_name};
 pub use table::{
     Applied, CwdSource, MAX_ANCESTORS, MAX_RECORDS, MAX_TRACKED_OWNERS, Owner, OwnerCheck,
     OwnerInfo, ResumeChange, ResumeRecord, ResumeTable,
@@ -212,9 +217,10 @@ pub enum Invalid {
     /// An element (or `cwd`) isn't valid base64, isn't UTF-8 or has a
     /// control character.
     BadText,
-    /// The first element is empty, starts with `-`, or is a relative path.
+    /// The first element is empty, starts with `-`, or is neither a bare
+    /// command name nor an absolute path ([`PathStyle::is_program`]).
     BadProgram,
-    /// `cwd` isn't absolute.
+    /// `cwd` isn't absolute ([`PathStyle::is_absolute`]).
     RelativeCwd,
     /// `need` names something Baud doesn't implement.
     UnknownNeed,
@@ -249,10 +255,11 @@ impl std::error::Error for Invalid {}
 pub enum Action {
     /// Store this command for the owner, replacing its record.
     Set {
-        /// At least one element; the first is a bare name or an absolute
-        /// path. Decoded, valid UTF-8 without control characters.
+        /// At least one element; the first is a bare command name or an
+        /// absolute path under the [`PathStyle`] it was parsed with.
+        /// Decoded, valid UTF-8 without control characters.
         argv: Vec<String>,
-        /// Absolute, decoded like `argv`.
+        /// Absolute under the same [`PathStyle`], decoded like `argv`.
         cwd: Option<String>,
     },
     /// Remove the owner's record.
@@ -299,25 +306,47 @@ pub struct Authenticated {
 
 /// Checks one OSC sequence: `data` is everything between `ESC ]` and the
 /// terminator (`7577;…`), `token` the PTY's, `now` the server clock in
-/// seconds since the Unix epoch.
+/// seconds since the Unix epoch. Paths are checked under
+/// [`PathStyle::HOST`].
 pub fn parse_osc(
     data: &[u8],
     terminator: Terminator,
     token: &Token,
     now: u64,
 ) -> Result<Authenticated, Ignored> {
+    parse_osc_as(data, terminator, token, now, PathStyle::HOST)
+}
+
+/// [`parse_osc`] with another platform's path rules, for tests and tools.
+pub fn parse_osc_as(
+    data: &[u8],
+    terminator: Terminator,
+    token: &Token,
+    now: u64,
+    paths: PathStyle,
+) -> Result<Authenticated, Ignored> {
     // ESC ] + data + terminator.
     if data.len().saturating_add(2 + terminator.size()) > MAX_SEQUENCE_LEN {
         return Err(Ignored::TooLong);
     }
     let body = data.strip_prefix(b"7577;").ok_or(Ignored::NotResume)?;
-    parse_body(body, token, now)
+    parse_body_as(body, token, now, paths)
 }
 
 /// Checks the body of an OSC 7577 sequence (everything after `7577;`).
 /// Callers that have the whole sequence use [`parse_osc`], which also
-/// checks its length.
+/// checks its length. Paths are checked under [`PathStyle::HOST`].
 pub fn parse_body(body: &[u8], token: &Token, now: u64) -> Result<Authenticated, Ignored> {
+    parse_body_as(body, token, now, PathStyle::HOST)
+}
+
+/// [`parse_body`] with another platform's path rules, for tests and tools.
+pub fn parse_body_as(
+    body: &[u8],
+    token: &Token,
+    now: u64,
+    paths: PathStyle,
+) -> Result<Authenticated, Ignored> {
     if body.len() > MAX_SEQUENCE_LEN {
         return Err(Ignored::TooLong);
     }
@@ -353,7 +382,7 @@ pub fn parse_body(body: &[u8], token: &Token, now: u64) -> Result<Authenticated,
     Ok(Authenticated {
         time,
         pid,
-        report: strict(signed, time),
+        report: strict(signed, time, paths),
     })
 }
 
@@ -430,7 +459,7 @@ fn pid_value(s: &[u8]) -> Option<i32> {
 }
 
 /// The strict parse of the signed part of a body whose MAC and time passed.
-fn strict(signed: &[u8], time: u64) -> Result<ResumeReport, Invalid> {
+fn strict(signed: &[u8], time: u64, paths: PathStyle) -> Result<ResumeReport, Invalid> {
     let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
     let (mut pid, mut argv, mut cwd, mut clear, mut need) = (None, None, None, None, None);
     for pair in pairs(signed) {
@@ -456,14 +485,14 @@ fn strict(signed: &[u8], time: u64) -> Result<ResumeReport, Invalid> {
     if let Some(need) = need {
         check_need(need)?;
     }
-    let cwd = cwd.map(decode_cwd).transpose()?;
+    let cwd = cwd.map(|c| decode_cwd(c, paths)).transpose()?;
     let action = match (argv, clear) {
         (Some(_), Some(_)) => return Err(Invalid::ArgvAndClear),
         (None, None) => return Err(Invalid::NoArgv),
         (None, Some(b"1")) => Action::Clear,
         (None, Some(_)) => return Err(Invalid::BadClear),
         (Some(argv), None) => Action::Set {
-            argv: decode_argv(argv)?,
+            argv: decode_argv(argv, paths)?,
             cwd,
         },
     };
@@ -484,7 +513,7 @@ fn check_need(value: &[u8]) -> Result<(), Invalid> {
     Ok(())
 }
 
-fn decode_argv(value: &[u8]) -> Result<Vec<String>, Invalid> {
+fn decode_argv(value: &[u8], paths: PathStyle) -> Result<Vec<String>, Invalid> {
     // Count before allocating anything.
     let count = value.iter().filter(|&&b| b == b',').count() + 1;
     if count > MAX_ARGV {
@@ -497,18 +526,15 @@ fn decode_argv(value: &[u8]) -> Result<Vec<String>, Invalid> {
     let program = argv.first().map(String::as_str).unwrap_or_default();
     // A bare name (looked up on PATH at resume time) or an absolute path;
     // never empty, never a flag, never relative to some directory.
-    if program.is_empty()
-        || program.starts_with('-')
-        || (program.contains('/') && !program.starts_with('/'))
-    {
+    if !paths.is_program(program) {
         return Err(Invalid::BadProgram);
     }
     Ok(argv)
 }
 
-fn decode_cwd(value: &[u8]) -> Result<String, Invalid> {
+fn decode_cwd(value: &[u8], paths: PathStyle) -> Result<String, Invalid> {
     let cwd = text(value)?;
-    if !cwd.starts_with('/') {
+    if !paths.is_absolute(&cwd) {
         return Err(Invalid::RelativeCwd);
     }
     Ok(cwd)

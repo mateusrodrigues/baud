@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use baud_osc::Terminator;
 use baud_osc::resume::{
-    Applied, Ignored, Invalid, Owner, OwnerCheck, OwnerInfo, ResumeTable, Token, parse_osc,
+    Applied, Ignored, Invalid, Owner, OwnerCheck, OwnerInfo, PathStyle, ResumeTable, Token,
+    parse_osc_as,
 };
 use serde_json::{Map, Value};
 
@@ -38,8 +39,10 @@ fn conformance_vectors() {
             assert!(case.get("steps").is_none(), "{id}: runs_in with steps");
             continue;
         }
-        for t in [Terminator::Bel, Terminator::St] {
-            run(&ctx, id, t, case);
+        for paths in path_styles(id, case) {
+            for t in [Terminator::Bel, Terminator::St] {
+                run(&ctx, id, t, paths, case);
+            }
         }
     }
     // Every numbered case in the implementation note is here.
@@ -51,12 +54,32 @@ fn conformance_vectors() {
     }
 }
 
-fn run(ctx: &Ctx, case: &str, t: Terminator, v: &Value) {
+/// The platforms' path rules a case runs under: its `paths`, Unix's when
+/// it has none.
+fn path_styles(id: &str, case: &Value) -> Vec<PathStyle> {
+    let Some(paths) = case.get("paths") else {
+        return vec![PathStyle::Unix];
+    };
+    let styles: Vec<_> = paths
+        .as_array()
+        .unwrap_or_else(|| panic!("{id}: paths is a list"))
+        .iter()
+        .map(|p| match p.as_str() {
+            Some("unix") => PathStyle::Unix,
+            Some("windows") => PathStyle::Windows,
+            _ => panic!("{id}: unknown paths {p}"),
+        })
+        .collect();
+    assert!(!styles.is_empty(), "{id}: empty paths");
+    styles
+}
+
+fn run(ctx: &Ctx, case: &str, t: Terminator, paths: PathStyle, v: &Value) {
     let mut table = ResumeTable::new();
     for (i, step) in v["steps"].as_array().unwrap().iter().enumerate() {
-        let at = format!("{case} step {i} ({t:?})");
+        let at = format!("{case} step {i} ({t:?}, {paths:?})");
         if let Some(body) = step.get("body") {
-            report(ctx, &mut table, step, body, t, &at);
+            report(ctx, &mut table, step, body, t, paths, &at);
         } else if let Some(e) = step.get("event") {
             match e.as_str().unwrap() {
                 "owner_exit" => {
@@ -77,16 +100,24 @@ fn run(ctx: &Ctx, case: &str, t: Terminator, v: &Value) {
         }
     }
     if let Some(expect) = v.get("expect") {
-        check(&table, expect, &format!("{case} ({t:?})"));
+        check(&table, expect, &format!("{case} ({t:?}, {paths:?})"));
     }
 }
 
-fn report(ctx: &Ctx, table: &mut ResumeTable, step: &Value, body: &Value, t: Terminator, at: &str) {
+fn report(
+    ctx: &Ctx,
+    table: &mut ResumeTable,
+    step: &Value,
+    body: &Value,
+    t: Terminator,
+    paths: PathStyle,
+    at: &str,
+) {
     let data = sequence(ctx, step, body, t, at);
     let want = step["result"].as_str().unwrap();
     let reason = step.get("reason").and_then(Value::as_str);
     let before: Vec<_> = table.iter().cloned().collect();
-    let applied = match parse_osc(&data, t, &ctx.token, ctx.clock) {
+    let applied = match parse_osc_as(&data, t, &ctx.token, ctx.clock, paths) {
         Err(e) => Applied::Ignored(e),
         Ok(auth) => {
             let owner = auth.pid.map(|pid| owner(step, pid));

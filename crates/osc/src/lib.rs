@@ -1,6 +1,6 @@
 //! Parsers and state tables for the OSC sequences programs use to talk to
 //! Baud: OSC 7501 (program status, rev 0.4) in [`status`] and OSC 7577
-//! (program resume, rev 0.5) in [`resume`].
+//! (program resume, rev 0.6) in [`resume`].
 //!
 //! Everything here is pure: no I/O, no clocks, no threads. The input is
 //! whatever a program printed, so it is treated as hostile. Nothing panics
