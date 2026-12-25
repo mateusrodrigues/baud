@@ -781,18 +781,27 @@ async fn session_grant_stays_in_its_session() {
         // Every way of naming a block outside the grant is refused alike.
         let bare = secret.strip_prefix("block:").unwrap();
         let suffix = &bare[bare.len() - 12..];
+        // Positions past the grant's one block. A digit that misses as a
+        // position is tried as an ID suffix next, so leave out any the
+        // grant's own block ID ends with: that names a block inside it.
+        let own = mine.block.strip_prefix("block:").unwrap();
+        let positions = ["2", "3", "4", "5"]
+            .into_iter()
+            .filter(|p| !own.ends_with(p))
+            .map(str::to_owned);
         let outside = [
             secret.clone(),
             bare.to_owned(),
             "secret".to_owned(),
             other.block.clone(),
-            "2".to_owned(),
-            "3".to_owned(),
             suffix.to_owned(),
             // Names nothing at all: refused the same way.
             "block:0193a000-0000-7000-8000-000000000000".to_owned(),
             "nothing".to_owned(),
-        ];
+        ]
+        .into_iter()
+        .chain(positions)
+        .collect::<Vec<_>>();
         for target in &outside {
             for (method, params) in [
                 ("block.subscribe", json!({"block": target})),
