@@ -165,9 +165,13 @@ impl KeyChoice {
     /// The platform's keystore: the Secret Service on Linux and the BSDs,
     /// the login keychain on macOS.
     pub fn os() -> Self {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(target_os = "macos")]
         {
             Self::Keystore(Arc::new(keychain::Keychain))
+        }
+        #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+        {
+            Self::Keystore(Arc::new(NoKeystore))
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -205,10 +209,39 @@ pub enum Resolution {
     Waiting(String),
 }
 
+/// Where no keystore backend is built (Apple platforms other than macOS,
+/// which aren't server targets).
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+#[derive(Debug)]
+struct NoKeystore;
+
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+impl Keystore for NoKeystore {
+    fn name(&self) -> &str {
+        "the OS keystore"
+    }
+
+    fn get_or_create(&self, _id: &str) -> Fetch {
+        Fetch::Absent("no keystore backend on this platform".into())
+    }
+}
+
 /// Finds the journal key of the server whose state directory is `dir`, as
 /// `choice` says, making one if there is none. Only a failure to write a
 /// key file is an error.
 pub fn resolve(choice: &KeyChoice, dir: &Path, uid: u32) -> io::Result<Resolution> {
+    resolve_unless(choice, dir, uid, &|| false)
+}
+
+/// As [`resolve`], but writes no key file once `stopped` says so: the
+/// server is shutting down, and the keystore may have gone with the
+/// session.
+pub(super) fn resolve_unless(
+    choice: &KeyChoice,
+    dir: &Path,
+    uid: u32,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Resolution> {
     let path = dir.join(KEY_FILE);
     let store = match choice {
         KeyChoice::File => {
@@ -253,6 +286,9 @@ pub fn resolve(choice: &KeyChoice, dir: &Path, uid: u32) -> io::Result<Resolutio
                      there now ({why})",
                     store.name()
                 )));
+            }
+            if stopped() {
+                return Ok(Resolution::Waiting("the server is stopping".into()));
             }
             let mut notes = vec![format!(
                 "no OS keystore ({why}): the resume journal's key is kept in {}, so a copy of \
@@ -518,12 +554,14 @@ mod secret_service {
 }
 
 /// The login keychain on macOS.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 mod keychain {
+    use std::collections::BTreeMap;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Mutex, Once, PoisonError};
     use std::thread;
 
+    use security_framework::os::macos::keychain::SecKeychain;
     use security_framework::passwords::{get_generic_password, set_generic_password};
     use zeroize::Zeroizing;
 
@@ -533,10 +571,12 @@ mod keychain {
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
     const ERR_SEC_NO_DEFAULT_KEYCHAIN: i32 = -25307;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 
-    /// A lookup still waiting for the keychain (it may be showing a
-    /// prompt), so a retry waits on it instead of starting another.
-    static PENDING: Mutex<Option<Receiver<Fetch>>> = Mutex::new(None);
+    /// Lookups still waiting for the keychain, by state directory, so a
+    /// retry waits on its own instead of starting another.
+    static PENDING: Mutex<BTreeMap<String, Receiver<Fetch>>> = Mutex::new(BTreeMap::new());
+    static NO_UI: Once = Once::new();
 
     #[derive(Debug)]
     pub struct Keychain;
@@ -547,12 +587,15 @@ mod keychain {
         }
 
         fn get_or_create(&self, id: &str) -> Fetch {
-            let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-            let rx = pending.take().unwrap_or_else(|| {
+            let pending = PENDING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id);
+            let rx = pending.unwrap_or_else(|| {
                 let (tx, rx) = mpsc::channel();
                 let id = id.to_owned();
-                // The Security framework can block on a prompt for as long
-                // as it is up, so it runs on its own thread.
+                // The Security framework can block for a long time, so it
+                // runs on its own thread.
                 let _ = thread::Builder::new()
                     .name("baud-keychain".into())
                     .spawn(move || {
@@ -560,10 +603,14 @@ mod keychain {
                     });
                 rx
             });
+            // Not holding the lock: lookups of other servers go on.
             match rx.recv_timeout(TIMEOUT) {
                 Ok(fetched) => fetched,
                 Err(RecvTimeoutError::Timeout) => {
-                    *pending = Some(rx);
+                    PENDING
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id.to_owned(), rx);
                     Fetch::NotNow(format!("it didn't answer in {} s", TIMEOUT.as_secs()))
                 }
                 Err(RecvTimeoutError::Disconnected) => Fetch::NotNow("the lookup failed".into()),
@@ -572,6 +619,15 @@ mod keychain {
     }
 
     fn fetch(id: &str) -> Fetch {
+        // Never a dialog: a locked keychain, or an item whose access list
+        // doesn't trust this binary (a rebuilt one, say), fails at once
+        // with errSecInteractionNotAllowed instead. Process-wide, and left
+        // off: the server never wants keychain UI.
+        NO_UI.call_once(|| {
+            if let Ok(lock) = SecKeychain::disable_user_interaction() {
+                std::mem::forget(lock);
+            }
+        });
         match get_generic_password(SERVICE, id).map(Zeroizing::new) {
             Ok(secret) => JournalKey::from_bytes(&secret, Source::Keystore)
                 .map_or_else(|| Fetch::NotNow("its key is malformed".into()), Fetch::Key),
@@ -592,6 +648,9 @@ mod keychain {
     fn classify(e: security_framework::base::Error) -> Fetch {
         match e.code() {
             ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_NO_DEFAULT_KEYCHAIN => Fetch::Absent(e.to_string()),
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Fetch::NotNow(format!(
+                "it is locked, or would ask before giving the key ({e})"
+            )),
             _ => Fetch::NotNow(e.to_string()),
         }
     }
@@ -765,6 +824,34 @@ mod tests {
             Resolution::Ready(_) => panic!("ready while locked"),
         }
         assert!(!d.0.join(KEY_FILE).exists());
+    }
+
+    #[test]
+    fn a_keystore_sealed_journal_waits_for_an_absent_keystore() {
+        let d = Dir::new("absent-sealed");
+        let key = JournalKey::generate(Source::Keystore).unwrap();
+        let keys = Keys {
+            seal: key,
+            old: Vec::new(),
+            notes: Vec::new(),
+            retire: None,
+        };
+        drop(super::super::journal::Journal::open(&d.0, uid(), &keys).unwrap());
+        let store = Fake::answering(Fetch::Absent("no session bus".into()));
+        match resolve(&KeyChoice::Keystore(store), &d.0, uid()).unwrap() {
+            Resolution::Waiting(why) => assert!(
+                why.contains("sealed under a key in the OS keystore"),
+                "{why}"
+            ),
+            Resolution::Ready(_) => panic!("gave up a keystore-sealed journal"),
+        }
+        assert!(!d.0.join(KEY_FILE).exists());
+        // Nor does a server that is stopping write one.
+        let e = Dir::new("absent-stopping");
+        let store = Fake::answering(Fetch::Absent("no session bus".into()));
+        let r = resolve_unless(&KeyChoice::Keystore(store), &e.0, uid(), &|| true).unwrap();
+        assert!(matches!(r, Resolution::Waiting(_)));
+        assert!(!e.0.join(KEY_FILE).exists());
     }
 
     #[test]

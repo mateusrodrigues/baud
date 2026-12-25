@@ -408,8 +408,11 @@ impl Journal {
                 }
             }
             _ => {
-                let mut journal = Self::create(dir, &keys.seal)?;
-                journal.rewrite(
+                // One atomic replace: the old journal stays until the new
+                // one holds its records.
+                let journal = Self::write_new(
+                    dir,
+                    &keys.seal,
                     loaded
                         .records
                         .iter()
@@ -431,17 +434,31 @@ impl Journal {
 
     /// A new, empty journal in place of whatever was there.
     fn create(dir: &Path, key: &JournalKey) -> io::Result<Self> {
-        let sealer = Sealer::new(key)?;
-        let mut journal = Self {
+        Self::write_new(dir, key, [])
+    }
+
+    /// A new journal file holding only `records`, sealed under `key`,
+    /// swapped atomically into place of whatever was there.
+    fn write_new<'a>(
+        dir: &Path,
+        key: &JournalKey,
+        records: impl IntoIterator<Item = (BlockId, &'a ResumeRecord)>,
+    ) -> io::Result<Self> {
+        let mut sealer = Sealer::new(key)?;
+        let mut bytes = sealer.header.to_vec();
+        for (block, record) in records {
+            bytes.extend(sealer.seal(&Entry::set(block, record))?);
+        }
+        let mut file = replace(dir, &bytes)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
             dir: dir.to_owned(),
-            file: replace(dir, &sealer.header)?,
-            len: HEADER_LEN as u64,
+            file,
+            len: bytes.len() as u64,
             key: key.clone(),
             sealer,
             poisoned: false,
-        };
-        journal.file.seek(SeekFrom::End(0))?;
-        Ok(journal)
+        })
     }
 
     /// The key new entries are sealed under.
@@ -498,17 +515,7 @@ impl Journal {
         &mut self,
         records: impl IntoIterator<Item = (BlockId, &'a ResumeRecord)>,
     ) -> io::Result<()> {
-        let mut sealer = Sealer::new(&self.key)?;
-        let mut bytes = sealer.header.to_vec();
-        for (block, record) in records {
-            bytes.extend(sealer.seal(&Entry::set(block, record))?);
-        }
-        let mut file = replace(&self.dir, &bytes)?;
-        file.seek(SeekFrom::End(0))?;
-        self.file = file;
-        self.len = bytes.len() as u64;
-        self.sealer = sealer;
-        self.poisoned = false;
+        *self = Self::write_new(&self.dir, &self.key, records)?;
         Ok(())
     }
 }

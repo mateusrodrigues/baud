@@ -360,21 +360,19 @@ impl Daemon {
         let (store, model) =
             Store::open(&config.state_dir, config.persist.clone()).map_err(StartError::Persist)?;
         let recovery = store.recovery().clone();
-        let (tx, rx) = mpsc::channel();
         let resume = match &config.resume {
             Some(c) => {
-                let (mut engine, notes) = Engine::start(c, &config.state_dir)?;
+                let (engine, notes) = Engine::start(c, &config.state_dir)?;
                 for note in notes {
                     log(format_args!("{note}"));
                 }
-                let tx = tx.clone();
-                engine.watch_key(move |keys| tx.send(Msg::ResumeKey(keys)).is_ok())?;
                 Some(engine)
             }
             None => None,
         };
         let network = config.network.as_ref().map(Network::start).transpose()?;
         let bus = EventBus::new();
+        let (tx, rx) = mpsc::channel();
         let core = Core::new(model, store, bus.clone(), tx.clone(), &config, resume);
         Ok(Self {
             listener,
@@ -448,7 +446,9 @@ impl Daemon {
             wake,
             _signals,
         } = self;
-        // Restored blocks get their programs back before anyone connects.
+        // Restored blocks get their programs back before anyone connects,
+        // unless the journal key isn't here yet: then a thread waits for it.
+        core.watch_resume_key(&tx)?;
         core.restart_restored();
         let conns = Connections {
             stats,

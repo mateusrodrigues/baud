@@ -12,8 +12,10 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use baud_osc::resume::{Owner, ResumeChange, ResumeRecord};
@@ -89,8 +91,33 @@ pub struct Engine {
     restored: Records,
     key: KeyChoice,
     state_dir: PathBuf,
-    /// Stops the key watcher when dropped.
-    watch: Option<Sender<()>>,
+    /// The key watcher, stopped and joined when dropped.
+    watch: Option<Watch>,
+}
+
+/// The thread that asks for the journal key while the engine waits.
+#[derive(Debug)]
+struct Watch {
+    /// Dropped to wake the thread from its wait between asks.
+    stop: Option<Sender<()>>,
+    /// Set first, so an ask in flight writes no key file.
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Watch {
+    /// Waits for the thread, so nothing of it outlives the server (and its
+    /// lock on the state directory): at most one ask, [`key::TIMEOUT`].
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.stop = None;
+        if let Some(t) = self.thread.take() {
+            // Dropped by the thread itself after it delivered the key.
+            if t.thread().id() != thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
 }
 
 impl Engine {
@@ -184,14 +211,17 @@ impl Engine {
             return Ok(());
         }
         let (stop, stopped) = mpsc::channel::<()>();
+        let stopping = Arc::new(AtomicBool::new(false));
         let choice = self.key.clone();
         let dir = self.state_dir.clone();
         let uid = self.sys.uid;
-        thread::Builder::new()
+        let flag = Arc::clone(&stopping);
+        let thread = thread::Builder::new()
             .name("baud-resume-key".into())
             .spawn(move || {
                 let mut delay = KEY_RETRY_FIRST;
                 let mut said = String::new();
+                let stopped_now = || flag.load(Ordering::SeqCst);
                 loop {
                     match stopped.recv_timeout(delay) {
                         Err(RecvTimeoutError::Timeout) => {}
@@ -199,14 +229,19 @@ impl Engine {
                         _ => return,
                     }
                     delay = (delay * 2).min(KEY_RETRY_MAX);
-                    let why = match key::resolve(&choice, &dir, uid) {
+                    let why = match key::resolve_unless(&choice, &dir, uid, &stopped_now) {
                         Ok(Resolution::Ready(keys)) => {
-                            deliver(keys);
+                            if !stopped_now() {
+                                deliver(keys);
+                            }
                             return;
                         }
                         Ok(Resolution::Waiting(why)) => why,
                         Err(e) => format!("cannot write the journal key: {e}"),
                     };
+                    if stopped_now() {
+                        return;
+                    }
                     // Say it once, not on every ask.
                     if why != said {
                         crate::daemon::log(format_args!("program resume still waits: {why}"));
@@ -214,7 +249,11 @@ impl Engine {
                     }
                 }
             })?;
-        self.watch = Some(stop);
+        self.watch = Some(Watch {
+            stop: Some(stop),
+            stopping,
+            thread: Some(thread),
+        });
         Ok(())
     }
 

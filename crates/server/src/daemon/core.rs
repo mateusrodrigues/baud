@@ -236,6 +236,18 @@ impl Core {
         ControlFlow::Continue(())
     }
 
+    /// While program resume waits for the journal key, starts the thread
+    /// that asks for it and sends it here as [`Msg::ResumeKey`].
+    pub(super) fn watch_resume_key(&mut self, tx: &Sender<Msg>) -> std::io::Result<()> {
+        match &mut self.resume {
+            Some(engine) => {
+                let tx = tx.clone();
+                engine.watch_key(move |keys| tx.send(Msg::ResumeKey(keys)).is_ok())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Gives every block restored from a previous run a program, when
     /// program resume is on: its resumed program if its chosen record
     /// passes the gates, else the default command (in the record's folder,
