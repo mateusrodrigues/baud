@@ -1004,3 +1004,18 @@ proptest! {
         prop_assert!(p.entries.iter().all(|e| e.key != a.key));
     }
 }
+
+#[test]
+fn dates_from_unix_days() {
+    let d = |n| Date::from_unix_days(n).map(|d| d.to_string());
+    assert_eq!(d(0).as_deref(), Some("1970-01-01"));
+    assert_eq!(d(-1).as_deref(), Some("1969-12-31"));
+    assert_eq!(d(11_016).as_deref(), Some("2000-02-29"));
+    assert_eq!(d(20_812).as_deref(), Some("2026-12-25"));
+    assert_eq!(d(2_932_896).as_deref(), Some("9999-12-31"));
+    assert_eq!(d(2_932_897), None);
+    assert_eq!(d(-719_162).as_deref(), Some("0001-01-01"));
+    assert_eq!(d(-719_163), None);
+    assert_eq!(d(i64::MAX), None);
+    assert_eq!(d(i64::MIN), None);
+}

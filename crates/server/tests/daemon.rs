@@ -818,7 +818,9 @@ fn shutdown_ends_open_connections() {
 #[test]
 fn the_binary_serves_until_sigterm() {
     let dirs = Dirs::new();
+    // The journal key in a file: tests never touch the user's keystore.
     let mut child = Command::new(env!("CARGO_BIN_EXE_baud-server"))
+        .arg("--resume-key-file")
         .arg("--runtime-dir")
         .arg(dirs.runtime())
         .arg("--state-dir")

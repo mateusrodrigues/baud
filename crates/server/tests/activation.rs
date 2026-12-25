@@ -319,6 +319,8 @@ fn spawn_activated(dirs: &Dirs, socket: &OwnedFd, pid_offset: u32) -> KillOnDrop
             "LISTEN_PID=$(($$ + {pid_offset})); export LISTEN_PID; exec \"$0\" \"$@\""
         ))
         .arg(env!("CARGO_BIN_EXE_baud-server"))
+        // The journal key in a file: tests never touch the user's keystore.
+        .arg("--resume-key-file")
         .arg("--state-dir")
         .arg(dirs.state())
         .env("XDG_RUNTIME_DIR", dirs.runtime())

@@ -113,6 +113,32 @@ and on loopback unless given an address.
 - **Connection migration** is allowed: the device key, not the address, is
   the identity.
 
+#### Host key rotation
+
+A client trusts a new host key only when the key it pinned signed it. The
+server sends the signature to every connected frames client in a
+`client.host_key_rotated` notification ([control-plane.md](control-plane.md#devices-and-the-host-key)):
+`previous` and `key` in OpenSSH form, and `signature`, the standard padded
+base64 of `previous`'s 64-byte Ed25519 signature over the *rotation
+statement*:
+
+```text
+"baud host key rotation v1" 0x00
+u16 big-endian length, then previous's DER SubjectPublicKeyInfo
+u16 big-endian length, then key's DER SubjectPublicKeyInfo
+```
+
+The client checks that `previous` is one of the keys it pinned for that
+server and that both keys are Ed25519, verifies the signature (strict
+RFC 8032), then adds `key` to the server's pins, and may drop `previous`
+once it has connected with `key`. It ignores a notification that fails any
+check. A pin change means a new TLS config (see Resumption).
+`baud_transport::rotation` implements both sides.
+
+A client that was offline during the rotation sees an unknown key in its
+next handshake and has no statement to check: it must refuse the key, show
+the fingerprint change in place, and pair again.
+
 ### Local socket
 
 A server named `NAME` (default `default`) listens on
@@ -294,3 +320,4 @@ Open:
 | #29 | Input stream, output coalescing and flush on input |
 | #30 | Pane size policy for multiple clients |
 | #31 | Protocol version handshake |
+| #56 | Key rotation, revocation and local recovery |

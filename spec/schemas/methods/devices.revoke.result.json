@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeviceChanged",
+  "description": "What a revoke or a rescope did.",
+  "type": "object",
+  "properties": {
+    "closed": {
+      "description": "How many of its connections were closed.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "device": {
+      "description": "The device as it is now (for a revoke: as it was, with\n`connections` 0).",
+      "$ref": "#/$defs/DeviceInfo"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "device",
+    "closed"
+  ],
+  "$defs": {
+    "DeviceInfo": {
+      "description": "A trusted device.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "description": "When the device was added, `YYYY-MM-DD`.",
+          "type": "string"
+        },
+        "connections": {
+          "description": "How many network connections the device has open now.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "fingerprint": {
+          "description": "The key's SHA-256 fingerprint, as `ssh-keygen -lf` prints it.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The public key in OpenSSH form: `ssh-ed25519 <base64>` or\n`ecdsa-sha2-nistp256 <base64>`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "scope": {
+          "description": "`full`, `input`, `read-only`, `session:<uuid>:read-only` or\n`session:<uuid>:input`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "key",
+        "label",
+        "scope",
+        "added",
+        "connections"
+      ]
+    }
+  }
+}

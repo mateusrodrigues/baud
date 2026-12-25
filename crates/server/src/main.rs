@@ -31,7 +31,7 @@ mod unix {
     use baud_server::listener::{DEFAULT_NAME, activation};
     use baud_server::network::{DEFAULT_BIND, DEFAULT_PORT, NetworkConfig, host_key};
     use baud_server::persist::paths;
-    use baud_server::resume::{ResumeConfig, rules};
+    use baud_server::resume::{KeyChoice, ResumeConfig, rules};
 
     const USAGE: &str = "\
 Usage: baud-server [OPTIONS]
@@ -80,6 +80,14 @@ Options:
                       ~/.config/baud/resume.toml). Without the file, only
                       the built-in rules apply; a file that fails to load,
                       or that others can read or write, trusts nothing
+  --resume-key-file   Keep the key that seals the resume journal in
+                      <server state dir>/resume.key (0600) rather than the
+                      OS keystore (the Secret Service, or the login keychain
+                      on macOS); a journal sealed under a keystore key is
+                      then given up. Without a keystore the key goes there
+                      anyway, and a copy of the state directory carries it.
+                      While the keystore is locked, restored blocks wait for
+                      it without a program
   --no-resume         Don't resume programs or keep resume records: blocks
                       restored after a restart stay without a program.
                       Program resume is always off when running as root
@@ -95,6 +103,8 @@ Options:
         quic: Option<SocketAddr>,
         authorized_devices: Option<PathBuf>,
         resume_rules: Option<PathBuf>,
+        /// Keep the journal key in a file, not the OS keystore.
+        resume_key_file: bool,
         no_resume: bool,
         /// Act on OSC 7 working directory reports.
         osc7: bool,
@@ -142,6 +152,7 @@ Options:
             quic: None,
             authorized_devices: None,
             resume_rules: None,
+            resume_key_file: false,
             no_resume: false,
             osc7: false,
         };
@@ -183,6 +194,7 @@ Options:
                     out.authorized_devices = Some(value("--authorized-devices")?);
                 }
                 "--resume-rules" => out.resume_rules = Some(value("--resume-rules")?),
+                "--resume-key-file" => out.resume_key_file = true,
                 "--no-resume" => out.no_resume = true,
                 "--osc7" => out.osc7 = true,
                 other => return Err(format!("unexpected argument {other:?}")),
@@ -193,6 +205,9 @@ Options:
         }
         if out.resume_rules.is_some() && out.no_resume {
             return Err("--resume-rules and --no-resume don't go together".into());
+        }
+        if out.resume_key_file && out.no_resume {
+            return Err("--resume-key-file and --no-resume don't go together".into());
         }
         Ok(Parsed::Run(out))
     }
@@ -280,7 +295,11 @@ Options:
                 // No config directory: the built-in rules only.
                 None => config_file(rules::RULES_FILE),
             };
-            config.resume = Some(ResumeConfig::new(rules));
+            let mut resume = ResumeConfig::new(rules);
+            if args.resume_key_file {
+                resume.key = KeyChoice::File;
+            }
+            config.resume = Some(resume);
         }
         // A socket handed over by systemd already exists where systemd made
         // it, so there is nothing to create.

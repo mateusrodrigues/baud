@@ -78,18 +78,20 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use baud_auth::PublicKey;
+use baud_auth::{PublicKey, SigningKey};
 use baud_proto::frame::{self, Frame, FrameType, HEADER_LEN, Header, PaneHandle, ReadError};
 use baud_transport::resync::{Scan, Scanner};
+use baud_transport::rotation::Rotation;
 use baud_transport::{ALPN, close, peer_key};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 
-use super::conn::{self, FrameSink, FrameSource, FramesIo};
+use super::conn::{self, Cutoff, FrameSink, FrameSource, FramesIo};
 use super::core::Msg;
 use super::data::{DataStats, Outbox};
 use super::{Connections, StartError, log};
@@ -113,8 +115,79 @@ pub(super) struct Network {
     endpoint: quinn::Endpoint,
     devices: Arc<Devices>,
     stats: Arc<NetworkStats>,
-    host_key: PublicKey,
+    admin: Admin,
     reload_interval: Duration,
+}
+
+/// What the main loop changes in the running listener: the trusted
+/// devices (`devices.*`) and the host key (`server.rotate_host_key`).
+#[derive(Clone)]
+pub(super) struct Admin {
+    pub(super) devices: Arc<Devices>,
+    host: Arc<HostKey>,
+}
+
+struct HostKey {
+    endpoint: quinn::Endpoint,
+    path: PathBuf,
+    current: Mutex<Arc<SigningKey>>,
+}
+
+impl Admin {
+    /// The host key new connections get.
+    pub(super) fn host_key(&self) -> PublicKey {
+        self.host
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .public_key()
+            .clone()
+    }
+
+    /// Replaces the host key: a new one on disk, signed by the old one,
+    /// then a TLS config with it for every new connection. Open
+    /// connections keep theirs. Returns the signed rotation, for the
+    /// clients.
+    pub(super) fn rotate_host_key(&self) -> Result<Rotation, String> {
+        let mut current = self
+            .host
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new = crate::network::host_key::replace(&self.host.path)
+            .map(Arc::new)
+            .map_err(|e| format!("cannot write the new host key: {e}"))?;
+        let rotation =
+            Rotation::sign(&current, new.public_key().clone()).map_err(|e| e.to_string())?;
+        let config = server_config(Arc::clone(&new), Arc::clone(&self.devices))?;
+        self.host.endpoint.set_server_config(Some(config));
+        log(format_args!(
+            "host key rotated: {} replaces {}",
+            new.public_key().fingerprint(),
+            current.public_key().fingerprint()
+        ));
+        *current = new;
+        Ok(rotation)
+    }
+}
+
+/// The QUIC server config for `host` and `devices`.
+fn server_config(
+    host: Arc<SigningKey>,
+    devices: Arc<Devices>,
+) -> Result<quinn::ServerConfig, String> {
+    let tls = baud_transport::server_config(host, devices)
+        .map_err(|e| format!("cannot set up TLS: {e}"))?;
+    let crypto =
+        baud_transport::quic_server_crypto(tls).map_err(|e| format!("cannot set up QUIC: {e}"))?;
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    // The control stream, and one input stream at a time.
+    transport.max_concurrent_bidi_streams(1u8.into());
+    transport.max_concurrent_uni_streams(1u8.into());
+    server.transport_config(Arc::new(transport));
+    server.migration(true);
+    Ok(server)
 }
 
 impl Network {
@@ -144,19 +217,10 @@ impl Network {
                 )
             })?;
         let host = crate::network::host_key::load_or_create(&config.host_key)
+            .map(Arc::new)
             .map_err(|e| fail("cannot load the host key", &e))?;
-        let host_key = host.public_key().clone();
-        let tls = baud_transport::server_config(Arc::new(host), devices.clone())
-            .map_err(|e| fail("cannot set up TLS", &e))?;
-        let crypto =
-            baud_transport::quic_server_crypto(tls).map_err(|e| fail("cannot set up QUIC", &e))?;
-        let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        let mut transport = quinn::TransportConfig::default();
-        // The control stream, and one input stream at a time.
-        transport.max_concurrent_bidi_streams(1u8.into());
-        transport.max_concurrent_uni_streams(1u8.into());
-        server.transport_config(Arc::new(transport));
-        server.migration(true);
+        let server =
+            server_config(Arc::clone(&host), Arc::clone(&devices)).map_err(StartError::Network)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -168,12 +232,20 @@ impl Network {
             quinn::Endpoint::server(server, config.bind)
                 .map_err(|e| fail(&format!("cannot listen on UDP {}", config.bind), &e))?
         };
+        let admin = Admin {
+            devices: Arc::clone(&devices),
+            host: Arc::new(HostKey {
+                endpoint: endpoint.clone(),
+                path: config.host_key.clone(),
+                current: Mutex::new(host),
+            }),
+        };
         Ok(Self {
             runtime,
             endpoint,
             devices,
             stats,
-            host_key,
+            admin,
             reload_interval: config.reload_interval,
         })
     }
@@ -182,8 +254,8 @@ impl Network {
         self.endpoint.local_addr()
     }
 
-    pub(super) fn host_key(&self) -> &PublicKey {
-        &self.host_key
+    pub(super) fn admin(&self) -> Admin {
+        self.admin.clone()
     }
 
     pub(super) fn stats(&self) -> Arc<NetworkStats> {
@@ -375,7 +447,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
             }
         }
     }
-    let (device, registration) = match trusted {
+    let (device, registration, cutoff) = match trusted {
         Some(t) => t,
         None => match recheck(&connection, &ctx) {
             Ok(t) => t,
@@ -433,6 +505,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
             send,
             control,
             device,
+            cutoff,
             &tx,
             &data,
         );
@@ -447,7 +520,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
 /// Looks the connection's key up in authorized_devices, and registers the
 /// connection to be closed if the device is revoked. Registered first and
 /// checked after, so a reload can't slip in between.
-fn recheck(connection: &quinn::Connection, ctx: &Ctx) -> Result<(Device, Registration), String> {
+fn recheck(connection: &quinn::Connection, ctx: &Ctx) -> Result<Trusted, String> {
     let key = peer_key(connection).ok_or("no device key")?;
     let device = ctx.devices.get(&key).ok_or_else(|| {
         format!(
@@ -458,9 +531,16 @@ fn recheck(connection: &quinn::Connection, ctx: &Ctx) -> Result<(Device, Registr
     if baud_transport::alpn(connection).as_deref() != Some(ALPN) {
         return Err("the connection didn't negotiate ALPN baud/1".into());
     }
+    let cutoff = Cutoff::default();
     let registration = ctx.devices.register(device.clone(), {
         let c = connection.clone();
-        Box::new(move || c.close(close::REVOKED.into(), b"device no longer trusted"))
+        let cutoff = cutoff.clone();
+        Box::new(move || {
+            // First, so the connection thread handles nothing more it has
+            // queued, then the transport.
+            cutoff.cut();
+            c.close(close::REVOKED.into(), b"device no longer trusted");
+        })
     });
     if !registration.recheck() {
         return Err(format!(
@@ -468,8 +548,12 @@ fn recheck(connection: &quinn::Connection, ctx: &Ctx) -> Result<(Device, Registr
             key.fingerprint()
         ));
     }
-    Ok((device, registration))
+    Ok((device, registration, cutoff))
 }
+
+/// A connection's device, its registration for revocation, and what the
+/// revocation sets.
+type Trusted = (Device, Registration, Cutoff);
 
 fn refused(ctx: &Ctx, remote: SocketAddr, why: &str) {
     NetworkStats::bump(&ctx.stats.refused_by_recheck);
@@ -612,6 +696,7 @@ fn serve(
     send: quinn::SendStream,
     control: Chunks,
     device: Device,
+    cutoff: Cutoff,
     tx: &Sender<Msg>,
     stats: &Arc<DataStats>,
 ) {
@@ -626,6 +711,7 @@ fn serve(
     };
     conn::serve_on(
         Authority::Device(device),
+        cutoff,
         reader,
         writer,
         tx,

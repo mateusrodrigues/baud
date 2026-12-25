@@ -1,6 +1,8 @@
-//! `client.*`: the connected clients. So far one notification the server
+//! `client.*`: the connected clients. So far two notifications the server
 //! sends: `client.set_clipboard`, which relays what a program in a pane
-//! wrote to the clipboard (OSC 52) to the person's active client.
+//! wrote to the clipboard (OSC 52) to the person's active client, and
+//! `client.host_key_rotated`, which tells every client the server's new
+//! host key.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -63,4 +65,37 @@ impl ServerNotification for SetClipboard {
     const NAME: &'static str = "client.set_clipboard";
     const SUMMARY: &'static str = "Put what a program wrote with OSC 52 on this client's clipboard";
     type Params = SetClipboardParams;
+}
+
+// ---- client.host_key_rotated ----
+
+/// `client.host_key_rotated`: the server replaced its host key with `key`
+/// (`server.rotate_host_key`). Before trusting it, the client checks
+/// `signature`: an Ed25519 signature by `previous`, which the client must
+/// have pinned for this server, over the rotation statement (see
+/// `spec/protocol.md`, "Host key rotation", and
+/// `baud_transport::rotation`). If it checks out, the client adds `key` to
+/// the server's pins (it may drop `previous` once it has connected with
+/// the new key); if not, it ignores the notification.
+///
+/// Sent once, to every connection that asked for frames, in a control
+/// frame. The connection it arrives on stays up.
+pub struct HostKeyRotated;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostKeyRotatedParams {
+    /// The key the server presented until now, in OpenSSH form.
+    pub previous: String,
+    /// The new host key, in OpenSSH form (`ssh-ed25519 <base64>`).
+    pub key: String,
+    /// `previous`'s Ed25519 signature over the rotation statement, as
+    /// standard padded base64 of its 64 bytes.
+    pub signature: String,
+}
+
+impl ServerNotification for HostKeyRotated {
+    const NAME: &'static str = "client.host_key_rotated";
+    const SUMMARY: &'static str = "The server's host key changed; the old key signed the new one";
+    type Params = HostKeyRotatedParams;
 }

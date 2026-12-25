@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevicesListResult",
+  "type": "object",
+  "properties": {
+    "devices": {
+      "description": "In the order of the file.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DeviceInfo"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "devices"
+  ],
+  "$defs": {
+    "DeviceInfo": {
+      "description": "A trusted device.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "description": "When the device was added, `YYYY-MM-DD`.",
+          "type": "string"
+        },
+        "connections": {
+          "description": "How many network connections the device has open now.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "fingerprint": {
+          "description": "The key's SHA-256 fingerprint, as `ssh-keygen -lf` prints it.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The public key in OpenSSH form: `ssh-ed25519 <base64>` or\n`ecdsa-sha2-nistp256 <base64>`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "scope": {
+          "description": "`full`, `input`, `read-only`, `session:<uuid>:read-only` or\n`session:<uuid>:input`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "key",
+        "label",
+        "scope",
+        "added",
+        "connections"
+      ]
+    }
+  }
+}

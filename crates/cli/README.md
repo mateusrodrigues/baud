@@ -41,6 +41,23 @@ baud session close work
 Targets (`<block>`, `work`) resolve on the server: full ID, then label, then
 1-based position, then ID suffix.
 
+The devices the server trusts over the network, and its host key (these
+need the server's network listener, `--quic`):
+
+```sh
+baud devices list                           # alias: ls
+baud devices add "ssh-ed25519 AAAA... me@laptop" --label Laptop --scope full
+baud devices revoke Laptop                  # or SHA256:<fingerprint>
+baud devices set-scope Laptop read-only
+baud server rotate-key
+```
+
+`revoke` and `set-scope` close the device's open connections before they
+return. A device is named by its fingerprint (as `ssh-keygen -lf` prints
+it) or its label; a label several devices share fails with exit status 3
+and lists their fingerprints. Run from a shell on the server, these work
+even when every paired device is lost: that is how to recover.
+
 Options for every verb:
 
 - `--json`: print the result as one line of JSON on stdout, exactly the
