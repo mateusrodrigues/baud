@@ -289,7 +289,17 @@ impl Tap {
             return;
         }
         if let Some(before) = before {
-            state.resizes.push_back((offset, before));
+            // Resizes with no output between them make one: the size before
+            // the first, and the last size (or none, if that's where it
+            // started). Viewport changes on an idle pane don't pile up.
+            match state.resizes.back().copied() {
+                Some((at, first)) if at == offset => {
+                    if first == size {
+                        state.resizes.pop_back();
+                    }
+                }
+                _ => state.resizes.push_back((offset, before)),
+            }
         }
         state
             .subscribers
@@ -1047,7 +1057,12 @@ impl Outbox {
         if p.closed_at.is_some() || p.lag != Lag::Live {
             return;
         }
-        p.resizes.push_back((offset, size));
+        // One not yet sent at the same offset (no output between them) is
+        // replaced: the client needs only the last size there.
+        match p.resizes.back_mut() {
+            Some((at, queued)) if *at == offset => *queued = size,
+            _ => p.resizes.push_back((offset, size)),
+        }
         let started = p.started;
         drop(state);
         if started {
@@ -2297,6 +2312,31 @@ mod tests {
         assert_eq!(try_next(&outbox), Some(resized(1, 3, cells(100, 30))));
         assert_eq!(try_next(&outbox), Some(output(1, 3, b"new")));
         assert_eq!(try_next(&outbox), None);
+    }
+
+    #[test]
+    fn resizes_with_no_output_between_them_coalesce() {
+        let tap = Tap::with_size(cells(80, 24));
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        tap.output(b"ab".to_vec());
+        for n in 0..1000 {
+            tap.resized(2, cells(81 + n % 7, 24));
+        }
+        tap.resized(2, cells(90, 30));
+        // One resized frame, with the last size.
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"ab")));
+        assert_eq!(try_next(&outbox), Some(resized(1, 2, cells(90, 30))));
+        assert_eq!(try_next(&outbox), None);
+        // The tap remembers one resize there, from the first size.
+        {
+            let state = lock(&tap.state);
+            assert_eq!(state.resizes.len(), 1);
+            assert_eq!(state.size_at(1), Some(cells(80, 24)));
+        }
+        // Back to where it started: no resize left to replay.
+        tap.resized(2, cells(80, 24));
+        assert!(lock(&tap.state).resizes.is_empty());
     }
 
     #[test]

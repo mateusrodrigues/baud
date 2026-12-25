@@ -31,8 +31,8 @@
 //! A frames connection may attach to a session (`session.attach`) and
 //! report its viewport in viewport frames; the main loop's model applies
 //! the session's size policy. Input counts as activity for that policy: a
-//! connection tells the main loop when it carries input for the first time
-//! since another connection was active ([`ActivityEpoch`]), not on every
+//! connection tells the main loop when it carries input while another
+//! client is the latest active one ([`LatestActive`]), not on every
 //! keystroke.
 
 use std::collections::{BTreeSet, HashMap};
@@ -40,7 +40,6 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -55,7 +54,7 @@ use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 use std::sync::Mutex;
 
 use super::clipboard::{self, Activity, Recipient};
-use super::core::{Call, CallResult, Msg, NewFeed, PaneAccess, not_running};
+use super::core::{Call, CallResult, LatestActive, Msg, NewFeed, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, feed, log};
 use crate::events::Subscription;
@@ -73,38 +72,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one write to the socket may block before the writer checks
 /// whether the connection is closing.
 const WRITE_POLL: Duration = Duration::from_millis(100);
-
-/// Bumped whenever a connection's client becomes the most recently active
-/// one, for the size policy: on input, attaching, or a viewport change the
-/// user made. A connection that carries input remembers the value its own
-/// activity left; while nobody else has bumped it since, the model already
-/// has this client as the latest active one, and the input needs no
-/// message to the main loop.
-static ACTIVITY: AtomicU64 = AtomicU64::new(0);
-
-/// A connection's place in [`ACTIVITY`].
-#[derive(Default)]
-struct ActivityEpoch(u64);
-
-impl ActivityEpoch {
-    /// Records activity by this connection. Returns whether another
-    /// connection was active since this one last was (or this one never
-    /// was), so the main loop has to hear of it.
-    fn bump(&mut self) -> bool {
-        let latest = ACTIVITY.load(Ordering::Relaxed);
-        let news = self.0 == 0 || self.0 != latest;
-        if news {
-            self.0 = ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1;
-        }
-        news
-    }
-
-    /// Records activity the main loop already knows of (attaching, a
-    /// viewport the user changed).
-    fn known(&mut self) {
-        self.0 = ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1;
-    }
-}
 
 /// Serves a local socket connection until the client closes it, sends
 /// something the server can't recover from, or the server shuts it down.
@@ -206,7 +173,7 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
         feed_after_reply: None,
         retired: None,
         activity: None,
-        epoch: ActivityEpoch::default(),
+        latest: None,
         viewport_refused: false,
     };
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
@@ -427,7 +394,8 @@ struct Conn<'a, W> {
     /// clipboard writes (see [`clipboard`]).
     activity: Option<Activity>,
     /// Where this connection stands in the size policy's activity order.
-    epoch: ActivityEpoch,
+    /// The server's latest active client, from the handshake.
+    latest: Option<LatestActive>,
     /// Whether the client was told its viewport frames are refused; it is
     /// told once.
     viewport_refused: bool,
@@ -520,10 +488,11 @@ impl<W: Write> Conn<'_, W> {
         if self.tx.send(Msg::Connect { label, reply }).is_err() {
             return (Err(shutting_down()), Step::Close);
         }
-        let Ok(client) = answer.recv() else {
+        let Ok((client, latest)) = answer.recv() else {
             return (Err(shutting_down()), Step::Close);
         };
         self.client = Some(client);
+        self.latest = Some(latest);
         let result = methods::HelloResult {
             protocol,
             server: methods::Software {
@@ -607,7 +576,6 @@ impl<W: Write> Conn<'_, W> {
                     session: p.session,
                     reach,
                 })?;
-                self.epoch.known();
                 Ok(result)
             }
             proto::Detach::NAME => {
@@ -991,10 +959,11 @@ impl<W: Write> Conn<'_, W> {
         if let Some(activity) = &self.activity {
             activity.touch();
         }
-        if self.epoch.bump()
-            && let Some(client) = self.client
-        {
-            let _ = self.tx.send(Msg::Touch(client));
+        if let (Some(client), Some(latest)) = (self.client, &self.latest) {
+            let known = *latest.lock().unwrap_or_else(|e| e.into_inner()) == Some(client);
+            if !known {
+                let _ = self.tx.send(Msg::Touch(client));
+            }
         }
         match sub.input.write(data) {
             Ok(()) => {}
@@ -1029,7 +998,6 @@ impl<W: Write> Conn<'_, W> {
             return Step::Continue;
         };
         let cause = if user {
-            self.epoch.known();
             SizeCause::User
         } else {
             SizeCause::Automatic

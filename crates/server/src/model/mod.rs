@@ -381,6 +381,10 @@ pub struct Model<H = ()> {
     /// Ticks once per client action, for [`SizePolicy::LatestActive`].
     #[serde(skip)]
     clock: u64,
+    /// The client that acted last: the one [`touch_client`](Self::touch_client)
+    /// last marked.
+    #[serde(skip)]
+    latest_active: Option<ClientId>,
     /// Windows whose size changed since the last [`Model::take_resized`].
     #[serde(skip)]
     resized: BTreeSet<WindowId>,
@@ -406,6 +410,7 @@ impl<H> TryFrom<ModelData<H>> for Model<H> {
             clients: d.clients,
             size_policy: SizePolicy::default(),
             clock: 0,
+            latest_active: None,
             resized: BTreeSet::new(),
         };
         model.check_invariants()?;
@@ -428,6 +433,7 @@ impl<H> Model<H> {
             clients: BTreeMap::new(),
             size_policy: SizePolicy::default(),
             clock: 0,
+            latest_active: None,
             resized: BTreeSet::new(),
         }
     }
@@ -972,10 +978,18 @@ impl<H> Model<H> {
         let clock = self.clock;
         let c = self.client_mut(client)?;
         c.last_active = clock;
-        if let Some(s) = c.attached {
+        let attached = c.attached;
+        self.latest_active = Some(client);
+        if let Some(s) = attached {
             self.apply_size_policy(s);
         }
         Ok(())
+    }
+
+    /// The client that acted most recently (attached, typed, or resized
+    /// its viewport itself), if any has.
+    pub fn latest_active(&self) -> Option<ClientId> {
+        self.latest_active
     }
 
     /// The server's default size policy, from its config.
