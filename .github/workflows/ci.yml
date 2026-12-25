@@ -59,8 +59,8 @@ jobs:
         # jobs (which also build baud-server's ghostty feature) match
         # crates/server/, crates/proto/, crates/osc/, crates/auth/ and
         # crates/transport/.
-        # baud-cli depends on baud-proto, and its tests on baud-server, all
-        # inside `server`'s pattern. baud-netsim's server_gate example runs
+        # baud-cli depends on baud-proto and baud-vt, and its tests on
+        # baud-server, all inside `server`'s pattern. baud-netsim's server_gate example runs
         # baud-server (and so everything it depends on) and, with --quic,
         # clients on baud-transport and baud-auth, so `netsim` matches those
         # too. When a crate gains a

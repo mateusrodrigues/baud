@@ -12,6 +12,8 @@
 //! `capture`, `send`, `events`) come once the server has them (#25, #26).
 
 #[cfg(unix)]
+mod attach;
+#[cfg(unix)]
 mod client;
 #[cfg(unix)]
 mod failure;
@@ -102,6 +104,8 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Create, list and close sessions, windows and blocks
         #[command(subcommand)]
         Session(SessionCommand),
+        /// Use a session in this terminal, until the detach key (Ctrl-\)
+        Attach(crate::attach::AttachArgs),
     }
 
     #[derive(Subcommand)]
@@ -326,10 +330,16 @@ With --json, a result is one line of JSON on stdout, shaped as
                 ))
             })?,
         };
-        let (mut client, _hello) = Client::connect(&local::socket_path(&runtime_dir, &server))?;
+        let socket = local::socket_path(&runtime_dir, &server);
+        // `attach` makes its own connection, with frames.
+        let command = match cli.command {
+            Command::Attach(args) => return crate::attach::run(&socket, json, args),
+            other => other,
+        };
+        let (mut client, _hello) = Client::connect(&socket)?;
         let out = Output { json };
 
-        match cli.command {
+        match command {
             Command::Api(cmd) => match cmd {
                 ApiCommand::List => {
                     let r = client.call::<ApiList>(&NoParams {})?;
@@ -400,6 +410,7 @@ With --json, a result is one line of JSON on stdout, shaped as
                     Ok(out.typed(&r, human::closed))
                 }
             },
+            Command::Attach(_) => unreachable!("handled above"),
         }
     }
 

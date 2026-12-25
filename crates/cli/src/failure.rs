@@ -21,6 +21,7 @@ pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_TARGET: u8 = 3;
 pub const EXIT_UNREACHABLE: u8 = 4;
+pub const EXIT_INTERRUPTED: u8 = 130;
 
 #[derive(Debug)]
 pub enum Failure {
@@ -34,6 +35,9 @@ pub enum Failure {
     /// Anything else: the connection broke after the handshake, or the
     /// server's answer made no sense (exit 1).
     Failed(String),
+    /// SIGINT stopped it (exit 130), where the command catches it rather
+    /// than dying of it (`baud attach`, whose terminal must be put back).
+    Interrupted,
 }
 
 impl Failure {
@@ -42,6 +46,7 @@ impl Failure {
             Failure::Usage(_) => EXIT_USAGE,
             Failure::Unreachable(_) => EXIT_UNREACHABLE,
             Failure::Failed(_) => EXIT_FAILED,
+            Failure::Interrupted => EXIT_INTERRUPTED,
             Failure::Rpc(e) => match e.code {
                 ErrorCode::NotFound | ErrorCode::Ambiguous => EXIT_TARGET,
                 // The call itself was wrong: bad params (a label that breaks
@@ -59,6 +64,7 @@ impl Failure {
             Failure::Usage(_) => "usage",
             Failure::Unreachable(_) => "unreachable",
             Failure::Failed(_) => "failed",
+            Failure::Interrupted => "interrupted",
             Failure::Rpc(e) => e.code.name(),
         }
     }
@@ -82,6 +88,7 @@ impl Failure {
     fn message(&self) -> &str {
         match self {
             Failure::Usage(m) | Failure::Unreachable(m) | Failure::Failed(m) => m,
+            Failure::Interrupted => "interrupted",
             Failure::Rpc(e) => &e.message,
         }
     }
@@ -109,6 +116,7 @@ mod tests {
         assert_eq!(Failure::Usage("x".into()).exit_code(), 2);
         assert_eq!(Failure::Unreachable("x".into()).exit_code(), 4);
         assert_eq!(Failure::Failed("x".into()).exit_code(), 1);
+        assert_eq!(Failure::Interrupted.exit_code(), 130);
         assert_eq!(rpc(ErrorCode::NotFound).exit_code(), 3);
         assert_eq!(rpc(ErrorCode::Ambiguous).exit_code(), 3);
         assert_eq!(rpc(ErrorCode::InvalidParams).exit_code(), 2);

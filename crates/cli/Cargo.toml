@@ -21,7 +21,10 @@ serde_json = "1.0.154"
 # SO_PEERCRED on Linux, getpeereid on macOS and the BSDs.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-rustix = { version = "1.1.6", features = ["net", "process"] }
+rustix = { version = "1.1.6", features = ["net", "process", "termios"] }
+# `baud attach` keeps a copy of the block's terminal, to draw it as text
+# when its size isn't the terminal's.
+baud-vt = { path = "../vt" }
 
 # The end-to-end tests start a daemon in the test process and run the
 # `baud` binary against it.
