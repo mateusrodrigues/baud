@@ -3,12 +3,14 @@
 //!
 //! So far: the version handshake, the two introspection calls behind
 //! `baud api list` and `baud api describe`, the first object methods in
-//! [`session`] (sessions, windows and blocks), and streaming a block's output
-//! over the data plane ([`block`]). Their shapes are provisional
+//! [`session`] (sessions, windows and blocks), streaming a block's output
+//! over the data plane, reading its screen and typing into it ([`block`]),
+//! and event subscriptions ([`events`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! The server also sends notifications of its own ([`ServerNotification`]):
-//! so far `client.set_clipboard` ([`client`]). They get no response and
+//! `client.set_clipboard` ([`client`]) and the events of a subscription
+//! (`events.event`, `events.lagged`: [`events`]). They get no response and
 //! aren't in `api.list`, which lists what clients may call.
 //!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
@@ -27,6 +29,7 @@ use crate::version::{ProtocolVersion, VersionRange};
 
 pub mod block;
 pub mod client;
+pub mod events;
 pub mod session;
 
 /// A control plane method.
@@ -72,7 +75,11 @@ impl NotificationInfo {
 
 /// Every notification the server sends, sorted by name.
 pub fn notifications() -> Vec<NotificationInfo> {
-    let mut v = vec![NotificationInfo::of::<client::SetClipboard>()];
+    let mut v = vec![
+        NotificationInfo::of::<client::SetClipboard>(),
+        NotificationInfo::of::<events::EventNotification>(),
+        NotificationInfo::of::<events::Lagged>(),
+    ];
     v.sort_by_key(|n| n.name);
     v
 }
@@ -118,6 +125,9 @@ pub enum Target {
     /// Every session: the server leaves out of the result whatever the
     /// grant doesn't reach.
     Filtered,
+    /// An event subscription this connection got from `events.subscribe`,
+    /// which filtered it by the grant when it was made.
+    Subscription,
 }
 
 /// What an input frame needs: it writes to the pane.
@@ -314,9 +324,13 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<Hello>(),
         MethodInfo::of::<ApiList>(),
         MethodInfo::of::<ApiDescribe>(),
+        MethodInfo::of::<block::Capture>(),
         MethodInfo::of::<block::Scrollback>(),
+        MethodInfo::of::<block::SendText>(),
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
+        MethodInfo::of::<events::Subscribe>(),
+        MethodInfo::of::<events::Unsubscribe>(),
         MethodInfo::of::<session::SessionCreate>(),
         MethodInfo::of::<session::SessionList>(),
         MethodInfo::of::<session::SessionClose>(),

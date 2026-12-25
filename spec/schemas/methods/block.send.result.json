@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SendTextResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block's ID.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::events::EventBus;
 use baud_server::pty::PtyCommand;
 use serde_json::{Value, json};
 
@@ -62,6 +63,7 @@ impl Drop for Dirs {
 struct Server {
     shutdown: ShutdownHandle,
     thread: Option<JoinHandle<Result<(), StartError>>>,
+    events: EventBus,
 }
 
 impl Server {
@@ -70,8 +72,24 @@ impl Server {
         config.command = PtyCommand::new("cat");
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
+        let events = daemon.events();
         let thread = Some(thread::spawn(move || daemon.run()));
-        Self { shutdown, thread }
+        Self {
+            shutdown,
+            thread,
+            events,
+        }
+    }
+
+    /// Spawns `baud args` once no event subscription is left from an
+    /// earlier run, and returns once it has subscribed.
+    fn spawn_subscribed(&self, dirs: &Dirs, args: &[&str]) -> std::process::Child {
+        eventually("earlier subscriptions gone", || {
+            self.events.subscriber_count() == 0
+        });
+        let child = spawn(dirs, args);
+        eventually("subscribed", || self.events.subscriber_count() > 0);
+        child
     }
 }
 
@@ -559,6 +577,7 @@ fn runtime_dir_falls_back_to_the_state_dir() {
     let daemon = Daemon::start(config).unwrap();
     let _server = Server {
         shutdown: daemon.shutdown_handle(),
+        events: daemon.events(),
         thread: Some(thread::spawn(move || daemon.run())),
     };
     let r = Run::from(
@@ -626,4 +645,249 @@ fn usage_errors() {
     }
     let r = Run::from(baud().arg("--help").output().unwrap());
     assert!(r.stdout.contains("Exit status:"), "{}", r.stdout);
+}
+
+// ---- run, wait, capture, send, events ----
+
+/// Runs `baud --runtime-dir <dirs' runtime dir> args...` in the background,
+/// its output piped.
+fn spawn(dirs: &Dirs, args: &[&str]) -> std::process::Child {
+    baud()
+        .arg("--runtime-dir")
+        .arg(dirs.runtime())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Polls `done` until it says yes, for up to 10 seconds.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Waits for a background run to end, killing it after 10 seconds.
+fn finish(mut child: std::process::Child) -> Run {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("baud didn't finish: {:?}", child.wait_with_output());
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Run::from(child.wait_with_output().unwrap())
+}
+
+#[test]
+fn run_capture_send_and_wait() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs, "default");
+
+    // run --wait exits with the program's status, and --json adds it to
+    // what was made.
+    let r = run(
+        &dirs,
+        &["--json", "run", "--wait", "--", "sh", "-c", "exit 5"],
+    );
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(str_of(&v["session"]).starts_with("session:"), "{v}");
+    assert!(str_of(&v["block"]).starts_with("block:"), "{v}");
+    assert_eq!(v["exit"], json!({"code": 5}));
+    // A program a signal ends: 128 + the signal, as a shell says.
+    let r = run(
+        &dirs,
+        &["--json", "run", "-w", "--", "sh", "-c", "kill -TERM $$"],
+    );
+    assert_eq!(r.code, 128 + 15, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["exit"], json!({"signal": 15}));
+    // Without --json, the IDs come first, then nothing more.
+    let r = run(&dirs, &["run", "--wait", "--", "true"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.lines().count(), 3, "{}", r.stdout);
+
+    // A program that prints, then waits for a line.
+    let made = ok(
+        &dirs,
+        &[
+            "run",
+            "--label",
+            "job",
+            "--",
+            "sh",
+            "-c",
+            "echo hello; read line; echo got $line; exit 3",
+        ],
+    );
+    let block = str_of(&made["block"]).to_owned();
+    eventually("hello on screen", || {
+        run(&dirs, &["capture", &block]).stdout == "hello\n"
+    });
+    let c = ok(&dirs, &["capture", &block, "--scrollback", "all"]);
+    assert_eq!(c["block"], json!(block));
+    assert_eq!(c["text"], "hello\n");
+    assert_eq!(
+        (c["cols"].clone(), c["rows"].clone()),
+        (json!(80), json!(24))
+    );
+
+    // wait follows it in the background; send types the line it reads.
+    let waiting = server.spawn_subscribed(&dirs, &["--json", "wait", &block]);
+    let r = run(&dirs, &["send", &block, "go", "--enter"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, ""), "{}", r.stderr);
+    let w = finish(waiting);
+    assert_eq!(w.code, 3, "{}", w.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&w.stdout).unwrap(),
+        json!({"block": block, "code": 3})
+    );
+
+    // A split, with the old names for the sides.
+    let host = ok(&dirs, &["run", "-l", "host", "--", "cat"]);
+    let host = str_of(&host["block"]).to_owned();
+    let split = ok(
+        &dirs,
+        &[
+            "run", "--block", &host, "--split", "below", "-l", "logs", "--", "cat",
+        ],
+    );
+    let split = str_of(&split["block"]).to_owned();
+    assert_eq!(split.split(':').next(), Some("block"));
+    // send with --json, from stdin.
+    let mut child = baud()
+        .args(["--json", "--runtime-dir"])
+        .arg(dirs.runtime())
+        .args(["send", "logs", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from stdin\n")
+        .unwrap();
+    let sent = Run::from(child.wait_with_output().unwrap()).json();
+    assert_eq!(sent, json!({"block": split}));
+    eventually("the typed line echoed", || {
+        run(&dirs, &["capture", "logs"]).stdout == "from stdin\nfrom stdin\n"
+    });
+    // A window in a session.
+    let w = ok(&dirs, &["run", "--session", "host", "--", "cat"]);
+    assert!(str_of(&w["window"]).starts_with("window:"), "{w}");
+
+    // Errors.
+    let e = fails(&dirs, 3, &["wait", "nope"]);
+    assert_eq!(e["name"], "not_found");
+    let e = fails(&dirs, 3, &["capture", "nope"]);
+    assert_eq!(e["name"], "not_found");
+    let e = fails(&dirs, 3, &["send", "nope", "x"]);
+    assert_eq!(e["name"], "not_found");
+    for args in [
+        &["run", "--split", "below", "--", "cat"][..],
+        &["run", "--block", "1", "--", "cat"],
+        &["run", "--block", "1", "--split", "left", "--session", "1"],
+        &["capture", "1", "--scrollback", "lots"],
+    ] {
+        assert_eq!(fails(&dirs, 2, args)["name"], "usage", "{args:?}");
+    }
+    // A block that a call closes before its program exits.
+    let doomed = ok(&dirs, &["run", "--", "cat"]);
+    let doomed = str_of(&doomed["block"]).to_owned();
+    let waiting = server.spawn_subscribed(&dirs, &["--json", "wait", &doomed]);
+    ok(&dirs, &["session", "close-block", &doomed]);
+    let e = finish(waiting).json_error(1);
+    assert!(str_of(&e["message"]).contains("closed"), "{e}");
+}
+
+#[test]
+fn events_stream_one_line_each() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs, "default");
+
+    // Two block_created events as JSON lines, then it stops. Sessions are
+    // made until it has seen two, since it may not have subscribed yet.
+    let events = spawn(
+        &dirs,
+        &["--json", "events", "--kind", "block_created", "-n", "2"],
+    );
+    let mut child = Some(events);
+    let mut made = Vec::new();
+    let mut out = None;
+    eventually("two events", || {
+        let c = child.as_mut().unwrap();
+        if c.try_wait().unwrap().is_some() {
+            out = Some(Run::from(child.take().unwrap().wait_with_output().unwrap()));
+            return true;
+        }
+        made.push(ok(&dirs, &["session", "create"]));
+        thread::sleep(std::time::Duration::from_millis(50));
+        false
+    });
+    let out = out.unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let lines: Vec<Value> = out
+        .stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{}", out.stdout);
+    let blocks: Vec<&Value> = made.iter().map(|m| &m["block"]).collect();
+    for l in &lines {
+        assert!(l["seq"].as_u64().unwrap() > 0, "{l}");
+        assert_eq!(l["event"]["kind"], "block_created", "{l}");
+        assert!(blocks.contains(&&l["event"]["block"]), "{l}");
+        assert_eq!(l.as_object().unwrap().len(), 2, "{l}");
+    }
+    assert!(lines[0]["seq"].as_u64() < lines[1]["seq"].as_u64());
+
+    // For people, one session's events, until its block closes.
+    let s = ok(&dirs, &["session", "create", "-l", "watched", "--", "cat"]);
+    let events = server.spawn_subscribed(
+        &dirs,
+        &[
+            "events",
+            "--session",
+            "watched",
+            "-k",
+            "block_closed",
+            "-n",
+            "1",
+        ],
+    );
+    ok(&dirs, &["session", "close", "watched"]);
+    let out = finish(events);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let line = out.stdout.trim_end();
+    let (seq, rest) = line.split_once(' ').unwrap();
+    assert!(seq.parse::<u64>().is_ok(), "{line}");
+    assert_eq!(
+        rest,
+        format!(
+            "block_closed session={} window={} block={}",
+            str_of(&s["session"]),
+            str_of(&s["window"]),
+            str_of(&s["block"])
+        )
+    );
+
+    // Bad kinds and targets.
+    let e = fails(&dirs, 2, &["events", "--kind", "nope"]);
+    assert_eq!(e["name"], "usage");
+    let e = fails(&dirs, 3, &["events", "--block", "nope"]);
+    assert_eq!(e["name"], "not_found");
+    let e = fails(&dirs, 2, &["events", "-s", "1", "-b", "1"]);
+    assert_eq!(e["name"], "usage");
 }

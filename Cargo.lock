@@ -228,6 +228,7 @@ dependencies = [
 name = "baud-cli"
 version = "0.1.0"
 dependencies = [
+ "baud-client-core",
  "baud-proto",
  "baud-server",
  "clap",

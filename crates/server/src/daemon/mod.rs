@@ -141,6 +141,7 @@ mod clipboard;
 mod conn;
 mod core;
 mod data;
+mod feed;
 mod quic;
 
 use std::collections::HashMap;

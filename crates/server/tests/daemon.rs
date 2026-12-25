@@ -1013,6 +1013,8 @@ struct FrameClient {
     next_id: i64,
     /// Frames read while waiting for a response.
     pending: std::collections::VecDeque<Frame>,
+    /// Notifications read while waiting for a response.
+    notes: std::collections::VecDeque<Value>,
 }
 
 impl FrameClient {
@@ -1028,6 +1030,7 @@ impl FrameClient {
             reader,
             next_id: 1,
             pending: Default::default(),
+            notes: Default::default(),
         }
     }
 
@@ -1062,9 +1065,36 @@ impl FrameClient {
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send(&Frame::Control(req.to_string()));
-        let r = self.read_control().expect("a response");
-        assert_eq!(r["id"], json!(id), "{r}");
-        r
+        loop {
+            let r = self.read_control().expect("a response");
+            if r.get("method").is_some() && r.get("id").is_none() {
+                self.notes.push_back(r);
+                continue;
+            }
+            assert_eq!(r["id"], json!(id), "{r}");
+            return r;
+        }
+    }
+
+    /// The next notification from the server, keeping other frames.
+    fn note(&mut self) -> Value {
+        if let Some(n) = self.notes.pop_front() {
+            return n;
+        }
+        let n = self.read_control().expect("a notification");
+        assert!(n.get("method").is_some() && n.get("id").is_none(), "{n}");
+        n
+    }
+
+    /// The next `events.event` notification's params, skipping lag notices.
+    fn event(&mut self) -> Value {
+        loop {
+            let n = self.note();
+            if n["method"] == "events.event" {
+                return n["params"].clone();
+            }
+            assert_eq!(n["method"], "events.lagged", "{n}");
+        }
     }
 
     fn ok(&mut self, method: &str, params: Value) -> Value {
@@ -1946,4 +1976,178 @@ fn a_client_that_falls_behind_gets_a_snapshot_instead_of_the_backlog() {
         }
     }
     assert!(outputs > 0, "no output after the snapshot");
+}
+
+// ---- Event subscriptions, capture and send ----
+
+/// A frames connection subscribes to events and sees a block's life: made,
+/// typed into, its program's exit and its close, in the bus's order. A
+/// block filter, bad params, unsubscribing, and line-framed connections.
+#[test]
+fn event_subscriptions_follow_a_block_to_its_exit() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut lines = Client::hello(&dirs.socket());
+    let mut c = FrameClient::hello(&dirs.socket());
+
+    // Events need frames, like block.subscribe.
+    assert_eq!(
+        lines.err("events.subscribe", json!({})),
+        code(ErrorCode::MethodNotFound)
+    );
+    let r = c.ok(
+        "events.subscribe",
+        json!({"kinds": ["block_created", "process_exited", "block_closed"]}),
+    );
+    assert_eq!(r, json!({"subscription": 1}));
+
+    let s: SessionCreateResult = serde_json::from_value(lines.ok(
+        "session.create",
+        json!({"label": "job", "command": ["sh", "-c", "read line; exit 7"]}),
+    ))
+    .unwrap();
+    let created = c.event();
+    assert_eq!(created["subscription"], 1);
+    assert_eq!(
+        created["event"],
+        json!({"kind": "block_created", "session": s.session, "window": s.window,
+               "block": s.block})
+    );
+
+    // A block filter on it, resolved by ID suffix.
+    let suffix = &s.block[s.block.len() - 8..];
+    let r = c.ok(
+        "events.subscribe",
+        json!({"block": suffix, "kinds": ["process_exited"]}),
+    );
+    assert_eq!(r, json!({"subscription": 2, "block": s.block}));
+
+    // block.send types into it, on a line-framed connection.
+    let sent = lines.ok("block.send", json!({"block": s.block, "text": "go\n"}));
+    assert_eq!(sent, json!({"block": s.block}));
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        seen.push(c.event());
+    }
+    let exited = json!({"kind": "process_exited", "session": s.session, "window": s.window,
+                        "block": s.block, "code": 7});
+    // Both subscriptions get the exit, with one sequence number; the block
+    // closes after it. Each subscription's events come in order; two
+    // subscriptions' may interleave.
+    let of = |sub: u64| -> Vec<&Value> {
+        seen.iter()
+            .filter(|e| e["subscription"] == json!(sub))
+            .collect()
+    };
+    let (one, two) = (of(1), of(2));
+    assert_eq!((one.len(), two.len()), (2, 1), "{seen:?}");
+    assert_eq!(one[0]["event"], exited);
+    assert_eq!(two[0]["event"], exited);
+    assert_eq!(one[0]["seq"], two[0]["seq"]);
+    assert_eq!(one[1]["event"]["kind"], "block_closed");
+    assert!(one[1]["seq"].as_u64() > one[0]["seq"].as_u64());
+    assert!(created["seq"].as_u64() < one[0]["seq"].as_u64());
+
+    // Bad params.
+    for params in [json!({"block": "nope"}), json!({"session": "nope"})] {
+        assert_eq!(c.err("events.subscribe", params), code(ErrorCode::NotFound));
+    }
+    for params in [
+        json!({"session": "1", "block": "1"}),
+        json!({"kinds": []}),
+        json!({"kinds": ["block_closed", "block_closed"]}),
+        json!({"kinds": ["no_such_kind"]}),
+    ] {
+        assert_eq!(
+            c.err("events.subscribe", params.clone()),
+            code(ErrorCode::InvalidParams),
+            "{params}"
+        );
+    }
+
+    // After unsubscribing, nothing more comes for subscription 1: a new
+    // subscription's first event is the next notification.
+    c.ok("events.unsubscribe", json!({"subscription": 1}));
+    assert_eq!(
+        c.err("events.unsubscribe", json!({"subscription": 1})),
+        code(ErrorCode::InvalidParams)
+    );
+    let r = c.ok("events.subscribe", json!({"kinds": ["session_created"]}));
+    assert_eq!(r["subscription"], 3, "numbers aren't reused");
+    let s2: SessionCreateResult =
+        serde_json::from_value(lines.ok("session.create", json!({}))).unwrap();
+    let next = c.event();
+    assert_eq!(next["subscription"], 3, "{next}");
+    assert_eq!(
+        next["event"],
+        json!({"kind": "session_created", "session": s2.session})
+    );
+    assert!(c.notes.is_empty(), "{:?}", c.notes);
+    assert!(c.pending.is_empty(), "{:?}", c.pending);
+}
+
+/// `block.capture` reads the screen and the newest scrollback as text,
+/// soft-wrapped rows joined into one line; `block.send` refuses too much
+/// text.
+#[test]
+fn capture_reads_the_screen_and_scrollback_as_text() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let script = r#"printf '%0100d\n' 0; i=1; while [ $i -le 40 ]; do echo line$i; i=$((i+1)); done; exec cat"#;
+    let s: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": ["sh", "-c", script]})))
+            .unwrap();
+    let mut screen = Value::Null;
+    wait_until("the last line on screen", || {
+        screen = c.ok("block.capture", json!({"block": s.block}));
+        screen["text"].as_str().unwrap().ends_with("line40\n")
+    });
+    assert_eq!(screen["block"], json!(s.block));
+    assert_eq!(
+        (screen["cols"].clone(), screen["rows"].clone()),
+        (json!(80), json!(24))
+    );
+    assert_eq!(screen["lines"], 0);
+    let text = screen["text"].as_str().unwrap();
+    // 42 rows of output (the long line takes two), then the cursor's
+    // blank row: 19 rows went to scrollback, and the screen starts with
+    // line18.
+    assert_eq!(screen["scrollback"], 19);
+    assert!(text.starts_with("line18\n"), "{text}");
+    assert_eq!(text.lines().count(), 23);
+
+    let all = c.ok(
+        "block.capture",
+        json!({"block": s.block, "scrollback": 1000}),
+    );
+    assert_eq!(all["lines"], 19);
+    let all_text = all["text"].as_str().unwrap();
+    let mut want = format!("{}\n", "0".repeat(100));
+    for i in 1..=40 {
+        want.push_str(&format!("line{i}\n"));
+    }
+    assert_eq!(all_text, want);
+    assert!(all["offset"].as_u64().unwrap() > 0);
+
+    let two = c.ok("block.capture", json!({"block": s.block, "scrollback": 2}));
+    assert_eq!(two["lines"], 2);
+    assert!(
+        two["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("line16\nline17\nline18\n")
+    );
+
+    assert_eq!(
+        c.err(
+            "block.send",
+            json!({"block": s.block, "text": "x".repeat(64 * 1024 + 1)})
+        ),
+        code(ErrorCode::InvalidParams)
+    );
+    assert_eq!(
+        c.err("block.capture", json!({"block": "nope"})),
+        code(ErrorCode::NotFound)
+    );
 }
