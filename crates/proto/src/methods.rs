@@ -3,12 +3,13 @@
 //!
 //! So far: the version handshake, the two introspection calls behind
 //! `baud api list` and `baud api describe`, the first object methods in
-//! [`session`] (sessions, windows and blocks), and streaming a block's output
-//! over the data plane ([`block`]). Their shapes are provisional
+//! [`session`] (sessions, windows and blocks), streaming a block's output
+//! over the data plane ([`block`]), the trusted devices ([`devices`]) and
+//! host key rotation ([`server`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! The server also sends notifications of its own ([`ServerNotification`]):
-//! so far `client.set_clipboard` ([`client`]). They get no response and
+//! so far `client.set_clipboard` and `client.host_key_rotated` ([`client`]). They get no response and
 //! aren't in `api.list`, which lists what clients may call.
 //!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
@@ -27,6 +28,8 @@ use crate::version::{ProtocolVersion, VersionRange};
 
 pub mod block;
 pub mod client;
+pub mod devices;
+pub mod server;
 pub mod session;
 
 /// A control plane method.
@@ -72,7 +75,10 @@ impl NotificationInfo {
 
 /// Every notification the server sends, sorted by name.
 pub fn notifications() -> Vec<NotificationInfo> {
-    let mut v = vec![NotificationInfo::of::<client::SetClipboard>()];
+    let mut v = vec![
+        NotificationInfo::of::<client::SetClipboard>(),
+        NotificationInfo::of::<client::HostKeyRotated>(),
+    ];
     v.sort_by_key(|n| n.name);
     v
 }
@@ -317,6 +323,11 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<block::Scrollback>(),
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
+        MethodInfo::of::<devices::DevicesAdd>(),
+        MethodInfo::of::<devices::DevicesList>(),
+        MethodInfo::of::<devices::DevicesRevoke>(),
+        MethodInfo::of::<devices::DevicesSetScope>(),
+        MethodInfo::of::<server::RotateHostKey>(),
         MethodInfo::of::<session::SessionCreate>(),
         MethodInfo::of::<session::SessionList>(),
         MethodInfo::of::<session::SessionClose>(),

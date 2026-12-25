@@ -53,8 +53,11 @@ Push relay and distro packaging live in separate repos.
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
-  through it), the QUIC network listener (off unless enabled; its
-  config, the authorized_devices table it reloads, the host key, each
+  through it; `daemon::admin` runs the `devices.*` calls and host key
+  rotation), the QUIC network listener (off unless enabled; its
+  config, the authorized_devices table it reloads and edits (a revoked or
+  rescoped device's connections close before the call returns), the host
+  key and its rotation, each
   connection's `Authority` and the scope checker (`network::scopes`: what
   each scope grants every method's declared access; a local socket
   connection is `full`) are in `network`, the listener itself in
@@ -81,9 +84,10 @@ Push relay and distro packaging live in separate repos.
   clock-injected, on `baud-osc`'s record types.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the first `session.*` methods and the `block.*` attach methods, each
+  the first `session.*` methods, the `block.*` attach methods, `devices.*`
+  and `server.rotate_host_key`, each
   declaring the access it needs, `Method::ACCESS`), the notifications the
-  server sends (`client.set_clipboard`), versions,
+  server sends (`client.set_clipboard`, `client.host_key_rotated`), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
   local socket's path and the per-machine state directory (`local`: the
   `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
@@ -101,7 +105,8 @@ Push relay and distro packaging live in separate repos.
   `spec/osc-7577.md`, `spec/sequences.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
   far the key and scope types, the authorized_devices parser
-  (`authorized_devices`), the opt-in `~/.ssh/authorized_keys` parser
+  (`authorized_devices`) and its one-device edits
+  (`authorized_devices::edit`), the opt-in `~/.ssh/authorized_keys` parser
   (`authorized_keys`, read-only unless config says full), the checked file
   reader for it (`ssh_file`: sshd-style owner and mode checks, never as
   root) and the merge of the two files (`trust`), with cargo-fuzz targets
@@ -113,11 +118,13 @@ Push relay and distro packaging live in separate repos.
   keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
   carry (`resync`: its builder and the server's scanner), and the client
   `Connector` that rebuilds its config whenever a server's pins change and
-  sends early data only through `resync`.
+  sends early data only through `resync`, and host key rotation
+  (`rotation`: the statement the old key signs, and the client's check).
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
-  control plane: `api list|describe|call` and the `session` verbs, with
+  control plane: `api list|describe|call`, the `session` verbs, and
+  `devices` and `server rotate-key` (`devices`), with
   `--json` and the exit status contract (see its README). Its tests run
   the binary against a daemon started in the test process.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,

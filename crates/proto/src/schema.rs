@@ -37,6 +37,10 @@ pub fn generate() -> BTreeMap<String, String> {
         "errors/unsupported_version.data.json".into(),
         schema_for!(UnsupportedVersionData),
     );
+    put(
+        "errors/ambiguous_device.data.json".into(),
+        schema_for!(methods::devices::AmbiguousDeviceData),
+    );
 
     for m in methods::all() {
         put(

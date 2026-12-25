@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HostKeyRotatedParams",
+  "type": "object",
+  "properties": {
+    "key": {
+      "description": "The new host key, in OpenSSH form (`ssh-ed25519 <base64>`).",
+      "type": "string"
+    },
+    "previous": {
+      "description": "The key the server presented until now, in OpenSSH form.",
+      "type": "string"
+    },
+    "signature": {
+      "description": "`previous`'s Ed25519 signature over the rotation statement, as\nstandard padded base64 of its 64 bytes.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "previous",
+    "key",
+    "signature"
+  ]
+}

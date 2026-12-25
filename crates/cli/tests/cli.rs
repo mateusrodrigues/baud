@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::network::NetworkConfig;
 use baud_server::pty::PtyCommand;
 use serde_json::{Value, json};
 
@@ -66,8 +67,13 @@ struct Server {
 
 impl Server {
     fn start(dirs: &Dirs, name: &str) -> Self {
+        Self::start_with(dirs, name, |_| {})
+    }
+
+    fn start_with(dirs: &Dirs, name: &str, tweak: impl FnOnce(&mut DaemonConfig)) -> Self {
         let mut config = DaemonConfig::named(name, dirs.runtime(), &dirs.state()).unwrap();
         config.command = PtyCommand::new("cat");
+        tweak(&mut config);
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
         let thread = Some(thread::spawn(move || daemon.run()));
@@ -170,6 +176,113 @@ fn fails(dirs: &Dirs, code: i32, args: &[&str]) -> Value {
 
 fn str_of(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+}
+
+// ---- devices and the host key ----
+
+// RFC 8032 test 1's public key, and the P-256 base point.
+const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+const P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
+
+/// A server with its network listener on loopback, trusting no device yet.
+fn network_server(dirs: &Dirs) -> Server {
+    use std::os::unix::fs::PermissionsExt;
+    let devices = dirs.root.join("authorized_devices");
+    std::fs::write(&devices, "# my devices\n").unwrap();
+    std::fs::set_permissions(&devices, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Server::start_with(dirs, "default", |config| {
+        let mut network = NetworkConfig::new(devices, dirs.root.join("host_key"));
+        network.bind = "127.0.0.1:0".parse().unwrap();
+        config.network = Some(network);
+    })
+}
+
+#[test]
+fn devices_verbs() {
+    let dirs = Dirs::new();
+    let _server = network_server(&dirs);
+
+    assert_eq!(ok(&dirs, &["devices", "list"]), json!({"devices": []}));
+    let laptop = ok(
+        &dirs,
+        &[
+            "devices",
+            "add",
+            &format!("{ED} me@laptop"),
+            "--label",
+            "Laptop",
+            "--scope",
+            "full",
+        ],
+    );
+    let ed_fp = str_of(&laptop["device"]["fingerprint"]).to_owned();
+    assert_eq!(laptop["device"]["key"], ED);
+    assert_eq!(laptop["device"]["scope"], "full");
+    let phone = ok(
+        &dirs,
+        &["devices", "add", P256, "-l", "Laptop", "-s", "read-only"],
+    );
+    let p_fp = str_of(&phone["device"]["fingerprint"]).to_owned();
+
+    // The same key twice is bad usage; so is a bad scope.
+    let e = fails(
+        &dirs,
+        2,
+        &["devices", "add", ED, "-l", "Again", "-s", "full"],
+    );
+    assert_eq!(e["name"], "invalid_params");
+    let e = fails(&dirs, 2, &["devices", "set-scope", &p_fp, "admin"]);
+    assert_eq!(e["name"], "invalid_params");
+
+    // A shared label names nobody: exit 3, with both fingerprints.
+    let e = fails(&dirs, 3, &["devices", "revoke", "Laptop"]);
+    assert_eq!(e["name"], "ambiguous");
+    let mut fps: Vec<&str> = e["data"]["fingerprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(str_of)
+        .collect();
+    fps.sort_unstable();
+    let mut want = [ed_fp.as_str(), p_fp.as_str()];
+    want.sort_unstable();
+    assert_eq!(fps, want);
+
+    let r = ok(&dirs, &["devices", "set-scope", &p_fp, "input"]);
+    assert_eq!(r["device"]["scope"], "input");
+    assert_eq!(r["closed"], 0);
+    let r = ok(&dirs, &["devices", "revoke", &ed_fp]);
+    assert_eq!(r["device"]["label"], "Laptop");
+    assert_eq!(r["closed"], 0);
+    let e = fails(&dirs, 3, &["devices", "revoke", &ed_fp]);
+    assert_eq!(e["name"], "not_found");
+
+    let list = run(&dirs, &["devices", "ls"]);
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    assert!(
+        list.stdout.contains("Laptop") && list.stdout.contains(&p_fp),
+        "{}",
+        list.stdout
+    );
+    assert!(!list.stdout.contains(&ed_fp), "{}", list.stdout);
+    let file = std::fs::read_to_string(dirs.root.join("authorized_devices")).unwrap();
+    assert!(file.starts_with("# my devices\n"), "{file}");
+    assert!(file.contains(P256) && !file.contains(ED), "{file}");
+
+    let r = ok(&dirs, &["server", "rotate-key"]);
+    assert_ne!(r["fingerprint"], r["previous_fingerprint"]);
+    assert_eq!(r["notified"], 0);
+    let again = ok(&dirs, &["server", "rotate-key"]);
+    assert_eq!(again["previous"], r["key"]);
+}
+
+#[test]
+fn devices_need_the_network_listener() {
+    let dirs = Dirs::new();
+    let _server = Server::start(&dirs, "default");
+    let e = fails(&dirs, 2, &["devices", "list"]);
+    assert_eq!(e["name"], "method_not_found");
+    assert!(str_of(&e["message"]).contains("--quic"), "{e}");
 }
 
 // ---- api ----

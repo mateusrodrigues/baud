@@ -47,6 +47,18 @@ impl Signature {
             Self::Ed25519(b) | Self::P256(b) => b,
         }
     }
+
+    /// The 64 bytes as canonical padded standard base64.
+    pub fn to_base64(&self) -> String {
+        crate::base64::encode(self.as_bytes())
+    }
+
+    /// An Ed25519 signature from the canonical padded standard base64 of
+    /// its 64 bytes, as [`to_base64`](Self::to_base64) writes it.
+    pub fn ed25519_from_base64(text: &str) -> Option<Self> {
+        let bytes = crate::base64::decode(text.as_bytes())?;
+        Some(Self::Ed25519(bytes.try_into().ok()?))
+    }
 }
 
 impl fmt::Debug for Signature {

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevicesAddParams",
+  "type": "object",
+  "properties": {
+    "key": {
+      "description": "The public key in OpenSSH form, `<type> <base64>`, optionally\nfollowed by a comment (as in a `.pub` file), which is ignored. An\nEd25519 or P-256 key only. A key the file already mentions is\n`invalid_params`.",
+      "type": "string"
+    },
+    "label": {
+      "description": "The device's label: 1 to 64 characters, no control characters and\nno leading or trailing blanks. May repeat another device's.",
+      "type": "string"
+    },
+    "scope": {
+      "description": "What the device may do: `full`, `input`, `read-only`,\n`session:<uuid>:read-only` or `session:<uuid>:input`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "key",
+    "label",
+    "scope"
+  ]
+}

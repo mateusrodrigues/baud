@@ -8,11 +8,16 @@
 //! stderr (as JSON with `--json`), and the exit status says what kind of
 //! failure it was (see [`failure`] and `baud --help`).
 //!
+//! `baud devices` and `baud server rotate-key` manage the devices the
+//! server trusts and its host key ([`devices`]).
+//!
 //! Verbs that need the data plane or event streaming (`run`, `wait`,
 //! `capture`, `send`, `events`) come once the server has them (#25, #26).
 
 #[cfg(unix)]
 mod client;
+#[cfg(unix)]
+mod devices;
 #[cfg(unix)]
 mod failure;
 #[cfg(unix)]
@@ -48,6 +53,7 @@ mod cli {
     use serde_json::Value;
 
     use crate::client::Client;
+    use crate::devices::{self, DevicesCommand, ServerCommand};
     use crate::failure::{EXIT_USAGE, Failure};
     use crate::human;
 
@@ -102,6 +108,12 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Create, list and close sessions, windows and blocks
         #[command(subcommand)]
         Session(SessionCommand),
+        /// List, add, revoke and rescope the devices the server trusts
+        #[command(subcommand)]
+        Devices(DevicesCommand),
+        /// Manage the server itself: its host key
+        #[command(subcommand)]
+        Server(ServerCommand),
     }
 
     #[derive(Subcommand)]
@@ -400,6 +412,8 @@ With --json, a result is one line of JSON on stdout, shaped as
                     Ok(out.typed(&r, human::closed))
                 }
             },
+            Command::Devices(cmd) => devices::devices(&mut client, &out, cmd),
+            Command::Server(cmd) => devices::server(&mut client, &out, cmd),
         }
     }
 
@@ -423,13 +437,17 @@ With --json, a result is one line of JSON on stdout, shaped as
         }
     }
 
-    struct Output {
+    pub(crate) struct Output {
         json: bool,
     }
 
     impl Output {
         /// The result as `--json` prints it, or in human form.
-        fn typed<T: Serialize>(&self, r: &T, human: impl FnOnce(&T) -> String) -> String {
+        pub(crate) fn typed<T: Serialize>(
+            &self,
+            r: &T,
+            human: impl FnOnce(&T) -> String,
+        ) -> String {
             if self.json {
                 let mut s = serde_json::to_string(r).expect("results serialize to JSON");
                 s.push('\n');

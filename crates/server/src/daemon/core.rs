@@ -22,8 +22,10 @@ use baud_vt::OscTerminator;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::admin::{self, AdminCall};
 use super::clipboard::{self, Recipient};
 use super::data::Tap;
+use super::quic::Admin;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
 use crate::model::{
@@ -75,6 +77,8 @@ pub(super) enum Msg {
 
 /// Calls the main loop answers, with their typed params.
 pub(super) enum Call {
+    /// A call on the network listener: devices or the host key.
+    Admin(AdminCall),
     SessionCreate(proto::SessionCreateParams),
     /// Lists the sessions `reach` reaches.
     SessionList(Reach),
@@ -163,8 +167,11 @@ pub(super) struct Core {
     /// [`DaemonConfig::cwd_reports`]): a report naming another host is
     /// ignored.
     cwd_host: Option<Arc<str>>,
-    /// Frames connections that may be handed clipboard writes (OSC 52).
+    /// Frames connections: they may be handed clipboard writes (OSC 52),
+    /// and are told when the host key changes.
     recipients: HashMap<ClientId, Recipient>,
+    /// The network listener's devices and host key, if it is on.
+    admin: Option<Admin>,
 }
 
 impl Core {
@@ -175,6 +182,7 @@ impl Core {
         tx: Sender<Msg>,
         config: &DaemonConfig,
         resume: Option<Engine>,
+        admin: Option<Admin>,
     ) -> Self {
         let mut core = Self {
             model,
@@ -189,6 +197,7 @@ impl Core {
             resume,
             cwd_host: config.cwd_reports.then(|| Arc::from(host_name())),
             recipients: HashMap::new(),
+            admin,
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -352,6 +361,7 @@ impl Core {
 
     fn call(&mut self, call: Call) -> CallResult {
         match call {
+            Call::Admin(call) => admin::call(self.admin.as_ref(), call, &self.recipients),
             Call::SessionCreate(p) => self.session_create(p),
             Call::SessionList(reach) => json(&self.session_list(reach)),
             Call::SessionClose(p) => {

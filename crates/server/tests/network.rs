@@ -31,6 +31,7 @@ use baud_server::network::{NetworkConfig, NetworkStats, scopes};
 use baud_server::pty::PtyCommand;
 use baud_transport::client::{ConnectError, Connector, Resynced, Server as Target};
 use baud_transport::resync::{ResumePane, Resync};
+use baud_transport::rotation::Rotation;
 use baud_transport::{ALPN, KeySigner, SERVER_NAME, close};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -162,6 +163,7 @@ fn write_devices(path: &Path, devices: &[(&PublicKey, &str)]) {
 struct Net {
     _dirs: Dirs,
     devices: PathBuf,
+    socket: PathBuf,
     addr: SocketAddr,
     host: PublicKey,
     stats: Arc<NetworkStats>,
@@ -171,17 +173,26 @@ struct Net {
 
 impl Net {
     fn start(devices: &[(&PublicKey, &str)]) -> Self {
+        Self::start_with(devices, |_| {})
+    }
+
+    /// Starts with `devices` and a config `tweak` changed.
+    fn start_with(devices: &[(&PublicKey, &str)], tweak: impl FnOnce(&mut DaemonConfig)) -> Self {
         let dirs = Dirs::new();
         write_devices(&dirs.devices(), devices);
-        let daemon = Daemon::start(dirs.config()).unwrap();
+        let mut config = dirs.config();
+        tweak(&mut config);
+        let daemon = Daemon::start(config).unwrap();
+        let socket = daemon.socket_path().to_owned();
         let addr = daemon.network_addr().unwrap();
         assert!(addr.ip().is_loopback());
-        let host = daemon.host_key().unwrap().clone();
+        let host = daemon.host_key().unwrap();
         let stats = daemon.network_stats().unwrap();
         let shutdown = daemon.shutdown_handle();
         let thread = thread::spawn(move || daemon.run());
         Self {
             devices: dirs.devices(),
+            socket,
             _dirs: dirs,
             addr,
             host,
@@ -199,6 +210,18 @@ impl Net {
     async fn set_devices(&self, devices: &[(&PublicKey, &str)]) {
         let before = self.get(|s| &s.reloads);
         write_devices(&self.devices, devices);
+        let start = Instant::now();
+        while self.get(|s| &s.reloads) == before {
+            assert!(start.elapsed() < TIMEOUT, "the server didn't reload");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Writes authorized_devices as `text` and waits until the server
+    /// reloaded it.
+    async fn set_devices_raw(&self, text: &str) {
+        let before = self.get(|s| &s.reloads);
+        std::fs::write(&self.devices, text).unwrap();
         let start = Instant::now();
         while self.get(|s| &s.reloads) == before {
             assert!(start.elapsed() < TIMEOUT, "the server didn't reload");
@@ -301,6 +324,8 @@ struct Client {
     /// Error responses with a `null` id that came while waiting for a
     /// reply: errors about frames, such as refused input.
     frame_errors: Vec<Value>,
+    /// Notifications from the server that came while waiting for a reply.
+    notifications: Vec<Value>,
     /// The scope the hello reported (empty for a client made from a
     /// resync's replies).
     scope: String,
@@ -335,6 +360,7 @@ impl Client {
             input: None,
             next_id: 1,
             frame_errors: Vec::new(),
+            notifications: Vec::new(),
             scope,
         })
     }
@@ -356,7 +382,9 @@ impl Client {
                     if v["id"] == json!(id) {
                         return Ok(v);
                     }
-                    if v["id"].is_null() {
+                    if v.get("method").is_some() {
+                        self.notifications.push(v);
+                    } else if v["id"].is_null() {
                         self.frame_errors.push(v["error"].clone());
                     }
                 }
@@ -567,6 +595,13 @@ fn params_for(method: &str, block: &str, pane: Option<u32>) -> Value {
         "block.subscribe" => json!({"block": block}),
         "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
         "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
+        "devices.list" => json!({}),
+        "devices.add" => json!({"key": "not-a-key", "label": "x", "scope": "full"}),
+        "devices.revoke" => json!({"device": "no-such-device"}),
+        "devices.set_scope" => json!({"device": "no-such-device", "scope": "full"}),
+        // A stray param, so a scope that may rotate gets `invalid_params`
+        // instead of rotating the key the rest of the test pins.
+        "server.rotate_host_key" => json!({"not": "a param"}),
         other => panic!("no params for {other}: add it to params_for"),
     }
 }
@@ -1569,6 +1604,7 @@ async fn resync_replies(r: Resynced) -> (Client, SubscribeResult) {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notifications: Vec::new(),
         scope: String::new(),
     };
     (client, sub)
@@ -1745,6 +1781,7 @@ async fn zero_rtt_resync_is_scope_checked() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notifications: Vec::new(),
         scope: String::new(),
     };
     wait_for(|| net.get(|s| &s.handshakes) == handshakes + 1).await;
@@ -1864,6 +1901,7 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notifications: Vec::new(),
         scope: String::new(),
     };
     read_output(&c, 0, "early-input\r\nearly-input").await;
@@ -2414,6 +2452,342 @@ async fn reload_closes_revoked_and_rescoped_connections() {
     net.stop();
 }
 
+// ---- devices.* and host key rotation ----
+
+/// One call on the local socket (scope `full`), after the hello: the whole
+/// response.
+fn local_call(socket: &Path, method: &str, params: Value) -> Value {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    for (id, method, params) in [
+        (
+            0,
+            "server.hello",
+            json!({
+                "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
+                "client": {"name": "baud-test", "version": "0"}}),
+        ),
+        (1, method, params),
+    ] {
+        let mut req =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        req.push('\n');
+        stream.write_all(req.as_bytes()).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+    }
+    serde_json::from_str(&line).unwrap()
+}
+
+impl Net {
+    /// [`local_call`] on this server, off the async runtime.
+    async fn local(&self, method: &str, params: Value) -> Value {
+        let (socket, method) = (self.socket.clone(), method.to_owned());
+        tokio::task::spawn_blocking(move || local_call(&socket, &method, params))
+            .await
+            .unwrap()
+    }
+}
+
+/// No polling: only the calls themselves apply their changes.
+fn no_poll(config: &mut DaemonConfig) {
+    config.network.as_mut().unwrap().reload_interval = Duration::from_secs(3600);
+}
+
+/// `devices.revoke` closes the device's open connection before it answers,
+/// well within a second, by label or by fingerprint; other devices stay.
+/// The file keeps its comment, and the device can't come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_closes_a_device_within_a_second() {
+    let admin = key(KeyAlgorithm::Ed25519);
+    let phone = key(KeyAlgorithm::P256);
+    let tablet = key(KeyAlgorithm::Ed25519);
+    let net = Net::start_with(
+        &[
+            (admin.public_key(), "full"),
+            (phone.public_key(), "input"),
+            (tablet.public_key(), "read-only"),
+        ],
+        no_poll,
+    );
+    let mut a = Client::connect(&connector(&admin), &net.target())
+        .await
+        .unwrap();
+    let mut p = Client::connect(&connector(&phone), &net.target())
+        .await
+        .unwrap();
+    let mut t = Client::connect(&connector(&tablet), &net.target())
+        .await
+        .unwrap();
+    p.ok("session.list", json!({})).await;
+    t.ok("session.list", json!({})).await;
+
+    let list = a.ok("devices.list", json!({})).await;
+    let devices = list["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 3);
+    assert_eq!(devices[1]["label"], "device 1");
+    assert_eq!(devices[1]["scope"], "input");
+    assert_eq!(devices[1]["key"], phone.public_key().to_openssh());
+    assert_eq!(
+        devices[1]["fingerprint"],
+        phone.public_key().fingerprint().to_string()
+    );
+    assert_eq!(devices[1]["added"], "2026-12-11");
+    assert_eq!(devices[1]["connections"], 1);
+
+    let reloads = net.get(|s| &s.reloads);
+    let start = Instant::now();
+    let r = a.ok("devices.revoke", json!({"device": "device 1"})).await;
+    assert_eq!(r["closed"], 1, "closed by the call itself: {r}");
+    assert_eq!(r["device"]["label"], "device 1");
+    assert_eq!(closed_code(&p.conn).await, Some(close::REVOKED));
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert_eq!(net.get(|s| &s.reloads), reloads + 1);
+
+    let file = std::fs::read_to_string(&net.devices).unwrap();
+    assert!(file.starts_with("# test devices\n"), "{file}");
+    assert!(!file.contains(&phone.public_key().to_openssh()), "{file}");
+    assert!(
+        Client::connect(&connector(&phone), &net.target())
+            .await
+            .is_err()
+    );
+    t.ok("session.list", json!({})).await;
+
+    // By fingerprint.
+    let fp = tablet.public_key().fingerprint().to_string();
+    let r = a.ok("devices.revoke", json!({"device": fp})).await;
+    assert_eq!(r["closed"], 1);
+    assert_eq!(closed_code(&t.conn).await, Some(close::REVOKED));
+
+    // Gone now.
+    let e = a.err("devices.revoke", json!({"device": "device 1"})).await;
+    assert_eq!(e["code"], json!(ErrorCode::NotFound.code()), "{e}");
+    let list = a.ok("devices.list", json!({})).await;
+    assert_eq!(list["devices"].as_array().unwrap().len(), 1);
+    a.ok("api.list", json!({})).await;
+    net.stop();
+}
+
+/// When the only full device is lost, a shell on the server recovers: the
+/// local socket revokes it and adds a new device.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_socket_recovers_when_the_only_full_device_is_lost() {
+    let lost = key(KeyAlgorithm::Ed25519);
+    let new = key(KeyAlgorithm::P256);
+    let net = Net::start_with(&[(lost.public_key(), "full")], no_poll);
+    let mut thief = Client::connect(&connector(&lost), &net.target())
+        .await
+        .unwrap();
+    thief.ok("api.list", json!({})).await;
+
+    let fp = lost.public_key().fingerprint().to_string();
+    let r = net.local("devices.revoke", json!({"device": fp})).await;
+    assert_eq!(r["result"]["closed"], 1, "{r}");
+    assert_eq!(closed_code(&thief.conn).await, Some(close::REVOKED));
+
+    // A key pasted from a .pub file, comment and all.
+    let pasted = format!("{} me@new-phone", new.public_key().to_openssh());
+    let add = json!({"key": pasted, "label": "New phone", "scope": "full"});
+    let r = net.local("devices.add", add.clone()).await;
+    let device = &r["result"]["device"];
+    assert_eq!(device["label"], "New phone", "{r}");
+    assert_eq!(device["scope"], "full");
+    assert_eq!(device["connections"], 0);
+    let added = device["added"].as_str().unwrap();
+    assert_eq!(added.len(), 10, "{added}");
+    let mut c = Client::connect(&connector(&new), &net.target())
+        .await
+        .unwrap();
+    assert_eq!(c.scope, "full");
+    c.ok("session.create", json!({})).await;
+    let r = net.local("devices.list", json!({})).await;
+    assert_eq!(r["result"]["devices"][0]["connections"], 1, "{r}");
+
+    // What add refuses.
+    let invalid = json!(ErrorCode::InvalidParams.code());
+    let r = net.local("devices.add", add).await;
+    assert_eq!(r["error"]["code"], invalid, "the key is there already: {r}");
+    let other = key(KeyAlgorithm::Ed25519).public_key().to_openssh();
+    for bad in [
+        json!({"key": other, "label": "x", "scope": "session:nope:input"}),
+        json!({"key": other, "label": " padded ", "scope": "full"}),
+        json!({"key": "ssh-rsa AAAAB3NzaC1yc2E=", "label": "x", "scope": "full"}),
+        json!({"key": "", "label": "x", "scope": "full"}),
+    ] {
+        let r = net.local("devices.add", bad.clone()).await;
+        assert_eq!(r["error"]["code"], invalid, "{bad}: {r}");
+    }
+    let r = net.local("devices.list", json!({})).await;
+    assert_eq!(r["result"]["devices"].as_array().unwrap().len(), 1);
+    net.stop();
+}
+
+/// A label two devices share names neither: the error lists both
+/// fingerprints, and nothing is revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_label_is_ambiguous() {
+    let a = key(KeyAlgorithm::Ed25519);
+    let b = key(KeyAlgorithm::P256);
+    let net = Net::start(&[(a.public_key(), "full")]);
+    let text = format!(
+        "{} label=\"Phone\" scope=full added=2026-12-25\n\
+         {} label=\"Phone\" scope=input added=2026-12-25\n",
+        a.public_key().to_openssh(),
+        b.public_key().to_openssh()
+    );
+    net.set_devices_raw(&text).await;
+    let r = net
+        .local("devices.revoke", json!({"device": "Phone"}))
+        .await;
+    assert_eq!(
+        r["error"]["code"],
+        json!(ErrorCode::Ambiguous.code()),
+        "{r}"
+    );
+    let mut fps: Vec<&str> = r["error"]["data"]["fingerprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    fps.sort_unstable();
+    let mut want = [
+        a.public_key().fingerprint().to_string(),
+        b.public_key().fingerprint().to_string(),
+    ];
+    want.sort_unstable();
+    assert_eq!(fps, want);
+    let r = net.local("devices.list", json!({})).await;
+    assert_eq!(r["result"]["devices"].as_array().unwrap().len(), 2);
+    net.stop();
+}
+
+/// `devices.set_scope` closes the device's connection, which reconnects
+/// with the new scope; the scope it has already closes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_scope_reconnects_with_the_new_scope() {
+    let phone = key(KeyAlgorithm::Ed25519);
+    let net = Net::start_with(&[(phone.public_key(), "input")], no_poll);
+    let mut p = Client::connect(&connector(&phone), &net.target())
+        .await
+        .unwrap();
+    p.ok("api.list", json!({})).await;
+
+    let same = json!({"device": "device 0", "scope": "input"});
+    let r = net.local("devices.set_scope", same).await;
+    assert_eq!(r["result"]["closed"], 0, "{r}");
+    assert_eq!(r["result"]["device"]["connections"], 1);
+    p.ok("api.list", json!({})).await;
+
+    let start = Instant::now();
+    let narrower = json!({"device": "device 0", "scope": "read-only"});
+    let r = net.local("devices.set_scope", narrower).await;
+    assert_eq!(r["result"]["closed"], 1, "{r}");
+    assert_eq!(r["result"]["device"]["scope"], "read-only");
+    assert_eq!(closed_code(&p.conn).await, Some(close::REVOKED));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let p = Client::connect(&connector(&phone), &net.target())
+        .await
+        .unwrap();
+    assert_eq!(p.scope, "read-only");
+
+    let bad = json!({"device": "device 0", "scope": "everything"});
+    let r = net.local("devices.set_scope", bad).await;
+    assert_eq!(r["error"]["code"], json!(ErrorCode::InvalidParams.code()));
+    net.stop();
+}
+
+/// Without the network listener the server trusts no device: `devices.*`
+/// and the rotation are `method_not_found`.
+#[test]
+fn devices_need_the_listener() {
+    let dirs = Dirs::new();
+    let mut config = dirs.config();
+    config.network = None;
+    let daemon = Daemon::start(config).unwrap();
+    let socket = daemon.socket_path().to_owned();
+    let shutdown = daemon.shutdown_handle();
+    let thread = thread::spawn(move || daemon.run());
+    for method in ["devices.list", "server.rotate_host_key"] {
+        let r = local_call(&socket, method, json!({}));
+        assert_eq!(
+            r["error"]["code"],
+            json!(ErrorCode::MethodNotFound.code()),
+            "{r}"
+        );
+    }
+    shutdown.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+/// `server.rotate_host_key`: connected clients get the new key signed by
+/// the old one, check it against their pin and re-pin; their connections
+/// stay up. A client holding only the old pin can't connect any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn rotated_host_key_reaches_connected_clients() {
+    let phone = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(phone.public_key(), "full")]);
+    let mut p = Client::connect(&connector(&phone), &net.target())
+        .await
+        .unwrap();
+    p.ok("api.list", json!({})).await;
+
+    let r = net.local("server.rotate_host_key", json!({})).await;
+    let result = &r["result"];
+    assert_eq!(result["previous"], net.host.to_openssh(), "{r}");
+    assert_eq!(
+        result["previous_fingerprint"],
+        net.host.fingerprint().to_string()
+    );
+    assert_eq!(
+        result["notified"], 1,
+        "the phone; the CLI's lines connection isn't told"
+    );
+
+    let start = Instant::now();
+    while p.notifications.is_empty() {
+        assert!(start.elapsed() < TIMEOUT, "no notification");
+        p.ok("api.list", json!({})).await;
+    }
+    let n = &p.notifications[0];
+    assert_eq!(n["method"], "client.host_key_rotated");
+    let params = serde_json::from_value(n["params"].clone()).unwrap();
+    let rotation = Rotation::from_params(&params).unwrap();
+    let new = rotation
+        .verify(std::slice::from_ref(&net.host))
+        .unwrap()
+        .clone();
+    assert_eq!(new.to_openssh(), result["key"]);
+    assert_eq!(new.fingerprint().to_string(), result["fingerprint"]);
+    // Only the old pin's own signature counts.
+    assert!(rotation.verify(std::slice::from_ref(&new)).is_err());
+
+    // The open connection stays up.
+    p.ok("session.list", json!({})).await;
+
+    // The old pin alone (a fresh connector: no ticket) fails.
+    assert!(
+        Client::connect(&connector(&phone), &net.target())
+            .await
+            .is_err()
+    );
+    // Re-pinned, it connects: with both pins, then with the new one only.
+    for pins in [vec![net.host.clone(), new.clone()], vec![new.clone()]] {
+        let target = Target {
+            id: "test",
+            addr: net.addr,
+            pins: &pins,
+        };
+        let mut c = Client::connect(&connector(&phone), &target).await.unwrap();
+        c.ok("api.list", json!({})).await;
+    }
+    net.stop();
+}
+
 // ---- Starting ----
 
 /// Starts a server in a directory a server of this process used before.
@@ -2503,16 +2877,8 @@ fn host_key_persists() {
     let dirs = Dirs::new();
     let device = key(KeyAlgorithm::Ed25519);
     write_devices(&dirs.devices(), &[(device.public_key(), "full")]);
-    let first = Daemon::start(dirs.config())
-        .unwrap()
-        .host_key()
-        .unwrap()
-        .clone();
-    let second = start_again(dirs.config())
-        .unwrap()
-        .host_key()
-        .unwrap()
-        .clone();
+    let first = Daemon::start(dirs.config()).unwrap().host_key().unwrap();
+    let second = start_again(dirs.config()).unwrap().host_key().unwrap();
     assert_eq!(first, second);
     assert_eq!(first.algorithm(), KeyAlgorithm::Ed25519);
 }
