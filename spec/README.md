@@ -15,8 +15,9 @@ OSC 7577 support, and the test vectors that server and client both run against.
   it, and the format of its conformance vectors in
   [vectors/osc-7501.json](vectors/osc-7501.json).
 - [osc-7577.md](osc-7577.md): OSC 7577 (program resume) as Baud implements
-  it so far (tokens, reports and records; no resuming yet), and the format
-  of its conformance vectors in [vectors/osc-7577.json](vectors/osc-7577.json).
+  it (tokens, reports, records, the resume journal and the resume engine
+  with its trust rules), and the format of its conformance vectors in
+  [vectors/osc-7577.json](vectors/osc-7577.json).
 - [sequences.md](sequences.md): the other sequences the server acts on:
   OSC 133 prompts, OSC 9;4 progress, OSC 7 working directories (opt-in)
   and OSC 52 clipboard writes, relayed to the active client.

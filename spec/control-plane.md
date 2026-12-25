@@ -135,9 +135,12 @@ block (input, capture, title).
   `sessions`): closing a window's last block closes the window, and a
   session's last window the session.
 - **Restarts.** Sessions, windows, layouts and labels survive a server
-  restart; programs don't. A restored block lists as `"running": false`
-  until resume (#69) brings programs back. Splitting it, or making a new
-  window, starts programs as usual.
+  restart; programs don't. With program resume on (the default), the
+  server starts a program in each restored block before it serves anyone:
+  the program a resume record names, if it passes the trust rules, else
+  the default command (see [osc-7577.md](osc-7577.md#resume-engine)).
+  With resume off, a restored block lists as `"running": false`.
+  Splitting it, or making a new window, starts programs as usual.
 
 - **TODO**: `session.select_window`, focus, labels, moves and swaps.
 - **TODO**: whether a block whose program exited may stay open (like

@@ -28,6 +28,8 @@ crc32fast = "1.5.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 uuid = { version = "1.29.3", features = ["v7"] }
+# resume.toml, the program resume trust rules: parsed into plain data.
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 
 # libc: signal dispositions and getpwuid_r for the PTY layer, and getpeereid
 # for the local listener's peer check on macOS and the BSDs.

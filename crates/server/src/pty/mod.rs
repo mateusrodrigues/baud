@@ -95,6 +95,8 @@ impl Default for PtySize {
 pub struct PtyCommand {
     /// `None` runs the user's login shell.
     program: Option<OsString>,
+    /// `argv[0]` when it isn't the program as given.
+    arg0: Option<OsString>,
     args: Vec<OsString>,
     env: Vec<EnvOp>,
     cwd: Option<PathBuf>,
@@ -137,6 +139,7 @@ impl PtyCommand {
     fn with_program(program: Option<OsString>) -> Self {
         Self {
             program,
+            arg0: None,
             args: Vec::new(),
             env: Vec::new(),
             cwd: None,
@@ -147,6 +150,15 @@ impl PtyCommand {
     /// True if this runs the login shell rather than a given program.
     pub fn is_login_shell(&self) -> bool {
         self.program.is_none()
+    }
+
+    /// Sets `argv[0]`, which is the program as given by default. A leading
+    /// `-` makes a shell a login shell. Ignored for
+    /// [`login_shell`](Self::login_shell), whose `argv[0]` is always `-`
+    /// plus its name.
+    pub fn arg0(&mut self, arg0: impl AsRef<OsStr>) -> &mut Self {
+        self.arg0 = Some(arg0.as_ref().to_owned());
+        self
     }
 
     /// Appends an argument.
@@ -207,6 +219,20 @@ impl PtyCommand {
     }
 }
 
+/// The shell [`PtyCommand::login_shell`] runs when the server's own
+/// environment is left as it is: `$SHELL` if it is executable, else the
+/// passwd entry's shell, else `/bin/sh`.
+pub fn user_shell() -> PathBuf {
+    spawn::user_shell()
+}
+
+/// The directory a [`PtyCommand`] without a working directory starts in
+/// when the server's own environment is left as it is: `$HOME`, else the
+/// passwd entry's home directory.
+pub fn user_home() -> Option<PathBuf> {
+    spawn::user_home()
+}
+
 /// A program running in a PTY: the control half of what [`Pty::spawn`]
 /// returns. The other half, [`PtyOutput`], receives its output.
 ///
@@ -240,8 +266,8 @@ impl Pty {
     /// thread can't be created. On failure nothing is left running.
     pub fn spawn(cmd: &PtyCommand) -> io::Result<(Pty, PtyOutput)> {
         // Policy hangs off this call, not inside it. The program-resume
-        // engine (OSC 7577) will rebuild a saved command and call `spawn`
-        // with it; its trust checks, including "never resume a session as
+        // engine (OSC 7577) builds a saved command and calls `spawn` with
+        // it; its trust checks, including "never resume a session as
         // root", run in the resume engine just before that call. Keep this
         // function policy-free so every spawn path shares one mechanism.
         if cmd.is_login_shell() && !cmd.args.is_empty() {

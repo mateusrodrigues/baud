@@ -25,6 +25,8 @@ fn bad_arguments_create_nothing() {
         &["--quic-listen", "localhost:19200"],
         &["--authorized-devices", "/devices"],
         &["--quic", "--authorized-devices", "relative"],
+        &["--resume-rules", "relative"],
+        &["--resume-rules", "/resume.toml", "--no-resume"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)
