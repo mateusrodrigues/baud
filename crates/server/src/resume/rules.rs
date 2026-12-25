@@ -42,9 +42,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -212,7 +212,13 @@ impl fmt::Display for FileError {
 /// Opens and checks the file, then reads it; `None` if it doesn't exist.
 /// The checks run on the open file, so the file read is the one checked.
 fn read_checked(path: &Path, uid: u32) -> Result<Option<String>, FileError> {
-    let file = match File::open(path) {
+    // Non-blocking, so a FIFO in its place can't hang the open; it is
+    // refused as not a regular file.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(FileError::Io(e)),
@@ -547,6 +553,17 @@ mod tests {
             let path = d.write(0o600, "");
             let rules = TrustRules::load(&path, home(), uid().wrapping_add(1));
             assert!(rules.failure().unwrap().contains("owned by uid"));
+        }
+
+        #[test]
+        fn a_fifo_fails_without_hanging() {
+            let d = Dir::new("fifo");
+            let path = d.0.join(RULES_FILE);
+            let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let rules = TrustRules::load(&path, home(), uid());
+            assert!(rules.failure().unwrap().contains("not a regular file"));
         }
 
         #[test]

@@ -246,9 +246,13 @@ fn shell_from(env: &BTreeMap<OsString, OsString>, passwd: Option<&Passwd>) -> Os
 /// The home directory: `HOME` from `env`, else the passwd entry's.
 fn home_from(env: &BTreeMap<OsString, OsString>, passwd: Option<&Passwd>) -> Option<PathBuf> {
     env.get(OsStr::new("HOME"))
-        .cloned()
-        .or_else(|| passwd.map(|p| p.home.clone()))
         .filter(|home| !home.is_empty())
+        .cloned()
+        .or_else(|| {
+            passwd
+                .map(|p| p.home.clone())
+                .filter(|home| !home.is_empty())
+        })
         .map(PathBuf::from)
 }
 
@@ -339,6 +343,18 @@ mod tests {
         let ops = [EnvOp::Set("OSC7577_TOKEN".into(), "fresh".into())];
         let env = child_env(server.into_iter(), &ops);
         assert_eq!(env.get(OsStr::new("OSC7577_TOKEN")), Some(&"fresh".into()));
+    }
+
+    #[test]
+    fn an_empty_home_falls_back_to_the_passwd_entry() {
+        let passwd = Passwd {
+            home: "/home/p".into(),
+            shell: "/bin/sh".into(),
+        };
+        let env = |home: &str| child_env(pairs(&[("HOME", home)]).into_iter(), &[]);
+        assert_eq!(home_from(&env(""), Some(&passwd)), Some("/home/p".into()));
+        assert_eq!(home_from(&env("/h"), Some(&passwd)), Some("/h".into()));
+        assert_eq!(home_from(&env(""), None), None);
     }
 
     #[test]

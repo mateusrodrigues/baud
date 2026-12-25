@@ -108,7 +108,7 @@ pub struct Plan {
     pub program: PathBuf,
     /// The record's `argv` without dropped flags; `argv[0]` as reported.
     pub argv: Vec<String>,
-    /// The working directory, as recorded.
+    /// The working directory, as checked: absolute, links resolved.
     pub cwd: PathBuf,
     /// Whether the owner was the PTY's first process: then the program is
     /// too; otherwise it runs as the shell's job.
@@ -216,15 +216,19 @@ pub fn decide(
     Ok(Plan {
         program,
         argv,
-        cwd: cwd.to_owned(),
+        // The folder as checked, links resolved: a link on the way can't
+        // be pointed elsewhere between the check and the start.
+        cwd: real,
         first_on_pty: record.first_on_pty,
     })
 }
 
 /// The flag an argument is, if it is one: everything up to a `=` for a
-/// `--name=value`, else the whole argument.
+/// `--name=value`, else the whole argument. Arguments that start with `+`
+/// count too: some programs run them as commands (`nvim +cmd`, `less
+/// +cmd`), so one must be listed like any flag.
 fn flag(arg: &str) -> Option<&str> {
-    if !arg.starts_with('-') {
+    if !arg.starts_with(['-', '+']) {
         return None;
     }
     match arg.split_once('=') {
@@ -384,20 +388,56 @@ impl Os {
         (meta.uid() == 0 || meta.uid() == self.uid) && meta.permissions().mode() & 0o022 == 0
     }
 
-    /// The folders a file sits in, from its parent up to `/`: each is
+    /// Resolves `path` (absolute) one component at a time, without
+    /// following anything unchecked: each folder on the way is
     /// [`safe`](Self::safe), or a sticky folder of root's such as `/tmp`,
-    /// where no one else can rename or remove what belongs to the user
-    /// (and the next folder down is checked too).
-    fn folders_safe(&self, path: &Path) -> bool {
-        path.ancestors()
-            .skip(1)
-            .filter(|p| !p.as_os_str().is_empty())
-            .all(|p| {
-                fs::metadata(p).is_ok_and(|m| {
-                    let sticky = m.uid() == 0 && m.permissions().mode() & 0o1000 != 0;
-                    m.is_dir() && (sticky || self.safe(&m))
-                })
-            })
+    /// where no one else can rename or remove what is the user's; each
+    /// symbolic link belongs to root or the user (another user's link in a
+    /// sticky folder could be pointed elsewhere), and its target is walked
+    /// the same way; the file at the end is a safe regular file.
+    fn walk(&self, path: &Path, hops: &mut u32) -> Result<(), Reason> {
+        use std::path::Component;
+
+        let parts: Vec<Component<'_>> = path.components().collect();
+        let mut at = PathBuf::from("/");
+        for (i, part) in parts.iter().enumerate() {
+            let name = match part {
+                Component::Normal(name) => name,
+                Component::ParentDir => {
+                    // `at` holds no links, so going up is going up.
+                    at.pop();
+                    continue;
+                }
+                _ => continue,
+            };
+            let next = at.join(name);
+            let meta = fs::symlink_metadata(&next).map_err(|_| Reason::ProgramNotFound)?;
+            if meta.file_type().is_symlink() {
+                *hops += 1;
+                if *hops > 40 || !(meta.uid() == 0 || meta.uid() == self.uid) {
+                    return Err(Reason::ProgramUnsafe);
+                }
+                let target = fs::read_link(&next).map_err(|_| Reason::ProgramNotFound)?;
+                let mut rest = at.join(target);
+                rest.extend(&parts[i + 1..]);
+                return self.walk(&rest, hops);
+            }
+            let sticky = meta.uid() == 0 && meta.permissions().mode() & 0o1000 != 0;
+            let ok = if meta.is_dir() {
+                sticky || self.safe(&meta)
+            } else {
+                meta.is_file() && self.safe(&meta)
+            };
+            if !ok {
+                return Err(Reason::ProgramUnsafe);
+            }
+            at = next;
+        }
+        // It must end at a file, not a folder.
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.is_file() => Ok(()),
+            _ => Err(Reason::ProgramNotFound),
+        }
     }
 }
 
@@ -440,13 +480,14 @@ impl System for Os {
     }
 
     fn check_program(&self, path: &Path) -> Result<(), Reason> {
-        let real = fs::canonicalize(path).map_err(|_| Reason::ProgramNotFound)?;
-        let meta = fs::metadata(&real).map_err(|_| Reason::ProgramNotFound)?;
-        if self.safe(&meta) && self.folders_safe(path) && self.folders_safe(&real) {
-            Ok(())
-        } else {
-            Err(Reason::ProgramUnsafe)
+        if !path.is_absolute() {
+            return Err(Reason::ProgramNotFound);
         }
+        let root = fs::symlink_metadata("/").map_err(|_| Reason::ProgramUnsafe)?;
+        if !self.safe(&root) {
+            return Err(Reason::ProgramUnsafe);
+        }
+        self.walk(path, &mut 0)
     }
 
     fn check_cwd(&self, path: &Path) -> Result<PathBuf, Reason> {
@@ -630,6 +671,13 @@ mod tests {
             (&["nvim", "--", "-S"], "/home/u", FlagNotListed),
             (&["nvim", "-"], "/home/u", FlagNotListed),
             (&["lazygit", "--debug"], "/home/u", FlagNotListed),
+            // nvim runs `+cmd` as a command.
+            (&["nvim", "+!id"], "/home/u", FlagNotListed),
+            (
+                &["nvim", "-S", "s.vim", "+lua os.exit()"],
+                "/home/u",
+                FlagNotListed,
+            ),
         ] {
             assert_eq!(run(argv, cwd), Err(reason), "{argv:?} in {cwd}");
         }
@@ -849,6 +897,29 @@ mod tests {
             fs::set_permissions(&prog, fs::Permissions::from_mode(0o700)).unwrap();
             if os().uid != 0 {
                 assert_eq!(other.check_program(&prog), Err(Reason::ProgramUnsafe));
+            }
+            // Links of the user's own are followed and their targets
+            // checked; a folder is not a program.
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&sh, &link).unwrap();
+            assert_eq!(os().check_program(&link), Ok(()));
+            let dirlink = dir.join("dirlink");
+            std::os::unix::fs::symlink(sh.parent().unwrap(), &dirlink).unwrap();
+            let via = dirlink.join(sh.file_name().unwrap());
+            assert_eq!(os().check_program(&via), Ok(()));
+            let up = dir.join("..").join(dir.file_name().unwrap()).join("prog");
+            assert_eq!(os().check_program(&up), Ok(()));
+            assert_eq!(os().check_program(&dir), Err(Reason::ProgramNotFound));
+            let looped = dir.join("loop");
+            std::os::unix::fs::symlink(&looped, &looped).unwrap();
+            assert_eq!(os().check_program(&looped), Err(Reason::ProgramUnsafe));
+            // Another user's link could be pointed elsewhere at any time.
+            if os().uid == 0 {
+                for l in [&link, &dirlink] {
+                    std::os::unix::fs::lchown(l, Some(12345), None).unwrap();
+                }
+                assert_eq!(os().check_program(&link), Err(Reason::ProgramUnsafe));
+                assert_eq!(os().check_program(&via), Err(Reason::ProgramUnsafe));
             }
             assert_eq!(os().check_cwd(&dir), Ok(fs::canonicalize(&dir).unwrap()));
             assert_eq!(os().check_cwd(&prog), Err(Reason::CwdGone));

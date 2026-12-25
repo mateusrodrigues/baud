@@ -129,10 +129,11 @@ impl Engine {
                 plan,
             },
             Err(reason) => Outcome::Fresh {
+                // As checked, links resolved.
                 cwd: chosen
                     .cwd
                     .as_deref()
-                    .and_then(|c| self.sys.check_cwd(c).ok().map(|_| c.to_owned())),
+                    .and_then(|c| self.sys.check_cwd(c).ok()),
                 reason: Some(reason),
             },
         }

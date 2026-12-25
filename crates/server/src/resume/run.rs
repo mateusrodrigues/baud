@@ -10,10 +10,16 @@
 //! as positional parameters:
 //!
 //! - owner was the PTY's first process:
-//!   `cd -- "$1" && shift && exec "$@"; exec "$0"`, so the program becomes
-//!   the PTY's first process again;
-//! - otherwise: `cd -- "$1" && shift && command "$@"; exec "$0"`, so the
-//!   program runs as the shell's job and an interactive shell follows it.
+//!   `command cd -- "$1" && shift && exec "$@"; exec "$0"`, so the program
+//!   becomes the PTY's first process again;
+//! - otherwise: `trap : INT; command cd -- "$1" && shift && command "$@";
+//!   trap - INT; exec "$0"`, so the program runs as the shell's job and an
+//!   interactive shell follows it. The shell has no job control, so Ctrl-C
+//!   reaches it too: the trap keeps it alive to start that shell, and the
+//!   program still gets Ctrl-C as it normally would (a caught signal is
+//!   reset when a program starts).
+//!
+//! `command cd` passes over a `cd` function from the startup files.
 //!
 //! `$0` is the shell itself: if the folder is gone by then, the pane gets
 //! an interactive shell instead.
@@ -32,9 +38,10 @@ use super::gates::Plan;
 use crate::pty::PtyCommand;
 
 /// The script a POSIX login shell runs when the program replaces it.
-const EXEC: &str = r#"cd -- "$1" && shift && exec "$@"; exec "$0""#;
+const EXEC: &str = r#"command cd -- "$1" && shift && exec "$@"; exec "$0""#;
 /// The script a POSIX login shell runs when the program is its job.
-const JOB: &str = r#"cd -- "$1" && shift && command "$@"; exec "$0""#;
+const JOB: &str =
+    r#"trap : INT; command cd -- "$1" && shift && command "$@"; trap - INT; exec "$0""#;
 
 /// Shells that take [`EXEC`] and [`JOB`] as they are.
 const POSIX: &[&str] = &[
@@ -110,7 +117,11 @@ mod tests {
             assert!(shown.contains(part), "{part} in {shown}");
         }
         let job = format!("{:?}", command(&plan(false), Path::new("/bin/sh")));
-        assert!(job.contains("command \\\"$@\\\"; exec \\\"$0\\\""), "{job}");
+        assert!(job.contains("trap : INT;"), "{job}");
+        assert!(
+            job.contains("command \\\"$@\\\"; trap - INT; exec \\\"$0\\\""),
+            "{job}"
+        );
     }
 
     /// The scripts run the program by its path with its arguments as they
@@ -166,6 +177,51 @@ mod tests {
                 "{script}"
             );
             assert!(!dir.join("pwned").exists() && !Path::new("/pwned").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ctrl-C reaches the whole foreground group: a program it kills
+    /// still leaves the job script alive to start the interactive shell.
+    #[test]
+    fn ctrl_c_in_a_job_still_ends_in_a_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        use crate::resume::gates::{Os, System};
+
+        let dir = std::env::temp_dir().join(format!("baud-run-int-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        // Like Ctrl-C: SIGINT to the whole process group.
+        let prog = script("prog", "kill -INT 0; sleep 1");
+        let after = script("after", "touch shell-started");
+        for shell in ["sh", "bash", "dash"] {
+            let Ok(shell) = Os::current().find(shell) else {
+                continue;
+            };
+            let _ = std::fs::remove_file(dir.join("shell-started"));
+            let status = Command::new(&shell)
+                .arg("-c")
+                .arg(JOB)
+                .arg(&after)
+                .arg(&dir)
+                .arg(&prog)
+                .process_group(0)
+                .status()
+                .unwrap();
+            assert!(
+                dir.join("shell-started").exists(),
+                "{}: {status:?}",
+                shell.display()
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

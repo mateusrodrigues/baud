@@ -169,6 +169,10 @@ pub struct Journal {
     dir: PathBuf,
     file: File,
     len: u64,
+    /// A failed append couldn't be cut back off, so a torn entry may sit at
+    /// `len`: anything appended after it would be lost on the next load.
+    /// Appends fail until a [`rewrite`](Self::rewrite) succeeds.
+    poisoned: bool,
 }
 
 impl Journal {
@@ -240,6 +244,7 @@ impl Journal {
             dir: dir.to_owned(),
             file,
             len: good as u64,
+            poisoned: false,
         };
         if bytes.is_empty() {
             journal.file.write_all(MAGIC)?;
@@ -276,6 +281,7 @@ impl Journal {
             dir: dir.to_owned(),
             file: replace(dir, MAGIC)?,
             len: MAGIC.len() as u64,
+            poisoned: false,
         };
         journal.file.seek(SeekFrom::End(0))?;
         Ok(journal)
@@ -286,6 +292,11 @@ impl Journal {
         if entries.is_empty() {
             return Ok(());
         }
+        if self.poisoned {
+            return Err(io::Error::other(
+                "an earlier append left a torn entry; waiting for a rewrite",
+            ));
+        }
         let mut out = Vec::new();
         for e in entries {
             out.extend(frame(e));
@@ -295,8 +306,11 @@ impl Journal {
             .write_all(&out)
             .and_then(|()| self.file.sync_data())
         {
-            // Don't leave half an entry for the next append to follow.
-            let _ = self.file.set_len(self.len);
+            // Don't leave half an entry for the next append to follow; if
+            // that fails too, append nothing more until a rewrite.
+            if self.file.set_len(self.len).is_err() {
+                self.poisoned = true;
+            }
             return Err(e);
         }
         self.len += out.len() as u64;
@@ -321,6 +335,7 @@ impl Journal {
         file.seek(SeekFrom::End(0))?;
         self.file = file;
         self.len = bytes.len() as u64;
+        self.poisoned = false;
         Ok(())
     }
 }
@@ -579,6 +594,20 @@ mod tests {
         let loaded = reopen(&d);
         assert_eq!(loaded.records[&a].len(), 1);
         assert!(loaded.warnings[0].contains("another user"));
+    }
+
+    #[test]
+    fn a_poisoned_journal_appends_nothing_until_rewritten() {
+        let d = Dir::new("poisoned");
+        let a = BlockId::new();
+        let r = record(10, &["nvim"]);
+        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        j.poisoned = true;
+        assert!(j.append(&[Entry::set(a, &r)]).is_err());
+        j.rewrite([]).unwrap();
+        j.append(&[Entry::set(a, &r)]).unwrap();
+        drop(j);
+        assert_eq!(reopen(&d).records[&a].len(), 1);
     }
 
     #[test]
