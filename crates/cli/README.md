@@ -5,8 +5,24 @@ people and for scripts and agents.
 
 Every verb connects to the server's Unix socket,
 `<runtime dir>/baud/<name>.sock`, checks that the server runs as the same
-user, does the `server.hello` handshake and makes one control plane call
+user, does the `server.hello` handshake and makes its control plane calls
 (see `spec/control-plane.md`).
+
+For scripts and agents:
+
+```sh
+baud run --label tests -- make test           # a new session running it; prints its IDs
+baud run --block <block> --split below -- make test   # or split a block (left, right, up/above, down/below)
+baud run --session work -- htop               # or add a window to a session
+baud run --wait -- make test                  # wait for it, and exit with its status
+
+baud wait <block>                             # wait for a block's program; exit with its status
+baud capture <block>                          # its screen as text
+baud capture <block> --scrollback all         # with the scrollback above it (or a number of lines)
+baud send <block> 'git status' --enter        # type into it; - reads the text from stdin
+baud events                                   # every event, one line each, until Ctrl-C
+baud events --session work --kind block_closed -n 1   # one session's, of one kind, then stop
+```
 
 ```sh
 baud api list                               # every method the server offers
@@ -47,7 +63,23 @@ Options for every verb:
 | 2 | bad usage | arguments the CLI rejects, `api call` params that aren't a JSON object, `invalid_params`, `method_not_found` |
 | 3 | target not found or ambiguous | `not_found`, `ambiguous` |
 | 4 | server unreachable | no runtime directory, nothing listening on the socket, a server running as another user, or a failed handshake |
-| 130 | interrupted | SIGINT (no verb blocks long enough to catch it yet; the shell reports 130) |
+| 130 | interrupted | SIGINT, while `wait`, `events` or `run --wait` waits (the default action ends the CLI; the shell reports 130) |
+
+`wait` and `run --wait` exit with the program's status when it exits: its
+exit code, or 128 plus the signal that ended it, as a shell reports it.
+Those overlap the codes above, so a script that must tell a failed `wait`
+from a program that exited 3 uses `--json`: the program's status comes as
+`{"block": ..., "code": 3}` on stdout (or `"signal"`), a failure of the CLI
+as an error on stderr. A block closed by a call before its program exits
+is a failure (1), and so is a block with no running program (restored
+after a restart without its program).
+
+`events --json` prints one line per event, `{"seq": 12, "event": {...}}`
+(the `seq` and `event` of the `events.event` notification), and
+`{"missed": 40}` when it fell behind and lost events. Without `--json`
+each event is `seq kind field=value ...`. `run --json` prints what it made,
+with `"exit"` added under `--wait`; `wait --json` prints the block and its
+program's `code` or `signal`; `send` prints nothing without `--json`.
 
 With `--json`, a failure prints nothing on stdout and one line on stderr:
 
@@ -59,11 +91,17 @@ With `--json`, a failure prints nothing on stdout and one line on stderr:
 and any `data`), or `usage`, `unreachable` or `failed` for errors found on
 this side.
 
+`wait`, `events` and `run --wait` ask for frames in the handshake, since
+the server streams events only on a frames connection; the other verbs
+keep to one JSON message per line.
+
 ## Not yet
 
-`run`, `wait`, `capture`, `send` and `events` need the data plane, attach
-and an event subscription method on the server (#25, #26); they come with
-those (#36).
+- The server doesn't tell a pane's programs which block they run in, so
+  `run --split` needs `--block`: there is no "here" default yet.
+- `wait` can only see a program exit while its block is open: a block
+  closes when its program exits, so waiting on one that already exited is
+  `not_found` (3).
 
 ## Tests
 

@@ -22,9 +22,14 @@
 //!   control frames to send, and per pane handle the snapshot and output
 //!   still to send and the frames sent but not yet acked. The connection's
 //!   writer thread takes frames from it ([`Outbox::next`]): control frames
-//!   first, then one frame per pane in turn (a snapshot is cut into frames
-//!   of at most [`MAX_OUTPUT_FRAME`] bytes too), so a flooding pane doesn't
-//!   starve the others.
+//!   first, then event notifications, then one frame per pane in turn (a
+//!   snapshot is cut into frames of at most [`MAX_OUTPUT_FRAME`] bytes too),
+//!   so a flooding pane doesn't starve the others.
+//! - Event notifications (`events.subscribe`) wait in their own queue, at
+//!   most [`EVENT_FRAMES`] of them ([`Outbox::push_event`]): the thread that
+//!   forwards a subscription's events waits for room, so a client that
+//!   doesn't read makes its subscription lag on the event bus instead of
+//!   growing this queue.
 //! - Acks come back through the connection thread ([`Outbox::ack`]), which
 //!   times them against when each frame was taken for writing.
 //!
@@ -60,7 +65,7 @@
 //! Lock order: a tap's lock, then an outbox's. Nothing takes them the other
 //! way round. A [`Snapshotter`] is called with neither held.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -78,6 +83,10 @@ pub(super) const RETAINED_OUTPUT: usize = 64 * 1024;
 /// The most output one frame carries. Keeps a frame of one pane from holding
 /// up another pane's for long on a single-stream transport.
 pub(super) const MAX_OUTPUT_FRAME: usize = 64 * 1024;
+
+/// The most event notifications an outbox queues; past that, the thread
+/// forwarding a subscription's events waits ([`Outbox::push_event`]).
+pub(super) const EVENT_FRAMES: usize = 64;
 
 /// A pane's send window on a new subscription, in wire bytes (headers
 /// included).
@@ -472,6 +481,8 @@ impl DataStats {
 pub(super) struct Outbox {
     state: Mutex<OutState>,
     ready: Condvar,
+    /// Wakes threads waiting for room in the event queue.
+    room: Condvar,
     /// This outbox, for the [`SnapshotRequest`]s it hands out.
     me: Weak<Outbox>,
     stats: Arc<DataStats>,
@@ -526,6 +537,11 @@ struct OutState {
     /// frame: it goes after the queued control frames, and a newer write
     /// replaces it.
     clipboard: Option<Vec<u8>>,
+    /// Event notifications, as encoded control frames, each with the
+    /// subscription it is for; at most [`EVENT_FRAMES`].
+    events: VecDeque<(u32, Vec<u8>)>,
+    /// The event subscriptions whose notifications may be queued.
+    event_subs: BTreeSet<u32>,
     panes: BTreeMap<PaneHandle, PaneOut>,
     /// Where the turn-taking between panes continues: the first handle not
     /// below this one.
@@ -842,6 +858,7 @@ impl Outbox {
         Arc::new_cyclic(|me| Self {
             state: Mutex::default(),
             ready: Condvar::new(),
+            room: Condvar::new(),
             me: me.clone(),
             stats,
         })
@@ -893,6 +910,52 @@ impl Outbox {
         drop(state);
         self.ready.notify_one();
         true
+    }
+
+    /// Lets notifications for event subscription `sub` be queued.
+    pub(super) fn add_event_sub(&self, sub: u32) {
+        self.lock().event_subs.insert(sub);
+    }
+
+    /// Ends event subscription `sub`: drops its queued notifications and
+    /// refuses more, so none goes out after this returns. Returns whether
+    /// it was there.
+    pub(super) fn remove_event_sub(&self, sub: u32) -> bool {
+        let mut state = self.lock();
+        let had = state.event_subs.remove(&sub);
+        state.events.retain(|(s, _)| *s != sub);
+        drop(state);
+        self.room.notify_all();
+        had
+    }
+
+    /// Whether notifications for event subscription `sub` may still be
+    /// queued: it wasn't removed and the outbox isn't closing.
+    pub(super) fn has_event_sub(&self, sub: u32) -> bool {
+        let state = self.lock();
+        !state.closed && !state.draining && state.event_subs.contains(&sub)
+    }
+
+    /// Queues an encoded event notification for subscription `sub`, waiting
+    /// while the event queue is full. Returns false, queueing nothing, once
+    /// the subscription is removed or the outbox is closing.
+    pub(super) fn push_event(&self, sub: u32, frame: Vec<u8>) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.closed || state.draining || !state.event_subs.contains(&sub) {
+                return false;
+            }
+            if state.events.len() < EVENT_FRAMES {
+                state.events.push_back((sub, frame));
+                drop(state);
+                self.ready.notify_one();
+                return true;
+            }
+            state = self
+                .room
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Makes room for `pane`'s output, held back until
@@ -1089,6 +1152,11 @@ impl Outbox {
             if state.draining {
                 return None;
             }
+            if let Some((_, frame)) = state.events.pop_front() {
+                drop(state);
+                self.room.notify_one();
+                return Some(frame);
+            }
             if let Some(frame) = state.clipboard.take() {
                 return Some(frame);
             }
@@ -1192,6 +1260,7 @@ impl Outbox {
     pub(super) fn close(&self) {
         self.lock().closed = true;
         self.ready.notify_all();
+        self.room.notify_all();
     }
 
     /// Stops the writer once it has sent the queued control frames (an error
@@ -1199,6 +1268,7 @@ impl Outbox {
     pub(super) fn drain(&self) {
         self.lock().draining = true;
         self.ready.notify_all();
+        self.room.notify_all();
     }
 
     /// Runs `f` on `pane`'s flow state and backlog stats, if it has a
@@ -1418,7 +1488,8 @@ mod tests {
     fn try_next_at(outbox: &Outbox, now: Instant) -> Option<Frame> {
         let mut state = outbox.lock();
         let control = state.control.pop_front();
-        let bytes = match control.or_else(|| state.clipboard.take()) {
+        let event = || state.events.pop_front().map(|(_, f)| f);
+        let bytes = match control.or_else(event).or_else(|| state.clipboard.take()) {
             Some(c) => c,
             None => {
                 let mut asks = Vec::new();
@@ -1667,6 +1738,54 @@ mod tests {
         assert_eq!(try_next(&outbox), None);
         outbox.close();
         assert!(!outbox.set_clipboard(control("\"late\"")));
+    }
+
+    #[test]
+    fn events_follow_control_wait_for_room_and_stop_when_removed() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        tap.output(vec![1; 3]);
+        let control = |s: &str| Frame::Control(s.into()).to_bytes().unwrap();
+        // Not added yet: refused.
+        assert!(!outbox.push_event(1, control("\"early\"")));
+        outbox.add_event_sub(1);
+        outbox.add_event_sub(2);
+        assert!(outbox.has_event_sub(1));
+        assert!(outbox.push_event(1, control("\"e1\"")));
+        assert!(outbox.push_event(2, control("\"e2\"")));
+        assert!(outbox.push_control(control("{}")));
+        assert_eq!(try_next(&outbox), Some(Frame::Control("{}".into())));
+        assert_eq!(try_next(&outbox), Some(Frame::Control("\"e1\"".into())));
+        // Removing a subscription drops what it had queued.
+        assert!(outbox.remove_event_sub(2));
+        assert!(!outbox.remove_event_sub(2));
+        assert!(!outbox.has_event_sub(2));
+        assert!(!outbox.push_event(2, control("\"late\"")));
+        assert_eq!(try_next(&outbox), Some(output(1, 0, &[1; 3])));
+        assert_eq!(try_next(&outbox), None);
+
+        // A full queue holds the pusher until the writer takes one.
+        for _ in 0..EVENT_FRAMES {
+            assert!(outbox.push_event(1, control("\"x\"")));
+        }
+        let pusher = {
+            let outbox = Arc::clone(&outbox);
+            std::thread::spawn(move || outbox.push_event(1, control("\"last\"")))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!pusher.is_finished());
+        assert!(outbox.next().is_some());
+        assert!(pusher.join().unwrap());
+        // Closing wakes a waiting pusher, which gives up.
+        let pusher = {
+            let outbox = Arc::clone(&outbox);
+            std::thread::spawn(move || outbox.push_event(1, control("\"never\"")))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        outbox.close();
+        assert!(!pusher.join().unwrap());
+        assert!(!outbox.has_event_sub(1));
     }
 
     #[test]

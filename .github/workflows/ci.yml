@@ -59,8 +59,9 @@ jobs:
         # jobs (which also build baud-server's ghostty feature) match
         # crates/server/, crates/proto/, crates/osc/, crates/auth/ and
         # crates/transport/.
-        # baud-cli depends on baud-proto, and its tests on baud-server, all
-        # inside `server`'s pattern. baud-netsim's server_gate example runs
+        # baud-cli depends on baud-proto and baud-client-core (and so
+        # baud-osc), and its tests on baud-server, so `server` matches
+        # crates/client-core/ too. baud-netsim's server_gate example runs
         # baud-server (and so everything it depends on) and, with --quic,
         # clients on baud-transport and baud-auth, so `netsim` matches those
         # too. When a crate gains a
@@ -77,7 +78,7 @@ jobs:
         run: |
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
-            [server]="crates/(server|proto|osc|auth|transport|cli|vt)/|spec/"
+            [server]="crates/(server|proto|osc|auth|transport|cli|client-core|vt)/|spec/"
             [core]="crates/(client-core|ffi|vt|proto|osc)/"
             [netsim]="crates/(netsim|server|proto|osc|auth|transport|vt)/"
             [vt]="crates/(vt|server|proto|osc|auth|transport)/"

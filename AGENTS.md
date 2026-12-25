@@ -53,7 +53,8 @@ Push relay and distro packaging live in separate repos.
   main loop that runs them as one daemon and serves the control plane and
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
-  through it), the QUIC network listener (off unless enabled; its
+  through it, and `daemon::feed` forwards each event subscription to its
+  connection), the QUIC network listener (off unless enabled; its
   config, the authorized_devices table it reloads, the host key, each
   connection's `Authority` and the scope checker (`network::scopes`: what
   each scope grants every method's declared access; a local socket
@@ -81,9 +82,10 @@ Push relay and distro packaging live in separate repos.
   clock-injected, on `baud-osc`'s record types.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the first `session.*` methods and the `block.*` attach methods, each
-  declaring the access it needs, `Method::ACCESS`), the notifications the
-  server sends (`client.set_clipboard`), versions,
+  the first `session.*` methods, the `block.*` methods to attach, capture
+  and type, and `events.*` subscriptions, each declaring the access it
+  needs, `Method::ACCESS`), the notifications the server sends
+  (`client.set_clipboard`, `events.event`, `events.lagged`), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
   local socket's path and the per-machine state directory (`local`: the
   `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
@@ -117,8 +119,9 @@ Push relay and distro packaging live in separate repos.
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
-  control plane: `api list|describe|call` and the `session` verbs, with
-  `--json` and the exit status contract (see its README). Its tests run
+  control plane: `run`, `wait`, `capture`, `send`, `events`,
+  `api list|describe|call` and the `session` verbs, with `--json` and the
+  exit status contract (see its README). Its tests run
   the binary against a daemon started in the test process.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed), for UDP and
