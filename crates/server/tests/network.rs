@@ -608,6 +608,7 @@ async fn every_method_every_scope() {
             .unwrap();
         assert_eq!(c.scope, *scope_text, "the hello reports the scope");
         let mut pane = None;
+        let mut first = None;
         for m in baud_proto::methods::all() {
             let params = params_for(m.name, &granted.block, pane);
             let r = c.call(m.name, params).await.unwrap();
@@ -620,15 +621,18 @@ async fn every_method_every_scope() {
             }
             if m.name == "block.subscribe" {
                 pane = Some(r["result"]["pane"].as_u64().unwrap() as u32);
+                // The server opens a pane's stream on its first frame, which
+                // an unsubscribe sent first could beat: accept it now.
+                first = Some(Incoming::new(
+                    timeout(TIMEOUT, c.conn.accept_uni())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                ));
             }
         }
         // The first subscription's stream, which the unsubscribe finished.
-        let mut first = Incoming::new(
-            timeout(TIMEOUT, c.conn.accept_uni())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        let mut first = first.expect("subscribed first");
         while first.frame().await.unwrap().is_some() {}
         // Unsubscribed by now; subscribe again and type.
         let sub: SubscribeResult = serde_json::from_value(
