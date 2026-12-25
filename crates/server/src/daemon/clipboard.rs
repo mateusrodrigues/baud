@@ -74,7 +74,7 @@ pub(super) fn may_receive(authority: &Authority) -> bool {
 pub(super) fn active(recipients: &HashMap<ClientId, Recipient>) -> Option<&Recipient> {
     recipients
         .values()
-        .filter(|r| r.activity.last() > 0 && !r.outbox.is_closed())
+        .filter(|r| r.activity.last() > 0 && !r.outbox.is_closing())
         .max_by_key(|r| r.activity.last())
 }
 
@@ -127,6 +127,10 @@ mod tests {
         recipients[&b].activity.touch();
         assert_eq!(pick(&recipients), Some(b));
         recipients[&b].outbox.close();
+        assert_eq!(pick(&recipients), Some(a));
+        // A connection sending its last error before closing takes no more.
+        recipients[&c].activity.touch();
+        recipients[&c].outbox.drain();
         assert_eq!(pick(&recipients), Some(a));
     }
 

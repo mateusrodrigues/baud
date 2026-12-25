@@ -18,7 +18,8 @@
         "$ref": "#/$defs/Selection"
       },
       "maxItems": 2,
-      "minItems": 1
+      "minItems": 1,
+      "uniqueItems": true
     }
   },
   "additionalProperties": false,

@@ -252,7 +252,7 @@ fn run_script(client: &mut Client, script: &str) -> SessionCreateResult {
 }
 
 #[test]
-fn progress_drives_the_root_record_until_osc_7501() {
+fn progress_drives_the_root_record_until_osc_7501_and_prompts_end_it() {
     let dirs = Dirs::new();
     let server = Server::start(dirs.config());
     let mut client = Client::hello(&dirs.socket());
@@ -266,6 +266,12 @@ fn progress_drives_the_root_record_until_osc_7501() {
         r"printf '\033]9;notify me\007';",
         r"printf '\033]7501;state=done\007';",
         r"printf '\033]9;4;1;80\007';",
+        r"printf '\033]7501;state=working\007';",
+        // A prompt cut short changes nothing: the next report replaces
+        // the working record. A whole one ends it.
+        r"printf '\033]133;A\033[m';",
+        r"printf '\033]7501;state=blocked\007';",
+        r"printf '\033]133;A\007';",
         r"printf '\033]2;end\007';",
         "read line",
     );
@@ -282,6 +288,9 @@ fn progress_drives_the_root_record_until_osc_7501() {
             // The OSC 7501 report replaces the root record; 9;4 is ignored
             // from then on.
             (Some((Done, None)), Some(Done)),
+            (Some((Working, None)), Some(Working)),
+            (Some((Blocked, None)), Some(Blocked)),
+            (None, None),
         ]
     );
 }

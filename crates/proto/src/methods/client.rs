@@ -37,7 +37,7 @@ pub struct SetClipboardParams {
     /// The block whose program wrote it.
     pub block: String,
     /// The selections to write: one or both, each at most once.
-    #[schemars(length(min = 1, max = 2))]
+    #[schemars(length(min = 1, max = 2), extend("uniqueItems" = true))]
     pub selections: Vec<Selection>,
     /// The data, as standard padded base64. Empty clears the selections.
     /// Usually UTF-8 text, but not always: a client that can only hold

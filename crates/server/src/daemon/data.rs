@@ -1052,6 +1052,13 @@ impl Outbox {
         self.ready.notify_one();
     }
 
+    /// Whether the outbox takes nothing more: closed, or sending its last
+    /// control frames before closing ([`drain`](Self::drain)).
+    pub(super) fn is_closing(&self) -> bool {
+        let state = self.lock();
+        state.closed || state.draining
+    }
+
     /// Whether [`close`](Self::close) was called, or the writer stopped.
     pub(super) fn is_closed(&self) -> bool {
         self.lock().closed

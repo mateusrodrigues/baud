@@ -723,8 +723,8 @@ fn report(event: &PaneEvent, token: Option<&Token>, cwd_host: Option<&str>) -> O
         PaneEvent::Osc { .. } => {
             let osc = event.as_osc()?;
             let number = osc.number()?;
-            // OSC 7, 52 and 9;4 cut short by another escape sequence may be
-            // missing their end (a path, base64 data): not reports.
+            // OSC 133, 7, 52 and 9;4 cut short by another escape sequence
+            // may be missing their end (a path, base64 data): not reports.
             let whole = osc.terminator != OscTerminator::Esc;
             match number {
                 // OSC 0 sets the icon name and title, OSC 2 the title.
@@ -754,7 +754,7 @@ fn report(event: &PaneEvent, token: Option<&Token>, cwd_host: Option<&str>) -> O
                 }
                 // OSC 133 A: a new prompt, which ends idle, working and
                 // blocked records.
-                133 => {
+                133 if whole => {
                     let p = osc.payload();
                     (p == b"A" || p.starts_with(b"A;")).then_some(PaneReport::Prompt)
                 }

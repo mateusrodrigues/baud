@@ -373,6 +373,7 @@ fn server_notifications_validate_and_round_trip() {
     assert_invalid(&file, &p(json!([])));
     assert_invalid(&file, &p(json!(["secondary"])));
     assert_invalid(&file, &p(json!(["clipboard", "primary", "clipboard"])));
+    assert_invalid(&file, &p(json!(["clipboard", "clipboard"])));
     assert_invalid(&file, &json!({"block": "b", "selections": ["clipboard"]}));
 
     // Notifications are not methods: api.list doesn't offer them.
