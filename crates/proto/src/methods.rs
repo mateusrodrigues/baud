@@ -226,6 +226,14 @@ pub struct HelloResult {
     /// clients to hide what they can't do; the server checks every call
     /// whatever the client shows.
     pub scope: String,
+    /// Which run of the server this is: an opaque string, made when
+    /// the server starts and never used again. While it stays the same, so do the
+    /// programs in its blocks, and output offsets a client got on an
+    /// earlier connection still count; with another one (or none, from a
+    /// server that doesn't say) the client takes a snapshot instead of
+    /// resuming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 impl Method for Hello {
