@@ -12,11 +12,16 @@
 //! `events`) are in [`verbs`]; `wait`, `events` and `run --wait` follow
 //! the server's events. `attach`, a terminal client for people, is in
 //! [`attach`].
+//!
+//! `baud devices` and `baud server rotate-key` manage the devices the
+//! server trusts and its host key ([`devices`]).
 
 #[cfg(unix)]
 mod attach;
 #[cfg(unix)]
 mod client;
+#[cfg(unix)]
+mod devices;
 #[cfg(unix)]
 mod failure;
 #[cfg(unix)]
@@ -54,6 +59,7 @@ mod cli {
     use serde_json::Value;
 
     use crate::client::Client;
+    use crate::devices::{self, DevicesCommand, ServerCommand};
     use crate::failure::{EXIT_USAGE, Failure};
     use crate::{human, verbs};
 
@@ -125,6 +131,12 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Create, list and close sessions, windows and blocks
         #[command(subcommand)]
         Session(SessionCommand),
+        /// List, add, revoke and rescope the devices the server trusts
+        #[command(subcommand)]
+        Devices(DevicesCommand),
+        /// Manage the server itself: its host key
+        #[command(subcommand)]
+        Server(ServerCommand),
         /// Use a session in this terminal, until the detach key (Ctrl-\)
         Attach(crate::attach::AttachArgs),
     }
@@ -394,7 +406,7 @@ With --json, a result is one line of JSON on stdout, shaped as
                 verbs::send(&mut client, json, args, &text)?
             }
             Command::Events(args) => return verbs::events(&mut client, json, args),
-            Command::Api(_) | Command::Session(_) => {
+            Command::Api(_) | Command::Session(_) | Command::Devices(_) | Command::Server(_) => {
                 commands(&mut client, &out, cli.command, api_params)?
             }
             Command::Attach(_) => unreachable!("handled above"),
@@ -480,6 +492,8 @@ With --json, a result is one line of JSON on stdout, shaped as
                     Ok(out.typed(&r, human::closed))
                 }
             },
+            Command::Devices(cmd) => devices::devices(client, out, cmd),
+            Command::Server(cmd) => devices::server(client, out, cmd),
             _ => unreachable!("the other verbs are run by `run`"),
         }
     }

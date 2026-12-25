@@ -55,6 +55,8 @@ use crate::key::{KeyError, PublicKey};
 use crate::scope::Scope;
 use crate::shorten;
 
+pub mod edit;
+
 /// The longest line accepted, in bytes, not counting the line ending. A
 /// P-256 line with a 64-character label and push attributes is under 700
 /// bytes.
@@ -285,6 +287,27 @@ impl Date {
 
     pub fn day(&self) -> u8 {
         self.day
+    }
+
+    /// The date `days` days after 1970-01-01 (before it, if negative), in
+    /// the proleptic Gregorian calendar, if it is between years 1 and 9999.
+    /// For `added=` from the system clock.
+    pub fn from_unix_days(days: i64) -> Option<Self> {
+        // Howard Hinnant's civil_from_days.
+        let z = days.checked_add(719_468)?;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        Self::new(
+            u16::try_from(year).ok()?,
+            u8::try_from(month).ok()?,
+            u8::try_from(day).ok()?,
+        )
     }
 
     /// Parses exactly `YYYY-MM-DD`.

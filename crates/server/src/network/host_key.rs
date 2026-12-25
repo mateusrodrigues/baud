@@ -5,8 +5,11 @@
 //! use with mode 0600: written in full to a temporary file next to it, then
 //! linked into place, so a crash or a full disk never leaves a partial key. The file is one line: `baud-host-key ed25519 `, then
 //! the 32-byte secret seed in lowercase hex. Loading refuses a file another
-//! user owns or that group or others can read or write. Sealing it with the
-//! OS keystore, and rotation (signed by the old key), come later.
+//! user owns or that group or others can read or write. A rotation
+//! ([`replace`]) writes a new key the same way and renames it over the old
+//! one; the old key's signature over the new one is the listener's to send
+//! (`baud_transport::rotation`). Sealing it with the OS keystore comes
+//! later.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -82,6 +85,27 @@ fn load(path: &Path, file: File) -> io::Result<SigningKey> {
 }
 
 fn create(path: &Path) -> io::Result<SigningKey> {
+    write_new(path, Place::Link)
+}
+
+/// Replaces the host key at `path` with a new one, as a host key rotation
+/// does: the new key is written in full next to it, then renamed over it,
+/// so the file holds the old key or the new one, never a mix. The old
+/// secret is gone once this returns.
+pub fn replace(path: &Path) -> io::Result<SigningKey> {
+    write_new(path, Place::Rename)
+}
+
+/// How a new key file takes its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Linked, so it never replaces a key another start put there.
+    Link,
+    /// Renamed over whatever is there.
+    Rename,
+}
+
+fn write_new(path: &Path, place: Place) -> io::Result<SigningKey> {
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut seed[..]).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
     let key = SigningKey::from_secret_bytes(KeyAlgorithm::Ed25519, &seed)
@@ -116,8 +140,11 @@ fn create(path: &Path) -> io::Result<SigningKey> {
     let written = (|| {
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
-        // A link never replaces a key another start put there meanwhile.
-        std::fs::hard_link(&tmp, path)
+        match place {
+            // A link never replaces a key another start put there meanwhile.
+            Place::Link => std::fs::hard_link(&tmp, path),
+            Place::Rename => std::fs::rename(&tmp, path),
+        }
     })();
     let _ = std::fs::remove_file(&tmp);
     written?;
@@ -164,6 +191,25 @@ mod tests {
         let b = load_or_create(&path).unwrap();
         assert_eq!(a.public_key(), b.public_key());
         assert_eq!(a.algorithm(), KeyAlgorithm::Ed25519);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replace_writes_a_new_key_in_place() {
+        let dir = scratch("replace");
+        let path = dir.join(FILE_NAME);
+        let old = load_or_create(&path).unwrap();
+        let new = replace(&path).unwrap();
+        assert_ne!(old.public_key(), new.public_key());
+        let loaded = load_or_create(&path).unwrap();
+        assert_eq!(loaded.public_key(), new.public_key());
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

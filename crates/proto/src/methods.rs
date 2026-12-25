@@ -5,13 +5,15 @@
 //! `baud api list` and `baud api describe`, the first object methods in
 //! [`session`] (sessions, windows and blocks, and attaching to a session
 //! so its windows fit the client), streaming a block's output over the
-//! data plane, reading its screen and typing into it ([`block`]), and
-//! event subscriptions ([`events`]). Their shapes are provisional
+//! data plane, reading its screen and typing into it ([`block`]), event
+//! subscriptions ([`events`]), the trusted devices ([`devices`]) and host
+//! key rotation ([`server`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! The server also sends notifications of its own ([`ServerNotification`]):
-//! `client.set_clipboard` ([`client`]) and the events of a subscription
-//! (`events.event`, `events.lagged`: [`events`]). They get no response and
+//! `client.set_clipboard` and `client.host_key_rotated` ([`client`]) and
+//! the events of a subscription (`events.event`, `events.lagged`:
+//! [`events`]). They get no response and
 //! aren't in `api.list`, which lists what clients may call.
 //!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
@@ -30,7 +32,9 @@ use crate::version::{ProtocolVersion, VersionRange};
 
 pub mod block;
 pub mod client;
+pub mod devices;
 pub mod events;
+pub mod server;
 pub mod session;
 
 /// A control plane method.
@@ -78,6 +82,7 @@ impl NotificationInfo {
 pub fn notifications() -> Vec<NotificationInfo> {
     let mut v = vec![
         NotificationInfo::of::<client::SetClipboard>(),
+        NotificationInfo::of::<client::HostKeyRotated>(),
         NotificationInfo::of::<events::EventNotification>(),
         NotificationInfo::of::<events::Lagged>(),
     ];
@@ -341,8 +346,13 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<block::SendText>(),
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
+        MethodInfo::of::<devices::DevicesAdd>(),
+        MethodInfo::of::<devices::DevicesList>(),
+        MethodInfo::of::<devices::DevicesRevoke>(),
+        MethodInfo::of::<devices::DevicesSetScope>(),
         MethodInfo::of::<events::Subscribe>(),
         MethodInfo::of::<events::Unsubscribe>(),
+        MethodInfo::of::<server::RotateHostKey>(),
         MethodInfo::of::<session::SessionCreate>(),
         MethodInfo::of::<session::SessionList>(),
         MethodInfo::of::<session::Attach>(),

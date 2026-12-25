@@ -23,8 +23,11 @@ use baud_vt::OscTerminator;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::admin::{self, AdminCall};
 use super::clipboard::{self, Recipient};
+use super::conn::Cutoff;
 use super::data::Tap;
+use super::quic::Admin;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, Filter, PaneChange, Subscription};
 use crate::model::{
@@ -38,6 +41,7 @@ use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
 use crate::resume::engine::{Engine, Outcome};
 use crate::resume::gates::Reason;
+use crate::resume::key::Keys;
 use crate::resume::{self, Token};
 
 /// What the main loop is sent.
@@ -52,8 +56,10 @@ pub(super) type LatestActive = Arc<Mutex<Option<ClientId>>>;
 
 pub(super) enum Msg {
     /// A control plane call that reads or changes the model.
+    /// Refused if `cutoff` is set by the time the main loop gets to it.
     Call {
         call: Call,
+        cutoff: Cutoff,
         reply: SyncSender<CallResult>,
     },
     /// A connection finished its handshake: register it as a client. The
@@ -86,25 +92,34 @@ pub(super) enum Msg {
     Lookup {
         target: String,
         reach: Reach,
+        /// As for `Call`.
+        cutoff: Cutoff,
         reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
     /// A connection asks for an event subscription (`events.subscribe`).
     /// Its targets are resolved within `reach` and the bus subscription is
     /// made in the same step, so it misses no event after they resolved.
+    /// Refused, like `Call`, if `cutoff` is set by then.
     Subscribe {
         params: proto_events::SubscribeParams,
         reach: Reach,
+        cutoff: Cutoff,
         reply: SyncSender<Result<NewFeed, ErrorObject>>,
     },
     /// A pane reported something. `key` names the pane, not the block: a
     /// pane starts before its block exists.
     Pane { key: u64, report: PaneReport },
+    /// The resume journal's key came after a wait: open the journal and
+    /// restart the blocks restored from the last run.
+    ResumeKey(Keys),
     /// The acceptor stopped: shut down.
     Shutdown,
 }
 
 /// Calls the main loop answers, with their typed params.
 pub(super) enum Call {
+    /// A call on the network listener: devices or the host key.
+    Admin(AdminCall),
     SessionCreate(proto::SessionCreateParams),
     /// Lists the sessions `reach` reaches.
     SessionList(Reach),
@@ -212,10 +227,13 @@ pub(super) struct Core {
     /// [`DaemonConfig::cwd_reports`]): a report naming another host is
     /// ignored.
     cwd_host: Option<Arc<str>>,
-    /// Frames connections that may be handed clipboard writes (OSC 52).
+    /// Frames connections: they may be handed clipboard writes (OSC 52),
+    /// and are told when the host key changes.
     recipients: HashMap<ClientId, Recipient>,
     /// The model's latest active client, for connections to read.
     latest: LatestActive,
+    /// The network listener's devices and host key, if it is on.
+    admin: Option<Admin>,
 }
 
 impl Core {
@@ -226,6 +244,7 @@ impl Core {
         tx: Sender<Msg>,
         config: &DaemonConfig,
         resume: Option<Engine>,
+        admin: Option<Admin>,
     ) -> Self {
         let mut core = Self {
             model,
@@ -241,6 +260,7 @@ impl Core {
             cwd_host: config.cwd_reports.then(|| Arc::from(host_name())),
             recipients: HashMap::new(),
             latest: LatestActive::default(),
+            admin,
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -251,8 +271,17 @@ impl Core {
     /// Handles one message. Breaks on shutdown.
     pub(super) fn handle(&mut self, msg: Msg) -> ControlFlow<()> {
         match msg {
-            Msg::Call { call, reply } => {
-                let _ = reply.send(self.call(call));
+            Msg::Call {
+                call,
+                cutoff,
+                reply,
+            } => {
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.call(call)
+                };
+                let _ = reply.send(result);
             }
             Msg::Connect { label, reply } => {
                 let client = self.model.connect_client(label);
@@ -282,21 +311,53 @@ impl Core {
             Msg::Lookup {
                 target,
                 reach,
+                cutoff,
                 reply,
             } => {
-                let _ = reply.send(self.lookup(&target, reach));
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.lookup(&target, reach)
+                };
+                let _ = reply.send(result);
             }
             Msg::Subscribe {
                 params,
                 reach,
+                cutoff,
                 reply,
             } => {
-                let _ = reply.send(self.subscribe(params, reach));
+                let result = if cutoff.is_cut() {
+                    Err(cut_off())
+                } else {
+                    self.subscribe(params, reach)
+                };
+                let _ = reply.send(result);
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
+            Msg::ResumeKey(keys) => {
+                if let Some(engine) = &mut self.resume {
+                    for note in engine.unlock(keys) {
+                        log(format_args!("{note}"));
+                    }
+                    self.restart_restored();
+                }
+            }
             Msg::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
+    }
+
+    /// While program resume waits for the journal key, starts the thread
+    /// that asks for it and sends it here as [`Msg::ResumeKey`].
+    pub(super) fn watch_resume_key(&mut self, tx: &Sender<Msg>) -> std::io::Result<()> {
+        match &mut self.resume {
+            Some(engine) => {
+                let tx = tx.clone();
+                engine.watch_key(move |keys| tx.send(Msg::ResumeKey(keys)).is_ok())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Gives every block restored from a previous run a program, when
@@ -305,7 +366,13 @@ impl Core {
     /// if it still is the user's). Each record is marked as tried, durably,
     /// before its program starts; afterwards the journal keeps only the
     /// new panes' records, so no loaded record is ever tried again.
+    ///
+    /// While the engine waits for the journal key, restored blocks stay
+    /// not running: this runs again when the key comes.
     pub(super) fn restart_restored(&mut self) {
+        if self.resume.as_ref().is_some_and(Engine::is_waiting) {
+            return;
+        }
         let Some(mut engine) = self.resume.take() else {
             return;
         };
@@ -427,6 +494,7 @@ impl Core {
 
     fn call(&mut self, call: Call) -> CallResult {
         match call {
+            Call::Admin(call) => admin::call(self.admin.as_ref(), call, &self.recipients),
             Call::SessionCreate(p) => self.session_create(p),
             Call::SessionList(reach) => json(&self.session_list(reach)),
             Call::SessionClose(p) => {
@@ -1263,6 +1331,16 @@ fn session_id(uuid: SessionUuid) -> SessionId {
 }
 
 /// The error for a block with no running program to stream or read.
+/// The refusal for a call from a connection whose device was revoked or
+/// rescoped after it sent the call. The connection is closing; this
+/// reply most likely never arrives.
+fn cut_off() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        "this connection's device is no longer trusted with its scope",
+    )
+}
+
 pub(super) fn not_running(block: BlockId) -> ErrorObject {
     invalid_params(format!("{block} has no running program"))
 }

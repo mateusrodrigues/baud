@@ -18,11 +18,14 @@
 //! - **Every connection re-checked.** A resumed TLS session skips the
 //!   verifier, so the key the session restores is looked up again, on
 //!   every connection, before the control stream is even accepted.
-//! - **Revocation.** The file is re-read when it changes (polled, every
-//!   [`NetworkConfig::reload_interval`]). A key that is gone, or whose
-//!   scope changed, can't connect from then on, and its open connections
-//!   are closed (a changed scope reconnects with the new one). `baud
-//!   devices revoke` and its one-second guarantee are #56's.
+//! - **Revocation within a second.** `devices.revoke` and
+//!   `devices.set_scope` (`baud devices`) change the file and close the
+//!   device's open connections before they return. A hand edit is noticed
+//!   by polling the file, every [`NetworkConfig::reload_interval`] (250
+//!   ms by default). Either way a key that is gone, or whose scope
+//!   changed, can't connect from then on, its open connections are closed
+//!   with code 2 (a changed scope reconnects with the new one), and what
+//!   they had sent but the server hadn't handled yet is dropped.
 //! - **Every request checked against the device's scope** ([`scopes`]),
 //!   on the server, before the method runs. See [`Authority::permit`].
 //!
@@ -65,13 +68,13 @@ pub struct NetworkConfig {
 
 impl NetworkConfig {
     /// A config on [`DEFAULT_BIND`], checking authorized_devices every
-    /// second.
+    /// 250 ms, so a hand edit takes effect well within a second.
     pub fn new(authorized_devices: impl Into<PathBuf>, host_key: impl Into<PathBuf>) -> Self {
         Self {
             bind: DEFAULT_BIND,
             authorized_devices: authorized_devices.into(),
             host_key: host_key.into(),
-            reload_interval: Duration::from_secs(1),
+            reload_interval: Duration::from_millis(250),
         }
     }
 }

@@ -24,6 +24,9 @@
 //!   [`peer_key`]); clients rebuild their config, and so their session
 //!   cache, whenever a server's pins change ([`client::Connector`]).
 //!
+//! - A host key changes only through a rotation the old key signed
+//!   ([`rotation`]); a client never trusts a new key otherwise.
+//!
 //! The server's listener is in `baud-server` (`network`); the client side,
 //! shared by every client, is [`client`]. The WebSocket fallback (#62)
 //! builds on the same rustls configs.
@@ -32,6 +35,7 @@
 
 pub mod client;
 pub mod resync;
+pub mod rotation;
 pub mod sign;
 pub mod verify;
 

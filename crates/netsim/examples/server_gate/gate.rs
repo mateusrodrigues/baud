@@ -502,7 +502,7 @@ impl Server {
                 daemon
                     .network_addr()
                     .context("the QUIC listener's address")?,
-                daemon.host_key().context("the host key")?.clone(),
+                daemon.host_key().context("the host key")?,
             )),
             None => None,
         };

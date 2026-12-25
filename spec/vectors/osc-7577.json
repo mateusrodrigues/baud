@@ -283,7 +283,7 @@
     { "id": "R25", "runs_in": "not yet: the resume journal (#71, #72)" },
     { "id": "R26", "runs_in": "not yet: the resume engine (#71)" },
     { "id": "R27", "runs_in": "crates/server/tests/resume.rs (no token as root; ignoring every report without a token); resuming nothing is #71" },
-    { "id": "R28", "runs_in": "not yet: the resume journal (#72)" },
+    { "id": "R28", "runs_in": "crates/server/src/resume/journal.rs unit tests (an_untrusted_file_is_not_read)" },
     { "id": "R29", "runs_in": "not yet: the resume engine (#71)" },
     { "id": "R30", "runs_in": "not yet: the resume engine (#71)" },
     { "id": "R31", "runs_in": "not yet: the resume engine (#71); the parser keeps such elements as literal text (B5)" },

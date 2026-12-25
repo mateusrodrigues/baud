@@ -24,12 +24,14 @@
 //! through the seven gates ([`gates`]) against the trust rules ([`rules`]:
 //! the built-in allowlist and `resume.toml`), and starts what passes on the
 //! block's PTY ([`run`]); anything else gets a fresh shell. Records reach a
-//! restart through the resume journal ([`journal`]), and a record is tried
-//! at most once. None of it runs as root.
+//! restart through the resume journal ([`journal`]), sealed under a key
+//! from the OS keystore ([`key`]), and a record is tried at most once. None
+//! of it runs as root.
 
 pub mod engine;
 pub mod gates;
 pub mod journal;
+pub mod key;
 pub mod rules;
 pub mod run;
 
@@ -42,6 +44,7 @@ use baud_osc::resume::{
 pub use baud_osc::resume::{OSC_NUMBER, TOKEN_ENV, Token};
 use baud_vt::{Osc, OscTerminator};
 pub use engine::ResumeConfig;
+pub use key::KeyChoice;
 use zeroize::Zeroizing;
 
 /// Whether the server runs as root, which turns OSC 7577 off.

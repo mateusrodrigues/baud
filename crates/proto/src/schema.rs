@@ -43,6 +43,10 @@ pub fn generate() -> BTreeMap<String, String> {
         "errors/too_large.data.json".into(),
         schema_for!(TooLargeData),
     );
+    put(
+        "errors/ambiguous_device.data.json".into(),
+        schema_for!(methods::devices::AmbiguousDeviceData),
+    );
 
     for m in methods::all() {
         put(

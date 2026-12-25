@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevicesSetScopeParams",
+  "type": "object",
+  "properties": {
+    "device": {
+      "description": "The device: a fingerprint or a label.",
+      "type": "string"
+    },
+    "scope": {
+      "description": "The new scope, as for `devices.add`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "device",
+    "scope"
+  ]
+}

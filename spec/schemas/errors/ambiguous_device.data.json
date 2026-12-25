@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AmbiguousDeviceData",
+  "description": "The `data` of an `ambiguous` error from a device target.",
+  "type": "object",
+  "properties": {
+    "fingerprints": {
+      "description": "The fingerprints of the devices the label matched.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "fingerprints"
+  ]
+}

@@ -40,19 +40,21 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
 use baud_proto::frame::{self, Frame, PaneHandle, ReadError, SnapshotHeader};
 use baud_proto::methods::{
-    self, ApiDescribe, ApiList, Framing, Hello, Method, block as proto_block,
-    events as proto_events, session as proto,
+    self, ApiDescribe, ApiList, Framing, Hello, Method, block as proto_block, devices,
+    events as proto_events, server as proto_server, session as proto,
 };
 use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 use std::sync::Mutex;
 
+use super::admin::AdminCall;
 use super::clipboard::{self, Activity, Recipient};
 use super::core::{Call, CallResult, LatestActive, Msg, NewFeed, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
@@ -81,6 +83,7 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>
     let reader = BufReader::new(&stream);
     serve_on(
         Authority::Local,
+        Cutoff::default(),
         reader,
         &stream,
         tx,
@@ -101,6 +104,28 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>
             })
         },
     );
+}
+
+/// Set when a connection's device stops being trusted as it was (revoked
+/// or rescoped), just before its transport is closed. From then on the
+/// connection thread handles nothing more, not even what the client sent
+/// earlier that is still queued, so a revoked device's input can't reach a
+/// pane after the revocation. Calls go to the main loop with it, which
+/// refuses those it gets after the cut: one the connection thread sent
+/// while the main loop was revoking its device waits behind the
+/// revocation, and must not run after it. A local socket connection's is
+/// never set.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Cutoff(Arc<AtomicBool>);
+
+impl Cutoff {
+    pub(super) fn cut(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Where a connection's frames come from and go to once it switches to
@@ -153,6 +178,7 @@ impl FrameSink for UnixSink<'_> {
 /// handshake's line, and the writer).
 pub(super) fn serve_on<'a, R: BufRead, W: Write>(
     authority: Authority,
+    cutoff: Cutoff,
     mut reader: R,
     writer: W,
     tx: &Sender<Msg>,
@@ -163,6 +189,7 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
     let mut conn = Conn {
         tx,
         authority,
+        cutoff,
         client: None,
         out: Out::Lines(writer),
         subs: HashMap::new(),
@@ -370,6 +397,8 @@ struct Conn<'a, W> {
     tx: &'a Sender<Msg>,
     /// Who the peer is, and so which calls it may make.
     authority: Authority,
+    /// Set once the peer's device is revoked or rescoped.
+    cutoff: Cutoff,
     /// Set once the handshake succeeds.
     client: Option<ClientId>,
     out: Out<W>,
@@ -403,6 +432,9 @@ struct Conn<'a, W> {
 
 impl<W: Write> Conn<'_, W> {
     fn message(&mut self, text: &str) -> Step {
+        if self.cutoff.is_cut() {
+            return Step::Close;
+        }
         let request = match Message::parse(text) {
             Ok(Message::Request(r)) => r,
             // Nothing to answer: the server sends no requests, and
@@ -549,6 +581,22 @@ impl<W: Write> Conn<'_, W> {
             proto_events::Unsubscribe::NAME => {
                 self.events_unsubscribe(req.params::<proto_events::Unsubscribe>()?)
             }
+            devices::DevicesList::NAME => {
+                req.params::<devices::DevicesList>()?;
+                self.call(Call::Admin(AdminCall::DevicesList))
+            }
+            devices::DevicesAdd::NAME => self.call(Call::Admin(AdminCall::DevicesAdd(
+                req.params::<devices::DevicesAdd>()?,
+            ))),
+            devices::DevicesRevoke::NAME => self.call(Call::Admin(AdminCall::DevicesRevoke(
+                req.params::<devices::DevicesRevoke>()?,
+            ))),
+            devices::DevicesSetScope::NAME => self.call(Call::Admin(AdminCall::DevicesSetScope(
+                req.params::<devices::DevicesSetScope>()?,
+            ))),
+            proto_server::RotateHostKey::NAME => self.call(Call::Admin(AdminCall::RotateHostKey(
+                req.params::<proto_server::RotateHostKey>()?,
+            ))),
             proto::SessionCreate::NAME => {
                 self.call(Call::SessionCreate(req.params::<proto::SessionCreate>()?))
             }
@@ -595,7 +643,11 @@ impl<W: Write> Conn<'_, W> {
     fn call(&self, call: Call) -> CallResult {
         let (reply, answer) = mpsc::sync_channel(1);
         self.tx
-            .send(Msg::Call { call, reply })
+            .send(Msg::Call {
+                call,
+                cutoff: self.cutoff.clone(),
+                reply,
+            })
             .map_err(|_| shutting_down())?;
         answer.recv().map_err(|_| shutting_down())?
     }
@@ -640,6 +692,7 @@ impl<W: Write> Conn<'_, W> {
             .send(Msg::Lookup {
                 target,
                 reach,
+                cutoff: self.cutoff.clone(),
                 reply,
             })
             .map_err(|_| shutting_down())?;
@@ -820,6 +873,7 @@ impl<W: Write> Conn<'_, W> {
             .send(Msg::Subscribe {
                 params: p,
                 reach,
+                cutoff: self.cutoff.clone(),
                 reply,
             })
             .map_err(|_| shutting_down())?;
@@ -896,6 +950,9 @@ impl<W: Write> Conn<'_, W> {
     }
 
     fn frame(&mut self, frame: Frame) -> Step {
+        if self.cutoff.is_cut() {
+            return Step::Close;
+        }
         match frame {
             Frame::Control(text) => self.message(&text),
             Frame::Input { pane, offset, data } => self.input(pane, offset, data),

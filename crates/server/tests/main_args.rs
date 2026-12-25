@@ -27,6 +27,7 @@ fn bad_arguments_create_nothing() {
         &["--quic", "--authorized-devices", "relative"],
         &["--resume-rules", "relative"],
         &["--resume-rules", "/resume.toml", "--no-resume"],
+        &["--resume-key-file", "--no-resume"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)
@@ -57,6 +58,9 @@ fn quic_refusals() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_baud-server"))
             .args(args)
+            // The journal key in a file: tests never touch the user's
+            // keystore.
+            .arg("--resume-key-file")
             .arg("--runtime-dir")
             .arg(home.0.join("run"))
             .arg("--state-dir")

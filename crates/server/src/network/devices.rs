@@ -13,17 +13,30 @@
 //! Changes are found by polling the file's metadata (device, inode, size,
 //! modification and change times, mode, owner), so an in-place edit and a
 //! rename over the file both count.
+//!
+//! The `devices.*` methods change the file through [`Devices::add`],
+//! [`Devices::revoke`] and [`Devices::set_scope`]: each reads the file,
+//! changes the one device's lines (`baud_auth::authorized_devices::edit`),
+//! writes the result next to it and renames it into place, then loads it
+//! and closes the connections it no longer allows, all before it returns.
+//! So a revoked device is cut off as soon as the call is answered, without
+//! waiting for the next poll. Edits and reloads take turns: a poll can't
+//! slip in between an edit and its sweep. Just before the rename, a call
+//! checks that nobody changed the file since it read it, and starts again
+//! from the new file if someone did, so a hand edit made meanwhile is kept
+//! (unless it lands in the instant between that check and the rename).
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use baud_auth::PublicKey;
+use baud_auth::authorized_devices::edit::{self, EditError};
+use baud_auth::{Entry, Fingerprint, PublicKey, Scope};
 use baud_transport::{DeviceLookup, Reject};
 
 use super::{Device, NetworkStats};
@@ -51,7 +64,59 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Why a change to the file wasn't made.
+#[derive(Debug)]
+pub enum ChangeError {
+    /// The file couldn't be read, or isn't safe to trust.
+    Load(LoadError),
+    /// The change doesn't apply: the key is already there, or isn't.
+    Edit(EditError),
+    /// The new file couldn't be written.
+    Write(io::Error),
+    /// The file kept changing under the edit.
+    Busy,
+}
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Load(e) => e.fmt(f),
+            Self::Edit(e) => e.fmt(f),
+            Self::Write(e) => write!(f, "cannot write the new file: {e}"),
+            Self::Busy => f.write_str("the file kept changing; try again"),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
+/// Why a device target matched no single device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindError {
+    NotFound,
+    /// A label several devices share: their fingerprints.
+    Ambiguous(Vec<Fingerprint>),
+}
+
+/// A trusted device as the file lists it, and its open connections.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub entry: Entry,
+    pub connections: u32,
+}
+
 type Table = HashMap<PublicKey, Device>;
+
+/// The file as last loaded.
+#[derive(Default)]
+struct Loaded {
+    table: Table,
+    /// The valid entries, in file order.
+    entries: Vec<Entry>,
+}
+
+/// How many times an edit starts again when the file changes under it.
+const EDIT_ATTEMPTS: usize = 3;
 
 /// What identifies one version of the file, for noticing changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,9 +148,10 @@ impl Stamp {
 /// re-check and the reload task.
 pub struct Devices {
     path: PathBuf,
-    table: RwLock<Arc<Table>>,
+    loaded: RwLock<Arc<Loaded>>,
     /// The file as it was at the last load or attempt (`None`: missing),
-    /// so an unchanged file, readable or not, isn't read again.
+    /// so an unchanged file, readable or not, isn't read again. Held for
+    /// a whole reload or edit, sweep included, so they take turns.
     seen: Mutex<Option<Stamp>>,
     stats: Arc<NetworkStats>,
     open: Mutex<HashMap<u64, OpenConn>>,
@@ -101,7 +167,7 @@ impl fmt::Debug for Devices {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Devices")
             .field("path", &self.path)
-            .field("devices", &self.read().len())
+            .field("devices", &self.len())
             .finish_non_exhaustive()
     }
 }
@@ -110,8 +176,8 @@ impl Devices {
     /// Loads `path`. Fails if it can't be read or isn't safe to trust; a
     /// file with no valid lines loads, and lets nobody in.
     pub fn open(path: &Path, stats: Arc<NetworkStats>) -> Result<Self, LoadError> {
-        let (table, stamp) = load(path)?;
-        if table.is_empty() {
+        let (loaded, stamp) = load(path)?;
+        if loaded.table.is_empty() {
             log(format_args!(
                 "{} lists no valid device: every network connection will be refused",
                 path.display()
@@ -119,7 +185,7 @@ impl Devices {
         }
         Ok(Self {
             path: path.to_owned(),
-            table: RwLock::new(Arc::new(table)),
+            loaded: RwLock::new(Arc::new(loaded)),
             seen: Mutex::new(Some(stamp)),
             stats,
             open: Mutex::new(HashMap::new()),
@@ -127,18 +193,129 @@ impl Devices {
         })
     }
 
-    fn read(&self) -> Arc<Table> {
-        Arc::clone(&self.table.read().unwrap_or_else(PoisonError::into_inner))
+    fn loaded(&self) -> Arc<Loaded> {
+        Arc::clone(&self.loaded.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The device `key` belongs to, if it is trusted now.
     pub fn get(&self, key: &PublicKey) -> Option<Device> {
-        self.read().get(key).cloned()
+        self.loaded().table.get(key).cloned()
     }
 
     /// How many devices are trusted now.
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.loaded().table.len()
+    }
+
+    /// Every trusted device, in file order, with its open connections.
+    pub fn list(&self) -> Vec<Listed> {
+        let loaded = self.loaded();
+        let open = self.lock_open();
+        loaded
+            .entries
+            .iter()
+            .map(|e| Listed {
+                entry: e.clone(),
+                connections: count(&open, &e.key),
+            })
+            .collect()
+    }
+
+    /// The open connections of the device with `key`.
+    pub fn connections(&self, key: &PublicKey) -> u32 {
+        count(&self.lock_open(), key)
+    }
+
+    /// The trusted device `target` names: its key's fingerprint, or else
+    /// its label if no other device has it. A fingerprint wins over a
+    /// label that happens to be the same text (a label may look like a
+    /// fingerprint), so a device can always be named by its fingerprint.
+    pub fn find(&self, target: &str) -> Result<Entry, FindError> {
+        let loaded = self.loaded();
+        if let Ok(fp) = target.parse::<Fingerprint>()
+            && let Some(entry) = loaded.entries.iter().find(|e| e.key.fingerprint() == fp)
+        {
+            return Ok(entry.clone());
+        }
+        let found: Vec<&Entry> = loaded
+            .entries
+            .iter()
+            .filter(|e| e.label == target)
+            .collect();
+        match found[..] {
+            [] => Err(FindError::NotFound),
+            [one] => Ok(one.clone()),
+            _ => Err(FindError::Ambiguous(
+                found.iter().map(|e| e.key.fingerprint()).collect(),
+            )),
+        }
+    }
+
+    /// Trusts `entry`'s key, appending its line to the file. A key the
+    /// file already mentions is refused.
+    pub fn add(&self, entry: &Entry) -> Result<(), ChangeError> {
+        self.change(|bytes| edit::add(bytes, entry)).map(drop)
+    }
+
+    /// Stops trusting `key`: every line that mentions it goes, and its
+    /// open connections are closed. Returns how many were.
+    pub fn revoke(&self, key: &PublicKey) -> Result<usize, ChangeError> {
+        let closed = self.change(|bytes| edit::remove(bytes, key))?;
+        Ok(closed.iter().filter(|d| d.key == *key).count())
+    }
+
+    /// Gives `key` a new scope, and closes its open connections (they
+    /// reconnect with it). The scope it has already changes nothing.
+    /// Returns how many connections were closed.
+    pub fn set_scope(&self, key: &PublicKey, scope: Scope) -> Result<usize, ChangeError> {
+        if self.get(key).is_some_and(|d| d.scope == scope) {
+            return Ok(0);
+        }
+        let closed = self.change(|bytes| edit::set_scope(bytes, key, scope))?;
+        Ok(closed.iter().filter(|d| d.key == *key).count())
+    }
+
+    /// Applies `edit` to the file, writes the result in its place, loads
+    /// it and closes what it no longer allows; returns the devices whose
+    /// connections were closed.
+    fn change(
+        &self,
+        edit: impl Fn(&[u8]) -> Result<Vec<u8>, EditError>,
+    ) -> Result<Vec<Device>, ChangeError> {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        // The file itself, so a symlinked authorized_devices stays a link.
+        let path =
+            std::fs::canonicalize(&self.path).map_err(|e| ChangeError::Load(LoadError::Io(e)))?;
+        for _ in 0..EDIT_ATTEMPTS {
+            let (bytes, meta) = read(&path).map_err(ChangeError::Load)?;
+            let new = edit(&bytes).map_err(ChangeError::Edit)?;
+            if new.len() as u64 > MAX_FILE_LEN {
+                return Err(ChangeError::Load(LoadError::Unsafe(format!(
+                    "{} would be longer than {MAX_FILE_LEN} bytes",
+                    path.display()
+                ))));
+            }
+            // Group and others keep read access if they had it; never write.
+            let mode = meta.mode() & 0o644;
+            let tmp = write_temp(&path, &new, mode).map_err(ChangeError::Write)?;
+            // Changed since it was read (a hand edit)? Start again from it.
+            let now = std::fs::metadata(&path).ok().map(|m| Stamp::of(&m));
+            if now != Some(Stamp::of(&meta)) {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+            let renamed = std::fs::rename(&tmp, &path);
+            if let Err(e) = renamed {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ChangeError::Write(e));
+            }
+            // The file is in place: apply it even if the sync fails.
+            let synced = sync_dir(&path);
+            let closed = self.reload_locked(&mut seen);
+            synced.map_err(ChangeError::Write)?;
+            return Ok(closed);
+        }
+        Err(ChangeError::Busy)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -150,38 +327,42 @@ impl Devices {
     /// connections of devices that are gone or whose scope changed.
     /// Returns whether it reloaded.
     pub fn reload_if_changed(&self) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let now = std::fs::metadata(&self.path).ok().map(|m| Stamp::of(&m));
-        {
-            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if *seen == now {
-                return false;
-            }
-            *seen = now;
-            let table = match load(&self.path) {
-                Ok((table, loaded)) => {
-                    *seen = Some(loaded);
-                    log(format_args!(
-                        "reloaded {}: {} trusted devices",
-                        self.path.display(),
-                        table.len()
-                    ));
-                    table
-                }
-                Err(e) => {
-                    // Fail closed: nobody gets in until the file changes
-                    // and loads.
-                    log(format_args!(
-                        "cannot reload {}: {e}; refusing every network connection until it is fixed",
-                        self.path.display()
-                    ));
-                    Table::new()
-                }
-            };
-            *self.table.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(table);
+        if *seen == now {
+            return false;
         }
-        NetworkStats::bump(&self.stats.reloads);
-        self.sweep();
+        *seen = now;
+        self.reload_locked(&mut seen);
         true
+    }
+
+    /// Loads the file, makes it the table and sweeps; returns the devices
+    /// whose connections were closed. The caller holds `seen`.
+    fn reload_locked(&self, seen: &mut Option<Stamp>) -> Vec<Device> {
+        let loaded = match load(&self.path) {
+            Ok((loaded, stamp)) => {
+                *seen = Some(stamp);
+                log(format_args!(
+                    "reloaded {}: {} trusted devices",
+                    self.path.display(),
+                    loaded.table.len()
+                ));
+                loaded
+            }
+            Err(e) => {
+                // Fail closed: nobody gets in until the file changes and
+                // loads.
+                log(format_args!(
+                    "cannot reload {}: {e}; refusing every network connection until it is fixed",
+                    self.path.display()
+                ));
+                Loaded::default()
+            }
+        };
+        *self.loaded.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(loaded);
+        NetworkStats::bump(&self.stats.reloads);
+        self.sweep()
     }
 
     /// Records an open connection of `device`, closed with `close` if the
@@ -201,16 +382,18 @@ impl Devices {
         }
     }
 
-    fn lock_open(&self) -> std::sync::MutexGuard<'_, HashMap<u64, OpenConn>> {
+    fn lock_open(&self) -> MutexGuard<'_, HashMap<u64, OpenConn>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes every open connection whose device isn't trusted as it was.
-    fn sweep(&self) {
-        let table = self.read();
-        let mut open = self.lock_open();
-        open.retain(|_, c| {
-            let same = table
+    /// Closes every open connection whose device isn't trusted as it was;
+    /// returns their devices.
+    fn sweep(&self) -> Vec<Device> {
+        let loaded = self.loaded();
+        let mut closed = Vec::new();
+        self.lock_open().retain(|_, c| {
+            let same = loaded
+                .table
                 .get(&c.device.key)
                 .is_some_and(|d| d.scope == c.device.scope);
             if !same {
@@ -220,15 +403,17 @@ impl Devices {
                 ));
                 (c.close)();
                 NetworkStats::bump(&self.stats.closed_by_reload);
+                closed.push(c.device.clone());
             }
             same
         });
+        closed
     }
 }
 
 impl DeviceLookup for Devices {
     fn is_authorized(&self, key: &PublicKey) -> bool {
-        self.read().contains_key(key)
+        self.loaded().table.contains_key(key)
     }
 
     fn refused(&self, _reject: &Reject) {
@@ -263,8 +448,13 @@ impl Drop for Registration {
     }
 }
 
-/// Reads and parses the file, after checking it is safe to trust.
-fn load(path: &Path) -> Result<(Table, Stamp), LoadError> {
+fn count(open: &HashMap<u64, OpenConn>, key: &PublicKey) -> u32 {
+    let n = open.values().filter(|c| c.device.key == *key).count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Reads the file, after checking it is safe to trust.
+fn read(path: &Path) -> Result<(Vec<u8>, Metadata), LoadError> {
     // Non-blocking, so a FIFO put in its place can't hang the open: the
     // check below refuses anything but a regular file, which reads the same
     // either way.
@@ -286,6 +476,12 @@ fn load(path: &Path) -> Result<(Table, Stamp), LoadError> {
             path.display()
         )));
     }
+    Ok((bytes, meta))
+}
+
+/// Reads and parses the file.
+fn load(path: &Path) -> Result<(Loaded, Stamp), LoadError> {
+    let (bytes, meta) = read(path)?;
     let parsed = baud_auth::authorized_devices::parse(&bytes);
     for e in &parsed.errors {
         log(format_args!(
@@ -295,17 +491,52 @@ fn load(path: &Path) -> Result<(Table, Stamp), LoadError> {
     }
     let table = parsed
         .entries
-        .into_iter()
+        .iter()
         .map(|e| {
             let device = Device {
                 key: e.key.clone(),
                 label: e.label.as_str().to_owned(),
                 scope: e.scope,
             };
-            (e.key, device)
+            (e.key.clone(), device)
         })
         .collect();
-    Ok((table, Stamp::of(&meta)))
+    let loaded = Loaded {
+        table,
+        entries: parsed.entries,
+    };
+    Ok((loaded, Stamp::of(&meta)))
+}
+
+/// Writes `bytes` to a new file next to `path`, synced, with `mode`;
+/// returns its path.
+fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".tmp.{:016x}", u64::from_le_bytes(suffix)));
+    let tmp = path.with_file_name(tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
+        _ => Ok(()),
+    }
 }
 
 fn check_safe(path: &Path, meta: &Metadata) -> Result<(), LoadError> {
