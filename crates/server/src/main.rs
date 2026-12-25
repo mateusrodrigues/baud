@@ -31,6 +31,7 @@ mod unix {
     use baud_server::listener::{DEFAULT_NAME, activation};
     use baud_server::network::{DEFAULT_BIND, DEFAULT_PORT, NetworkConfig, host_key};
     use baud_server::persist::paths;
+    use baud_server::resume::{ResumeConfig, rules};
 
     const USAGE: &str = "\
 Usage: baud-server [OPTIONS]
@@ -71,6 +72,14 @@ Options:
                       others; it is re-read when it changes. The host key
                       clients pin is <server state dir>/host_key, created
                       on first use
+  --resume-rules FILE The trust rules for program resume (default:
+                      $XDG_CONFIG_HOME/baud/resume.toml, else
+                      ~/.config/baud/resume.toml). Without the file, only
+                      the built-in rules apply; a file that fails to load,
+                      or that others can read or write, trusts nothing
+  --no-resume         Don't resume programs or keep resume records: blocks
+                      restored after a restart stay without a program.
+                      Program resume is always off when running as root
   -h, --help          Print this help
   -V, --version       Print the version
 ";
@@ -82,6 +91,8 @@ Options:
         /// Where QUIC listens, if it is on.
         quic: Option<SocketAddr>,
         authorized_devices: Option<PathBuf>,
+        resume_rules: Option<PathBuf>,
+        no_resume: bool,
     }
 
     /// `ADDR` of `--quic-listen`: an IP address, optionally with a port.
@@ -99,9 +110,8 @@ Options:
             })
     }
 
-    /// `$XDG_CONFIG_HOME/baud/authorized_devices`, else under
-    /// `~/.config`.
-    fn default_authorized_devices() -> Option<PathBuf> {
+    /// `$XDG_CONFIG_HOME/baud/<name>`, else under `~/.config`.
+    fn config_file(name: &str) -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -111,7 +121,7 @@ Options:
                     .filter(|p| p.is_absolute())
                     .map(|h| h.join(".config"))
             })?;
-        Some(base.join("baud").join("authorized_devices"))
+        Some(base.join("baud").join(name))
     }
 
     enum Parsed {
@@ -126,6 +136,8 @@ Options:
             state_dir: None,
             quic: None,
             authorized_devices: None,
+            resume_rules: None,
+            no_resume: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -164,11 +176,16 @@ Options:
                 "--authorized-devices" => {
                     out.authorized_devices = Some(value("--authorized-devices")?);
                 }
+                "--resume-rules" => out.resume_rules = Some(value("--resume-rules")?),
+                "--no-resume" => out.no_resume = true,
                 other => return Err(format!("unexpected argument {other:?}")),
             }
         }
         if out.authorized_devices.is_some() && out.quic.is_none() {
             return Err("--authorized-devices needs --quic or --quic-listen".into());
+        }
+        if out.resume_rules.is_some() && out.no_resume {
+            return Err("--resume-rules and --no-resume don't go together".into());
         }
         Ok(Parsed::Run(out))
     }
@@ -234,7 +251,7 @@ Options:
             }
             let devices = match args.authorized_devices {
                 Some(path) => path,
-                None => default_authorized_devices().ok_or(
+                None => config_file("authorized_devices").ok_or(
                     "cannot tell where the config directory is; pass --authorized-devices",
                 )?,
             };
@@ -245,6 +262,17 @@ Options:
                 NetworkConfig::new(devices, config.state_dir.join(host_key::FILE_NAME));
             network.bind = bind;
             config.network = Some(network);
+        }
+        if !args.no_resume {
+            let rules = match args.resume_rules {
+                Some(path) if !path.is_absolute() => {
+                    return Err("--resume-rules must be an absolute path".into());
+                }
+                Some(path) => Some(path),
+                // No config directory: the built-in rules only.
+                None => config_file(rules::RULES_FILE),
+            };
+            config.resume = Some(ResumeConfig::new(rules));
         }
         // A socket handed over by systemd already exists where systemd made
         // it, so there is nothing to create.

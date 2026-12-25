@@ -19,9 +19,19 @@
 //! The lookup is implemented on Linux (procfs); elsewhere no owner can be
 //! confirmed, so every report is rejected.
 //!
-//! This module only keeps records. Nothing here starts or re-runs a
-//! program: that is the resume engine's job, behind its default-deny trust
-//! rules.
+//! The resume engine ([`engine`]) runs once per restored block when the
+//! server starts again: it picks the block's outermost record and runs it
+//! through the seven gates ([`gates`]) against the trust rules ([`rules`]:
+//! the built-in allowlist and `resume.toml`), and starts what passes on the
+//! block's PTY ([`run`]); anything else gets a fresh shell. Records reach a
+//! restart through the resume journal ([`journal`]), and a record is tried
+//! at most once. None of it runs as root.
+
+pub mod engine;
+pub mod gates;
+pub mod journal;
+pub mod rules;
+pub mod run;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +41,7 @@ use baud_osc::resume::{
 };
 pub use baud_osc::resume::{OSC_NUMBER, TOKEN_ENV, Token};
 use baud_vt::{Osc, OscTerminator};
+pub use engine::ResumeConfig;
 use zeroize::Zeroizing;
 
 /// Whether the server runs as root, which turns OSC 7577 off.

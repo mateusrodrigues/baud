@@ -59,10 +59,15 @@ Push relay and distro packaging live in separate repos.
   `daemon::quic`, which bridges QUIC streams into the same connection
   code, and before the handshake completes lets 0-RTT data through only as
   far as a resync request), and OSC 7577 in the server (`resume`: each
-  PTY's token, none as root, and checking a report's owner; it keeps
-  records and resumes nothing yet). The `baud-server` binary
-  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
-  the listener on). Feature `ghostty` switches it to libghostty-vt.
+  PTY's token, none as root, and checking a report's owner; the resume
+  engine in its submodules: the trust rules, built-in and `resume.toml`
+  (`rules`), the seven gates as a pure decision (`gates`), how a resumed
+  program starts (`run`), the 0600 journal that keeps records across
+  restarts (`journal`), and the engine the daemon runs on restored blocks
+  at startup (`engine`)). The `baud-server` binary (`src/main.rs`) starts
+  it and stops on SIGTERM or SIGINT (`--quic` turns the listener on,
+  `--no-resume` program resume off). Feature `ghostty` switches it to
+  libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window

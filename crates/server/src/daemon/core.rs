@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
-use baud_osc::resume::ResumeTable;
+use baud_osc::resume::{ResumeRecord, ResumeTable};
 use baud_osc::status::{self as osc7501, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
@@ -26,6 +26,8 @@ use crate::model::{
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
+use crate::resume::engine::{Engine, Outcome};
+use crate::resume::gates::Reason;
 use crate::resume::{self, Token};
 
 /// What the main loop is sent.
@@ -103,8 +105,8 @@ pub(super) struct LivePane {
     title: Option<String>,
     /// Program status records (OSC 7501).
     status: StatusTable,
-    /// Program resume records (OSC 7577). In memory only for now; nothing
-    /// resumes them yet.
+    /// Program resume records (OSC 7577), journaled when program resume
+    /// is on.
     resume: ResumeTable,
 }
 
@@ -121,6 +123,8 @@ pub(super) struct Core {
     blocks: HashMap<u64, BlockId>,
     /// Threads dropping closed panes.
     reapers: Vec<JoinHandle<()>>,
+    /// The resume engine, when program resume is on.
+    resume: Option<Engine>,
 }
 
 impl Core {
@@ -130,6 +134,7 @@ impl Core {
         bus: EventBus,
         tx: Sender<Msg>,
         config: &DaemonConfig,
+        resume: Option<Engine>,
     ) -> Self {
         let mut core = Self {
             model,
@@ -141,6 +146,7 @@ impl Core {
             next_key: 0,
             blocks: HashMap::new(),
             reapers: Vec::new(),
+            resume,
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -167,6 +173,116 @@ impl Core {
             Msg::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
+    }
+
+    /// Gives every block restored from a previous run a program, when
+    /// program resume is on: its resumed program if its chosen record
+    /// passes the gates, else the default command (in the record's folder,
+    /// if it still is the user's). Each record is marked as tried, durably,
+    /// before its program starts; afterwards the journal keeps only the
+    /// new panes' records, so no loaded record is ever tried again.
+    pub(super) fn restart_restored(&mut self) {
+        let Some(mut engine) = self.resume.take() else {
+            return;
+        };
+        let areas: Vec<(BlockId, CellRect)> = self
+            .model
+            .windows_in(Scope::Server)
+            .into_iter()
+            .flat_map(|w| self.model.window(w).expect("listed").cells())
+            .filter(|(b, _)| self.model.block(*b).is_some_and(|b| b.terminal().is_none()))
+            .collect();
+        let mut events = Vec::new();
+        for (block, area) in areas {
+            let size = Size::new(area.cols, area.rows);
+            let (live, resumed, reason) = match engine.outcome(block) {
+                Outcome::Resume { owner, plan } => {
+                    if let Err(e) = engine.mark_attempted(block, owner) {
+                        log(format_args!(
+                            "{block}: cannot journal the resume attempt: {e}"
+                        ));
+                        let live = self.spawn_fresh(block, Some(&plan.cwd), size);
+                        (live, false, Some(Reason::JournalFailed))
+                    } else {
+                        let cmd = resume::run::command(&plan, engine.shell());
+                        match self.spawn(&cmd, size) {
+                            Ok(live) => (Some(live), true, None),
+                            Err(e) => {
+                                log(format_args!("{block}: cannot resume: {}", e.message));
+                                let live = self.spawn_fresh(block, Some(&plan.cwd), size);
+                                (live, false, Some(Reason::StartFailed))
+                            }
+                        }
+                    }
+                }
+                Outcome::Fresh { cwd, reason } => {
+                    (self.spawn_fresh(block, cwd.as_deref(), size), false, reason)
+                }
+            };
+            match (resumed, reason) {
+                (true, _) => log(format_args!("{block}: resumed its program")),
+                (false, Some(r)) => log(format_args!("{block}: not resumed ({r})")),
+                (false, None) => {}
+            }
+            let Some(live) = live else { continue };
+            self.adopt(block, live);
+            let window = self.model.block(block).expect("exists").window();
+            events.push(Event::BlockRestarted {
+                session: self.session_of(block),
+                window,
+                block,
+                resumed,
+                reason: reason.map(Reason::as_str),
+            });
+        }
+        self.resume = Some(engine);
+        self.compact_resume();
+        self.commit(events);
+    }
+
+    /// Starts the default command for a restored block, in `cwd` if given
+    /// and it can, else where new blocks start. `None` if it can't start.
+    fn spawn_fresh(
+        &mut self,
+        block: BlockId,
+        cwd: Option<&std::path::Path>,
+        size: Size,
+    ) -> Option<LivePane> {
+        if let Some(cwd) = cwd {
+            let mut cmd = self.command.clone();
+            cmd.cwd(cwd);
+            if let Ok(live) = self.spawn(&cmd, size) {
+                return Some(live);
+            }
+        }
+        let cmd = self.command.clone();
+        match self.spawn(&cmd, size) {
+            Ok(live) => Some(live),
+            Err(e) => {
+                log(format_args!(
+                    "{block}: cannot start a program: {}",
+                    e.message
+                ));
+                None
+            }
+        }
+    }
+
+    /// Rewrites the resume journal with only the live panes' records.
+    fn compact_resume(&mut self) {
+        let Some(engine) = &mut self.resume else {
+            return;
+        };
+        let model = &self.model;
+        let records: Vec<(BlockId, &ResumeRecord)> = model
+            .blocks_in(Scope::Server)
+            .into_iter()
+            .filter_map(|b| Some((b, model.block(b)?.terminal()?)))
+            .flat_map(|(b, live)| live.resume.iter().map(move |r| (b, r)))
+            .collect();
+        if let Err(e) = engine.rewrite(records) {
+            log(format_args!("cannot rewrite the resume journal: {e}"));
+        }
     }
 
     /// Stops every program and records the model a last time. The blocks
@@ -474,6 +590,15 @@ impl Core {
         if changes.is_empty() {
             return;
         }
+        // Durable before anyone hears of it.
+        if let Some(engine) = &mut self.resume {
+            if let Err(e) = engine.changed(block, &changes) {
+                log(format_args!("cannot journal {block}'s resume records: {e}"));
+            }
+            if engine.wants_compacting() {
+                self.compact_resume();
+            }
+        }
         let changes = changes.iter().map(Into::into).collect();
         if let Some(e) = Event::pane(&self.model, block, PaneChange::Resume(changes)) {
             self.bus.publish(e);
@@ -587,14 +712,27 @@ impl Core {
             .expect("the block was just made");
     }
 
-    /// Stops the programs of removed blocks.
+    /// Stops the programs of removed blocks. Their resume records go: a
+    /// block that closes (its program exited, or a person closed it) has
+    /// nothing to resume.
     fn drop_blocks(&mut self, removed: Removed<LivePane>) {
-        let panes: Vec<LivePane> = removed
+        let panes: Vec<(BlockId, LivePane)> = removed
             .blocks
             .into_iter()
-            .filter_map(|b| b.into_terminal())
+            .filter_map(|b| Some((b.id(), b.into_terminal()?)))
             .collect();
-        self.reap(panes);
+        if let Some(engine) = &mut self.resume {
+            let had_records = panes
+                .iter()
+                .filter(|(_, live)| !live.resume.is_empty())
+                .map(|(b, _)| *b);
+            if let Err(e) = engine.dropped(had_records) {
+                log(format_args!(
+                    "cannot journal closed blocks' resume records: {e}"
+                ));
+            }
+        }
+        self.reap(panes.into_iter().map(|(_, live)| live).collect());
     }
 
     /// Drops panes on their own threads: dropping one kills its program,

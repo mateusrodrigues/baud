@@ -173,6 +173,19 @@ pub enum Event {
         block: BlockId,
         cwd: PathBuf,
     },
+    /// A block restored from before the server restarted got a program
+    /// again: its resume record's (`resumed`), or a fresh one, the default
+    /// command. `reason` says why a fresh one, when the block had a resume
+    /// record that wasn't resumed (a name such as `no_rule`, see
+    /// [`Reason`](crate::resume::gates::Reason)); `None` when it had no
+    /// record. The record itself never goes on the bus.
+    BlockRestarted {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+        resumed: bool,
+        reason: Option<&'static str>,
+    },
     /// The block's process exited.
     ProcessExited {
         session: SessionId,
@@ -217,6 +230,7 @@ pub enum EventKind {
     StatusChanged,
     ResumeChanged,
     CwdChanged,
+    BlockRestarted,
     ProcessExited,
     ClientConnected,
     ClientDisconnected,
@@ -309,6 +323,7 @@ impl Event {
             Self::StatusChanged { .. } => EventKind::StatusChanged,
             Self::ResumeChanged { .. } => EventKind::ResumeChanged,
             Self::CwdChanged { .. } => EventKind::CwdChanged,
+            Self::BlockRestarted { .. } => EventKind::BlockRestarted,
             Self::ProcessExited { .. } => EventKind::ProcessExited,
             Self::ClientConnected { .. } => EventKind::ClientConnected,
             Self::ClientDisconnected { .. } => EventKind::ClientDisconnected,
@@ -372,6 +387,12 @@ impl Event {
                 ..
             }
             | Self::CwdChanged {
+                session,
+                window,
+                block,
+                ..
+            }
+            | Self::BlockRestarted {
                 session,
                 window,
                 block,

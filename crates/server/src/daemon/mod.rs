@@ -67,15 +67,24 @@
 //! pane, in memory only, and every change to it is published as one
 //! [`Event::StatusChanged`]. The table goes with the block when its program
 //! exits; saving done and error records across restarts is not done yet.
-//! Its program resume table (OSC 7577) sits next to it, in memory only for
-//! now; each change is published as one [`Event::ResumeChanged`] naming
-//! only the records' owners. The main loop checks each report's owner (the
-//! server's user, in the pane's session) before the table takes it, and
-//! nothing resumes a record yet. Each pane's first process gets a fresh
-//! token, unless the server runs as root (see [`crate::resume`]).
+//! Its program resume table (OSC 7577) sits next to it; each change is
+//! published as one [`Event::ResumeChanged`] naming only the records'
+//! owners. The main loop checks each report's owner (the server's user, in
+//! the pane's session) before the table takes it. Each pane's first process
+//! gets a fresh token, unless the server runs as root (see
+//! [`crate::resume`]).
 //!
-//! Blocks restored from a previous run have no pane: they keep their place in
-//! the layout and list as not running until resume (#69) restarts them.
+//! Blocks restored from a previous run have no pane: they keep their place
+//! in the layout and list as not running. With program resume on
+//! ([`DaemonConfig::resume`]), [`Daemon::run`] starts a program for each
+//! before it serves anyone: the program a resume record names, if one
+//! passes the trust rules and the gates of [`crate::resume::gates`], else
+//! the default command; each gets an [`Event::BlockRestarted`]. Resume
+//! records then go to the resume journal as they change, fsynced before
+//! their event is published, and a record is marked as tried, durably,
+//! before its program starts.
+//!
+//! [`Event::BlockRestarted`]: crate::events::Event::BlockRestarted
 //!
 //! # The data plane
 //!
@@ -142,6 +151,8 @@ use crate::network::{NetworkConfig, NetworkStats};
 use crate::pane::PaneConfig;
 use crate::persist::{self, PersistError, Recovery, Store};
 use crate::pty::PtyCommand;
+use crate::resume::ResumeConfig;
+use crate::resume::engine::Engine;
 
 use self::core::{Core, Msg};
 pub use self::data::DataStats;
@@ -180,6 +191,12 @@ pub struct DaemonConfig {
     /// doesn't start unless the listener can: its host key, its
     /// authorized_devices file and its UDP socket.
     pub network: Option<NetworkConfig>,
+    /// Program resume, off (`None`) by default. When set, each block's
+    /// resume records are kept in the resume journal, and when the daemon
+    /// runs, every block restored from a previous run gets a program
+    /// again: its resumed program if a record passes the trust rules, else
+    /// [`command`](Self::command). Off, restored blocks stay not running.
+    pub resume: Option<ResumeConfig>,
 }
 
 impl DaemonConfig {
@@ -194,6 +211,7 @@ impl DaemonConfig {
             persist: persist::Options::default(),
             stop_on_signals: false,
             network: None,
+            resume: None,
         }
     }
 
@@ -321,10 +339,20 @@ impl Daemon {
         let (store, model) =
             Store::open(&config.state_dir, config.persist.clone()).map_err(StartError::Persist)?;
         let recovery = store.recovery().clone();
+        let resume = match &config.resume {
+            Some(c) => {
+                let (engine, notes) = Engine::start(c, &config.state_dir)?;
+                for note in notes {
+                    log(format_args!("{note}"));
+                }
+                Some(engine)
+            }
+            None => None,
+        };
         let network = config.network.as_ref().map(Network::start).transpose()?;
         let bus = EventBus::new();
         let (tx, rx) = mpsc::channel();
-        let core = Core::new(model, store, bus.clone(), tx.clone(), &config);
+        let core = Core::new(model, store, bus.clone(), tx.clone(), &config, resume);
         Ok(Self {
             listener,
             core,
@@ -397,6 +425,8 @@ impl Daemon {
             wake,
             _signals,
         } = self;
+        // Restored blocks get their programs back before anyone connects.
+        core.restart_restored();
         let conns = Connections {
             stats,
             ..Connections::default()

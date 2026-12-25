@@ -100,27 +100,12 @@ pub(super) fn command(cmd: &PtyCommand, slave: CString) -> io::Result<Command> {
     let mut env = child_env(std::env::vars_os(), &cmd.env);
     let passwd = Passwd::current();
 
-    let shell = env
-        .get(OsStr::new("SHELL"))
-        .filter(|shell| is_executable(Path::new(shell)))
-        .cloned()
-        .or_else(|| {
-            passwd
-                .as_ref()
-                .map(|p| p.shell.clone())
-                .filter(|shell| is_executable(Path::new(shell)))
-        })
-        .unwrap_or_else(|| "/bin/sh".into());
+    let shell = shell_from(&env, passwd.as_ref());
     env.entry("SHELL".into()).or_insert_with(|| shell.clone());
 
     let dir: PathBuf = match &cmd.cwd {
         Some(cwd) => cwd.clone(),
-        None => env
-            .get(OsStr::new("HOME"))
-            .cloned()
-            .or_else(|| passwd.as_ref().map(|p| p.home.clone()))
-            .unwrap_or_else(|| "/".into())
-            .into(),
+        None => home_from(&env, passwd.as_ref()).unwrap_or_else(|| "/".into()),
     };
 
     let mut command = match &cmd.program {
@@ -136,7 +121,9 @@ pub(super) fn command(cmd: &PtyCommand, slave: CString) -> io::Result<Command> {
         Some(program) => {
             let path = resolve(program, &dir, env.get(OsStr::new("PATH")))?;
             let mut command = Command::new(path);
-            command.arg0(program).args(&cmd.args);
+            command
+                .arg0(cmd.arg0.as_ref().unwrap_or(program))
+                .args(&cmd.args);
             command
         }
     };
@@ -240,6 +227,43 @@ fn resolve(program: &OsStr, dir: &Path, path: Option<&OsString>) -> io::Result<P
                 format!("{} not found on PATH", Path::new(program).display()),
             )
         })
+}
+
+/// The shell a login shell runs: `SHELL` from `env` if it is executable,
+/// else the passwd entry's shell if it is, else `/bin/sh`.
+fn shell_from(env: &BTreeMap<OsString, OsString>, passwd: Option<&Passwd>) -> OsString {
+    env.get(OsStr::new("SHELL"))
+        .filter(|shell| is_executable(Path::new(shell)))
+        .cloned()
+        .or_else(|| {
+            passwd
+                .map(|p| p.shell.clone())
+                .filter(|shell| is_executable(Path::new(shell)))
+        })
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// The home directory: `HOME` from `env`, else the passwd entry's.
+fn home_from(env: &BTreeMap<OsString, OsString>, passwd: Option<&Passwd>) -> Option<PathBuf> {
+    env.get(OsStr::new("HOME"))
+        .cloned()
+        .or_else(|| passwd.map(|p| p.home.clone()))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The shell a child started with the server's own environment gets as its
+/// login shell, as [`command`] picks it.
+pub(super) fn user_shell() -> PathBuf {
+    let env = child_env(std::env::vars_os(), &[]);
+    shell_from(&env, Passwd::current().as_ref()).into()
+}
+
+/// The home directory a child started with the server's own environment
+/// starts in, as [`command`] picks it.
+pub(super) fn user_home() -> Option<PathBuf> {
+    let env = child_env(std::env::vars_os(), &[]);
+    home_from(&env, Passwd::current().as_ref())
 }
 
 fn is_executable(path: &Path) -> bool {
