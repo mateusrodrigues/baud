@@ -2,13 +2,19 @@
 //! See the [daemon docs](super) for who sends what here.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
+use baud_auth::scope::SessionUuid;
+use baud_osc::clipboard::{self as osc52, ClipboardOp, Selections};
+use baud_osc::cwd as osc7;
 use baud_osc::resume::ResumeTable;
-use baud_osc::status::{self as osc7501, StatusReport, StatusTable};
+use baud_osc::status::{self as osc7501, ProgressReport, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
 use baud_proto::methods::session as proto;
@@ -16,6 +22,7 @@ use baud_vt::OscTerminator;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::clipboard::{self, Recipient};
 use super::data::Tap;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
@@ -23,6 +30,7 @@ use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
     Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
 };
+use crate::network::Reach;
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
 use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
@@ -40,12 +48,20 @@ pub(super) enum Msg {
         label: Option<Label>,
         reply: SyncSender<ClientId>,
     },
+    /// A connection that switched to frames, and may be handed clipboard
+    /// writes. Comes after the client's `Connect`, from the same thread.
+    Frames {
+        client: ClientId,
+        recipient: Recipient,
+    },
     /// A connection closed.
     Disconnect(ClientId),
     /// A connection asks for a running block's pane, to stream it or read
-    /// its terminal.
+    /// its terminal. The target is resolved within `reach` (see
+    /// [`Core::resolve_within`]).
     Lookup {
         target: String,
+        reach: Reach,
         reply: SyncSender<Result<PaneAccess, ErrorObject>>,
     },
     /// A pane reported something. `key` names the pane, not the block: a
@@ -58,7 +74,8 @@ pub(super) enum Msg {
 /// Calls the main loop answers, with their typed params.
 pub(super) enum Call {
     SessionCreate(proto::SessionCreateParams),
-    SessionList,
+    /// Lists the sessions `reach` reaches.
+    SessionList(Reach),
     SessionClose(proto::SessionCloseParams),
     NewWindow(proto::NewWindowParams),
     NewSplit(proto::NewSplitParams),
@@ -70,6 +87,11 @@ pub(super) enum Call {
 /// input to it and read its terminal, without the main loop.
 pub(super) struct PaneAccess {
     pub(super) block: BlockId,
+    /// The block's session when it was looked up. No call moves a block to
+    /// another session yet (the model can: `move_block`, `swap_blocks`); one
+    /// that does must re-check, or end, subscriptions that per-session
+    /// grants hold on it, since input is checked against this.
+    pub(super) session: SessionId,
     pub(super) tap: Arc<Tap>,
     pub(super) input: PaneInput,
     pub(super) reader: PaneReader,
@@ -85,6 +107,16 @@ pub(super) enum PaneReport {
     Status(StatusReport),
     /// A new shell prompt (OSC 133 A).
     Prompt,
+    /// An OSC 9;4 progress report.
+    Progress(ProgressReport),
+    /// The working directory a shell reported with OSC 7, on this machine.
+    /// Only when the server's config opts in.
+    Cwd(PathBuf),
+    /// An OSC 52 clipboard write, for the active client.
+    Clipboard {
+        selections: Selections,
+        data: Vec<u8>,
+    },
     /// An OSC 7577 report whose MAC and time passed, checked on the pane
     /// thread.
     Resume(Box<resume::Report>),
@@ -101,6 +133,8 @@ pub(super) struct LivePane {
     /// The size the pane was last given, in cells.
     size: Size,
     title: Option<String>,
+    /// The working directory last reported with OSC 7.
+    cwd: Option<PathBuf>,
     /// Program status records (OSC 7501).
     status: StatusTable,
     /// Program resume records (OSC 7577). In memory only for now; nothing
@@ -121,6 +155,12 @@ pub(super) struct Core {
     blocks: HashMap<u64, BlockId>,
     /// Threads dropping closed panes.
     reapers: Vec<JoinHandle<()>>,
+    /// This machine's name, when OSC 7 reports are on (see
+    /// [`DaemonConfig::cwd_reports`]): a report naming another host is
+    /// ignored.
+    cwd_host: Option<Arc<str>>,
+    /// Frames connections that may be handed clipboard writes (OSC 52).
+    recipients: HashMap<ClientId, Recipient>,
 }
 
 impl Core {
@@ -141,6 +181,8 @@ impl Core {
             next_key: 0,
             blocks: HashMap::new(),
             reapers: Vec::new(),
+            cwd_host: config.cwd_reports.then(|| Arc::from(host_name())),
+            recipients: HashMap::new(),
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -159,9 +201,16 @@ impl Core {
                 self.commit(vec![Event::ClientConnected { client }]);
                 let _ = reply.send(client);
             }
+            Msg::Frames { client, recipient } => {
+                self.recipients.insert(client, recipient);
+            }
             Msg::Disconnect(client) => self.disconnect(client),
-            Msg::Lookup { target, reply } => {
-                let _ = reply.send(self.lookup(&target));
+            Msg::Lookup {
+                target,
+                reach,
+                reply,
+            } => {
+                let _ = reply.send(self.lookup(&target, reach));
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
             Msg::Shutdown => return ControlFlow::Break(()),
@@ -188,7 +237,7 @@ impl Core {
     fn call(&mut self, call: Call) -> CallResult {
         match call {
             Call::SessionCreate(p) => self.session_create(p),
-            Call::SessionList => json(&self.session_list()),
+            Call::SessionList(reach) => json(&self.session_list(reach)),
             Call::SessionClose(p) => {
                 let session = self
                     .model
@@ -314,11 +363,15 @@ impl Core {
         })
     }
 
-    fn session_list(&self) -> proto::SessionListResult {
+    fn session_list(&self, reach: Reach) -> proto::SessionListResult {
         let label = |l: Option<&Label>| l.map(|l| l.as_str().to_owned());
         let sessions = self
             .model
             .sessions()
+            .filter(|s| match reach {
+                Reach::All => true,
+                Reach::Session(id) => s.id() == session_id(id),
+            })
             .map(|s| proto::SessionInfo {
                 id: s.id().to_string(),
                 label: label(s.label()),
@@ -371,8 +424,8 @@ impl Core {
         json(&result)
     }
 
-    fn lookup(&self, target: &str) -> Result<PaneAccess, ErrorObject> {
-        let block = self.resolve_block(target)?;
+    fn lookup(&self, target: &str, reach: Reach) -> Result<PaneAccess, ErrorObject> {
+        let block = self.resolve_within(target, reach)?;
         let live = self
             .model
             .block(block)
@@ -380,6 +433,7 @@ impl Core {
             .ok_or_else(|| not_running(block))?;
         Ok(PaneAccess {
             block,
+            session: self.session_of(block),
             tap: Arc::clone(&live.tap),
             input: live.pane.input(),
             reader: live.pane.reader(),
@@ -387,6 +441,7 @@ impl Core {
     }
 
     fn disconnect(&mut self, client: ClientId) {
+        self.recipients.remove(&client);
         let Ok(c) = self.model.disconnect_client(client) else {
             return;
         };
@@ -422,6 +477,34 @@ impl Core {
             }
             PaneReport::Prompt => {
                 self.status_changed(block, StatusTable::prompt);
+            }
+            PaneReport::Progress(p) => {
+                self.status_changed(block, |t| t.apply_progress(p));
+            }
+            PaneReport::Cwd(cwd) => {
+                let Some(live) = self.model.terminal_mut(block) else {
+                    return;
+                };
+                if live.cwd.as_ref() == Some(&cwd) {
+                    return;
+                }
+                live.cwd = Some(cwd.clone());
+                if let Some(e) = Event::pane(&self.model, block, PaneChange::Cwd(cwd)) {
+                    self.bus.publish(e);
+                }
+            }
+            PaneReport::Clipboard { selections, data } => {
+                let session = self.session_of(block);
+                let reaches = |reach| match reach {
+                    Reach::All => true,
+                    Reach::Session(id) => session_id(id) == session,
+                };
+                let Some(to) = clipboard::active(&self.recipients, reaches) else {
+                    return;
+                };
+                if let Some(frame) = clipboard::notification(block, selections, &data) {
+                    to.outbox.set_clipboard(frame);
+                }
             }
             PaneReport::Resume(report) => self.resume_changed(block, *report),
             PaneReport::Exited(status) => {
@@ -541,16 +624,19 @@ impl Core {
         let key = self.next_key;
         self.next_key += 1;
         let tx = self.tx.clone();
+        let cwd_host = self.cwd_host.clone();
         // A program that sets the same title over and over (every prompt,
-        // say) shouldn't queue a message each time.
+        // say) shouldn't queue a message each time; nor a shell that reports
+        // its folder at every prompt.
         let mut last_title = None;
+        let mut last_cwd = None;
         let tap = Tap::new();
         let output = {
             let tap = Arc::clone(&tap);
             move |bytes| tap.output(bytes)
         };
         let events = move |event: PaneEvent| {
-            let Some(report) = report(&event, token.as_ref()) else {
+            let Some(report) = report(&event, token.as_ref(), cwd_host.as_deref()) else {
                 return;
             };
             if let PaneReport::Title(t) = &report {
@@ -558,6 +644,12 @@ impl Core {
                     return;
                 }
                 last_title = Some(t.clone());
+            }
+            if let PaneReport::Cwd(c) = &report {
+                if last_cwd.as_ref() == Some(c) {
+                    return;
+                }
+                last_cwd = Some(c.clone());
             }
             // The main loop may be gone at shutdown; nothing to do then.
             let _ = tx.send(Msg::Pane { key, report });
@@ -575,6 +667,7 @@ impl Core {
             tap,
             size,
             title: None,
+            cwd: None,
             status: StatusTable::new(),
             resume: ResumeTable::new(),
         })
@@ -635,6 +728,30 @@ impl Core {
             .map_err(resolve_error)
     }
 
+    /// Resolves a block target for a call that may reach only `reach`.
+    ///
+    /// For a per-session grant the target is resolved among the session's
+    /// blocks only (so a label, position or ID suffix counts within it), and
+    /// the block found must be in the session (a full ID resolves anywhere,
+    /// so this check is what stops one). Every failure but ambiguity, which
+    /// can only list the session's own blocks, is the same
+    /// `permission_denied`, whether the target names a block elsewhere or
+    /// nothing at all: nothing outside the grant shows through.
+    fn resolve_within(&self, target: &str, reach: Reach) -> Result<BlockId, ErrorObject> {
+        let session = match reach {
+            Reach::All => return self.resolve_block(target),
+            Reach::Session(id) => session_id(id),
+        };
+        match self.model.resolve_block(target, Scope::Session(session)) {
+            Ok(block) if self.session_of(block) == session => Ok(block),
+            Err(e @ ResolveError::Ambiguous { .. }) => Err(resolve_error(e)),
+            Ok(_) | Err(ResolveError::NotFound(_)) => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("{target:?} names no block this device's session grant reaches"),
+            )),
+        }
+    }
+
     /// The session of an existing block.
     fn session_of(&self, block: BlockId) -> SessionId {
         let window = self.model.block(block).expect("exists").window();
@@ -644,15 +761,20 @@ impl Core {
 
 /// The report a pane event becomes, if the main loop cares about it. Runs
 /// on the pane thread, so OSC 7501 and 7577 are parsed there and only
-/// valid (for 7577, authenticated) reports reach the main loop. `token` is
-/// the PTY's OSC 7577 token; without one every OSC 7577 sequence is
-/// ignored.
-fn report(event: &PaneEvent, token: Option<&Token>) -> Option<PaneReport> {
+/// valid (for 7577, authenticated) reports reach the main loop; so are
+/// OSC 7, 52 and 9;4. `token` is the PTY's OSC 7577 token; without one
+/// every OSC 7577 sequence is ignored. `cwd_host` is this machine's name
+/// when OSC 7 reports are on; without one they are ignored.
+fn report(event: &PaneEvent, token: Option<&Token>, cwd_host: Option<&str>) -> Option<PaneReport> {
     match event {
         PaneEvent::Exited(status) => Some(PaneReport::Exited(*status)),
         PaneEvent::Osc { .. } => {
             let osc = event.as_osc()?;
-            match osc.number()? {
+            let number = osc.number()?;
+            // OSC 133, 7, 52 and 9;4 cut short by another escape sequence
+            // may be missing their end (a path, base64 data): not reports.
+            let whole = osc.terminator != OscTerminator::Esc;
+            match number {
                 // OSC 0 sets the icon name and title, OSC 2 the title.
                 0 | 2 => Some(PaneReport::Title(
                     String::from_utf8_lossy(osc.payload()).into_owned(),
@@ -680,14 +802,39 @@ fn report(event: &PaneEvent, token: Option<&Token>) -> Option<PaneReport> {
                 }
                 // OSC 133 A: a new prompt, which ends idle, working and
                 // blocked records.
-                133 => {
+                133 if whole => {
                     let p = osc.payload();
                     (p == b"A" || p.starts_with(b"A;")).then_some(PaneReport::Prompt)
                 }
+                osc7501::PROGRESS_OSC_NUMBER if whole => {
+                    osc7501::parse_progress(osc.data).map(PaneReport::Progress)
+                }
+                osc7::OSC_NUMBER if whole => {
+                    let host = cwd_host?;
+                    let r = osc7::parse(osc.data)?;
+                    r.is_local(host)
+                        .then(|| PaneReport::Cwd(PathBuf::from(OsString::from_vec(r.path))))
+                }
+                // Reads are never answered: no program reads a client's
+                // clipboard.
+                osc52::OSC_NUMBER if whole => match osc52::parse(osc.data)? {
+                    ClipboardOp::Write { selections, data } => {
+                        Some(PaneReport::Clipboard { selections, data })
+                    }
+                    ClipboardOp::Read { .. } => None,
+                },
                 _ => None,
             }
         }
     }
+}
+
+/// This machine's name, as OSC 7 reports name it; empty if it has none.
+fn host_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn json<T: Serialize>(value: &T) -> CallResult {
@@ -721,6 +868,11 @@ fn cell_area(a: CellRect) -> proto::CellArea {
         cols: a.cols,
         rows: a.rows,
     }
+}
+
+/// The model's ID of the session a per-session grant names.
+fn session_id(uuid: SessionUuid) -> SessionId {
+    SessionId::from_uuid(uuid::Uuid::from_bytes(uuid.0))
 }
 
 /// The error for a block with no running program to stream or read.

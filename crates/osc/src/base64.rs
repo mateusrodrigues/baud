@@ -44,6 +44,26 @@ pub(crate) fn decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encodes `data` as standard, padded base64.
+pub(crate) fn encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let mut n = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            n |= u32::from(b) << (16 - 8 * i);
+        }
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn sextet(c: u8) -> Option<u8> {
     Some(match c {
         b'A'..=b'Z' => c - b'A',
@@ -57,7 +77,7 @@ fn sextet(c: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode;
+    use super::{decode, encode};
 
     fn ok(input: &str) -> Vec<u8> {
         decode(input.as_bytes()).unwrap_or_else(|| panic!("{input:?} should decode"))
@@ -79,6 +99,24 @@ mod tests {
             assert_eq!(ok(enc.trim_end_matches('=')), dec.as_bytes(), "{enc}");
         }
         assert_eq!(ok("+/+/"), [0xfb, 0xff, 0xbf]);
+    }
+
+    #[test]
+    fn encodes_rfc_4648_vectors_and_round_trips() {
+        for (enc, dec) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(encode(dec.as_bytes()), enc);
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(decode(encode(&all).as_bytes()).unwrap(), all);
+        assert_eq!(encode(&[0xfb, 0xff, 0xbf]), "+/+/");
     }
 
     #[test]

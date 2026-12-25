@@ -218,6 +218,7 @@ fn method_params_and_results_validate() {
                 name: "baud-server".into(),
                 version: "0.1.0".into(),
             },
+            scope: "full".into(),
         })
         .unwrap(),
     );
@@ -341,10 +342,43 @@ fn integer_bounds_match_rust_types() {
     assert!(serde_json::from_value::<HelloParams>(range(json!(u32::MAX))).is_ok());
     assert!(serde_json::from_value::<HelloParams>(range(json!(u64::from(u32::MAX) + 1))).is_err());
 
-    let result =
-        |protocol: Value| json!({"protocol": protocol, "server": {"name": "a", "version": "b"}});
+    let result = |protocol: Value| json!({"protocol": protocol, "server": {"name": "a", "version": "b"}, "scope": "full"});
     let file = method_file::<Hello>("result");
     assert_valid(&file, &result(json!(u32::MAX)));
     assert_invalid(&file, &result(json!(u64::from(u32::MAX) + 1)));
     assert_invalid(&file, &result(json!(-1)));
+}
+
+#[test]
+fn server_notifications_validate_and_round_trip() {
+    use baud_proto::methods::client::{Selection, SetClipboard, SetClipboardParams};
+    use baud_proto::methods::{ServerNotification, notifications};
+
+    let file = format!("notifications/{}.params.json", SetClipboard::NAME);
+    let params = SetClipboardParams {
+        block: "0190d4a0-0000-7000-8000-000000000001".into(),
+        selections: vec![Selection::Clipboard, Selection::Primary],
+        data: "aGVsbG8=".into(),
+    };
+    let n = Notification::server::<SetClipboard>(&params);
+    let wire = serde_json::to_value(&n).unwrap();
+    assert_valid("jsonrpc/notification.json", &wire);
+    assert_eq!(wire["method"], "client.set_clipboard");
+    assert_valid(&file, &wire["params"]);
+    let back: Notification = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.server_params::<SetClipboard>().unwrap(), params);
+
+    let p = |selections: Value| json!({"block": "b", "selections": selections, "data": ""});
+    assert_valid(&file, &p(json!(["primary"])));
+    assert_invalid(&file, &p(json!([])));
+    assert_invalid(&file, &p(json!(["secondary"])));
+    assert_invalid(&file, &p(json!(["clipboard", "primary", "clipboard"])));
+    assert_invalid(&file, &p(json!(["clipboard", "clipboard"])));
+    assert_invalid(&file, &json!({"block": "b", "selections": ["clipboard"]}));
+
+    // Notifications are not methods: api.list doesn't offer them.
+    for n in notifications() {
+        assert!(baud_proto::methods::is_valid_name(n.name), "{}", n.name);
+        assert!(baud_proto::methods::find(n.name).is_none(), "{}", n.name);
+    }
 }

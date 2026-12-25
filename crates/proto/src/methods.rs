@@ -7,7 +7,17 @@
 //! over the data plane ([`block`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
+//! The server also sends notifications of its own ([`ServerNotification`]):
+//! so far `client.set_clipboard` ([`client`]). They get no response and
+//! aren't in `api.list`, which lists what clients may call.
+//!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
+//!
+//! Every method declares what it needs from the caller's access scope
+//! ([`Method::ACCESS`], an [`Access`]). The constant has no default, so a
+//! method that doesn't declare one doesn't compile. The server checks it on
+//! every request before the method runs, and `spec/scopes.md`, the table of
+//! every method against every scope, is generated from these declarations.
 
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::de::DeserializeOwned;
@@ -16,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::version::{ProtocolVersion, VersionRange};
 
 pub mod block;
+pub mod client;
 pub mod session;
 
 /// A control plane method.
@@ -24,9 +35,103 @@ pub trait Method {
     const NAME: &'static str;
     /// One line for `baud api list`.
     const SUMMARY: &'static str;
+    /// What the caller's scope must grant for the call to run.
+    const ACCESS: Access;
     type Params: Serialize + DeserializeOwned + JsonSchema;
     type Result: Serialize + DeserializeOwned + JsonSchema;
 }
+
+/// A notification the server sends to a client: no `id` and no response.
+/// Its schema is generated like a method's params, under
+/// `spec/schemas/notifications/`.
+pub trait ServerNotification {
+    /// The wire name, such as `client.set_clipboard`.
+    const NAME: &'static str;
+    /// One line for the spec.
+    const SUMMARY: &'static str;
+    type Params: Serialize + DeserializeOwned + JsonSchema;
+}
+
+/// A server notification's name, summary and params schema.
+#[derive(Clone, Copy)]
+pub struct NotificationInfo {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params_schema: fn() -> Schema,
+}
+
+impl NotificationInfo {
+    pub fn of<N: ServerNotification>() -> Self {
+        NotificationInfo {
+            name: N::NAME,
+            summary: N::SUMMARY,
+            params_schema: || schema_for!(N::Params),
+        }
+    }
+}
+
+/// Every notification the server sends, sorted by name.
+pub fn notifications() -> Vec<NotificationInfo> {
+    let mut v = vec![NotificationInfo::of::<client::SetClipboard>()];
+    v.sort_by_key(|n| n.name);
+    v
+}
+
+/// What a call needs from the caller's access scope: one of the columns of
+/// the server security model's scope table, plus [`Access::Connection`] for
+/// the calls every authenticated connection may make.
+///
+/// Which scope grants what is the server's decision (it checks every
+/// request, never the client); `spec/scopes.md` shows the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Nothing beyond an authenticated connection: the handshake and
+    /// introspection. These reveal nothing about sessions.
+    Connection,
+    /// Read output and state of sessions ("Read output"). A per-session
+    /// grant may, for its own session only.
+    Read(Target),
+    /// Send input to a block ("Send input"). A per-session grant may with
+    /// base scope `input`, in its own session only.
+    Input(Target),
+    /// Start, close or lay out sessions, windows and blocks ("Start or kill
+    /// sessions").
+    Sessions,
+    /// The server's own API and config ("Server API and config").
+    Server,
+    /// Pair or revoke devices, or change their scopes.
+    Devices,
+}
+
+/// Which session a [`Access::Read`] or [`Access::Input`] call touches: what
+/// a per-session grant (`session:<uuid>:…`) is checked against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The block the `block` param names. The server resolves the target
+    /// within the grant's session, then checks the block it found is in
+    /// it, so no form of target (ID, label, position, suffix) reaches past
+    /// the grant.
+    BlockParam,
+    /// A pane handle this connection got from `block.subscribe`, which
+    /// checked the block when it gave the handle out.
+    PaneHandle,
+    /// Every session: the server leaves out of the result whatever the
+    /// grant doesn't reach.
+    Filtered,
+}
+
+/// What an input frame needs: it writes to the pane.
+pub const INPUT_FRAME_ACCESS: Access = Access::Input(Target::PaneHandle);
+/// What an ack frame needs: it only paces the pane's output.
+pub const ACK_FRAME_ACCESS: Access = Access::Read(Target::PaneHandle);
+
+/// The data plane frames a client sends, by the name `spec/scopes.md`
+/// gives them, with what each needs. Output, snapshot and closed frames
+/// come from the server only.
+pub const DATA_PLANE: &[(&str, Access)] = &[
+    ("input frame", INPUT_FRAME_ACCESS),
+    ("ack frame", ACK_FRAME_ACCESS),
+];
 
 /// Params for a method that takes none. Sent as `{}` or left out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -88,10 +193,17 @@ pub struct HelloResult {
     #[schemars(range(max = u32::MAX))]
     pub protocol: ProtocolVersion,
     pub server: Software,
+    /// The connection's access scope, as authorized_devices writes it:
+    /// `full`, `input`, `read-only`, `session:<uuid>:read-only` or
+    /// `session:<uuid>:input`. A local socket connection's is `full`. For
+    /// clients to hide what they can't do; the server checks every call
+    /// whatever the client shows.
+    pub scope: String,
 }
 
 impl Method for Hello {
     const NAME: &'static str = "server.hello";
+    const ACCESS: Access = Access::Connection;
     const SUMMARY: &'static str = "Agree on a protocol version; the first call on a connection";
     type Params = HelloParams;
     type Result = HelloResult;
@@ -122,6 +234,7 @@ pub struct MethodSummary {
 
 impl Method for ApiList {
     const NAME: &'static str = "api.list";
+    const ACCESS: Access = Access::Connection;
     const SUMMARY: &'static str = "List the methods this server offers";
     type Params = NoParams;
     type Result = ApiListResult;
@@ -150,6 +263,7 @@ pub struct ApiDescribeResult {
 
 impl Method for ApiDescribe {
     const NAME: &'static str = "api.describe";
+    const ACCESS: Access = Access::Connection;
     const SUMMARY: &'static str = "Describe one method: its params and result schemas";
     type Params = ApiDescribeParams;
     type Result = ApiDescribeResult;
@@ -160,6 +274,8 @@ impl Method for ApiDescribe {
 pub struct MethodInfo {
     pub name: &'static str,
     pub summary: &'static str,
+    /// What the caller's scope must grant ([`Method::ACCESS`]).
+    pub access: Access,
     pub params_schema: fn() -> Schema,
     pub result_schema: fn() -> Schema,
 }
@@ -169,6 +285,7 @@ impl MethodInfo {
         MethodInfo {
             name: M::NAME,
             summary: M::SUMMARY,
+            access: M::ACCESS,
             params_schema: || schema_for!(M::Params),
             result_schema: || schema_for!(M::Result),
         }
