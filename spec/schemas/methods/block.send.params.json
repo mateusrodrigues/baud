@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SendTextParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block: a target, resolved like `session.close_block`'s.",
+      "type": "string"
+    },
+    "text": {
+      "description": "What to type, as UTF-8, at most 64 KiB. It reaches the program as\nit is: a newline is `\\n`, Enter is usually `\\r`, and escape\nsequences pass through. Empty sends nothing.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "text"
+  ]
+}

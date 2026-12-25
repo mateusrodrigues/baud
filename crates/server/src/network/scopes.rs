@@ -151,6 +151,7 @@ fn describe(access: Access) -> String {
         Target::Filtered => "every session, filtered",
         Target::SessionParam => "the `session` param",
         Target::Attached => "the attached session",
+        Target::Subscription => "an event subscription of this connection",
     };
     match access {
         Access::Connection => "a connection".into(),
@@ -206,6 +207,7 @@ mod tests {
                 Target::Filtered,
                 Target::SessionParam,
                 Target::Attached,
+                Target::Subscription,
             ] {
                 assert_eq!(decide(scope, Access::Read(t)), decide(scope, read));
                 assert_eq!(decide(scope, Access::Input(t)), decide(scope, input));

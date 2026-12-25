@@ -2,14 +2,16 @@
 //! plane.
 //!
 //! Every verb connects to the server's Unix socket, does the `server.hello`
-//! handshake and makes one call. `--json` prints the call's result as one
+//! handshake and makes its calls. `--json` prints the call's result as one
 //! line of JSON on stdout, in the shape `baud api describe` gives for the
 //! method; without it the output is for people and may change. Errors go to
 //! stderr (as JSON with `--json`), and the exit status says what kind of
 //! failure it was (see [`failure`] and `baud --help`).
 //!
-//! Verbs that need the data plane or event streaming (`run`, `wait`,
-//! `capture`, `send`, `events`) come once the server has them (#25, #26).
+//! The verbs for scripts and agents (`run`, `wait`, `capture`, `send`,
+//! `events`) are in [`verbs`]; `wait`, `events` and `run --wait` follow
+//! the server's events. `attach`, a terminal client for people, is in
+//! [`attach`].
 
 #[cfg(unix)]
 mod attach;
@@ -19,6 +21,8 @@ mod client;
 mod failure;
 #[cfg(unix)]
 mod human;
+#[cfg(unix)]
+mod verbs;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -43,7 +47,7 @@ mod cli {
         NewWindowParams, ResizeBlock, ResizeBlockParams, SessionClose, SessionCloseParams,
         SessionCreate, SessionCreateParams, SessionList,
     };
-    use baud_proto::methods::{ApiDescribe, ApiDescribeParams, ApiList, NoParams};
+    use baud_proto::methods::{ApiDescribe, ApiDescribeParams, ApiList, Framing, NoParams};
     use clap::error::ErrorKind;
     use clap::{Args, Parser, Subcommand, ValueEnum};
     use serde::Serialize;
@@ -51,7 +55,7 @@ mod cli {
 
     use crate::client::Client;
     use crate::failure::{EXIT_USAGE, Failure};
-    use crate::human;
+    use crate::{human, verbs};
 
     const EXIT_CODES: &str = "\
 Exit status:
@@ -61,10 +65,13 @@ Exit status:
   3    target not found or ambiguous
   4    server unreachable
   130  interrupted
+`wait` and `run --wait` exit with the program's status instead when it
+exits: its code, or 128 + the signal that ended it.
 
 With --json, a result is one line of JSON on stdout, shaped as
 `baud api describe <method>` says; an error is one line on stderr:
-{\"error\": {\"name\", \"message\", \"code\"?, \"data\"?}}.";
+{\"error\": {\"name\", \"message\", \"code\"?, \"data\"?}}.
+`events --json` prints one line per event.";
 
     #[derive(Parser)]
     #[command(
@@ -98,6 +105,20 @@ With --json, a result is one line of JSON on stdout, shaped as
 
     #[derive(Subcommand)]
     enum Command {
+        /// Run a program in a new block: a new session, a new window in a
+        /// session (--session), or a split (--split with --block)
+        Run(verbs::RunArgs),
+        /// Wait for a block's program to exit, and exit with its status
+        Wait {
+            /// The block: ID, label, position or ID suffix
+            block: String,
+        },
+        /// Print a block's screen, and optionally its scrollback, as text
+        Capture(verbs::CaptureArgs),
+        /// Type text into a block, as if from its keyboard
+        Send(verbs::SendArgs),
+        /// Stream the server's events, one per line, until interrupted
+        Events(verbs::EventsArgs),
         /// Inspect the server's API and call any method
         #[command(subcommand)]
         Api(ApiCommand),
@@ -196,10 +217,12 @@ With --json, a result is one line of JSON on stdout, shaped as
     }
 
     #[derive(Clone, Copy, ValueEnum)]
-    enum Side {
+    pub(crate) enum Side {
         Left,
         Right,
+        #[value(alias = "above")]
         Up,
+        #[value(alias = "below")]
         Down,
     }
 
@@ -246,12 +269,25 @@ With --json, a result is one line of JSON on stdout, shaped as
             }
         };
         let json = cli.global.json;
-        match run(cli).and_then(|out| write_stdout(&out)) {
-            Ok(()) => ExitCode::SUCCESS,
+        match run(cli).and_then(|out| write_stdout(&out.stdout).map(|()| out.code)) {
+            Ok(code) => ExitCode::from(code),
             Err(f) => {
                 print_error(&f, json);
                 ExitCode::from(f.exit_code())
             }
+        }
+    }
+
+    /// What a command leaves for the end: what goes on stdout, and the
+    /// exit status.
+    pub(crate) struct Done {
+        pub(crate) stdout: String,
+        pub(crate) code: u8,
+    }
+
+    impl From<String> for Done {
+        fn from(stdout: String) -> Self {
+            Done { stdout, code: 0 }
         }
     }
 
@@ -280,7 +316,7 @@ With --json, a result is one line of JSON on stdout, shaped as
         let _ = writeln!(io::stderr().lock(), "{text}");
     }
 
-    fn write_stdout(out: &str) -> Result<(), Failure> {
+    pub(crate) fn write_stdout(out: &str) -> Result<(), Failure> {
         let mut stdout = io::stdout().lock();
         match stdout
             .write_all(out.as_bytes())
@@ -295,7 +331,7 @@ With --json, a result is one line of JSON on stdout, shaped as
     }
 
     /// Runs the command and returns what goes on stdout.
-    fn run(cli: Cli) -> Result<String, Failure> {
+    fn run(cli: Cli) -> Result<Done, Failure> {
         let Global {
             json,
             server,
@@ -310,6 +346,11 @@ With --json, a result is one line of JSON on stdout, shaped as
         }
         let api_params = match &cli.command {
             Command::Api(ApiCommand::Call { params, .. }) => api_params(params.as_deref())?,
+            _ => None,
+        };
+        // Check what we can before touching the server, read stdin too.
+        let send_text = match &cli.command {
+            Command::Send(args) => Some(args.text()?),
             _ => None,
         };
         let runtime_dir = match runtime_dir {
@@ -332,13 +373,42 @@ With --json, a result is one line of JSON on stdout, shaped as
         };
         let socket = local::socket_path(&runtime_dir, &server);
         // `attach` makes its own connection, with frames.
-        let command = match cli.command {
-            Command::Attach(args) => return crate::attach::run(&socket, json, args),
-            other => other,
+        if let Command::Attach(args) = cli.command {
+            return crate::attach::run(&socket, json, args).map(Done::from);
+        }
+        // Verbs that follow events need a frames connection.
+        let framing = match &cli.command {
+            Command::Wait { .. } | Command::Events(_) => Framing::Frames,
+            Command::Run(args) if args.wait => Framing::Frames,
+            _ => Framing::Lines,
         };
-        let (mut client, _hello) = Client::connect(&socket)?;
+        let (mut client, _hello) = Client::connect(&socket, framing)?;
         let out = Output { json };
 
+        let stdout = match cli.command {
+            Command::Run(args) => return verbs::run(&mut client, json, args),
+            Command::Wait { block } => return verbs::wait(&mut client, json, block),
+            Command::Capture(args) => verbs::capture(&mut client, json, args)?,
+            Command::Send(args) => {
+                let text = send_text.expect("read before connecting");
+                verbs::send(&mut client, json, args, &text)?
+            }
+            Command::Events(args) => return verbs::events(&mut client, json, args),
+            Command::Api(_) | Command::Session(_) => {
+                commands(&mut client, &out, cli.command, api_params)?
+            }
+            Command::Attach(_) => unreachable!("handled above"),
+        };
+        Ok(stdout.into())
+    }
+
+    /// The `api` and `session` commands: one call each.
+    fn commands(
+        client: &mut Client,
+        out: &Output,
+        command: Command,
+        api_params: Option<Value>,
+    ) -> Result<String, Failure> {
         match command {
             Command::Api(cmd) => match cmd {
                 ApiCommand::List => {
@@ -410,7 +480,7 @@ With --json, a result is one line of JSON on stdout, shaped as
                     Ok(out.typed(&r, human::closed))
                 }
             },
-            Command::Attach(_) => unreachable!("handled above"),
+            _ => unreachable!("the other verbs are run by `run`"),
         }
     }
 
@@ -434,13 +504,17 @@ With --json, a result is one line of JSON on stdout, shaped as
         }
     }
 
-    struct Output {
-        json: bool,
+    pub(crate) struct Output {
+        pub(crate) json: bool,
     }
 
     impl Output {
         /// The result as `--json` prints it, or in human form.
-        fn typed<T: Serialize>(&self, r: &T, human: impl FnOnce(&T) -> String) -> String {
+        pub(crate) fn typed<T: Serialize>(
+            &self,
+            r: &T,
+            human: impl FnOnce(&T) -> String,
+        ) -> String {
             if self.json {
                 let mut s = serde_json::to_string(r).expect("results serialize to JSON");
                 s.push('\n');
