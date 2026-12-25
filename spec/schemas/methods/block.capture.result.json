@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CaptureResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block's ID.",
+      "type": "string"
+    },
+    "cols": {
+      "description": "The screen's size in cells.",
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "lines": {
+      "description": "How many of them `text` starts with: at most what was asked for,\nfewer if the pane had fewer or they would have taken more than\n512 KiB.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "offset": {
+      "description": "The output offset the text was read at: it reflects the pane's\noutput before it and none after.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
+    "rows": {
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "scrollback": {
+      "description": "Lines of scrollback the pane held.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "text": {
+      "description": "The scrollback lines, then the screen, as text without styles: one\nline per row, each ending with a newline, trailing blanks removed.\nA row that soft-wraps runs on into the next one without a newline.\nBlank rows at the bottom of the screen are left out.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "offset",
+    "cols",
+    "rows",
+    "scrollback",
+    "lines",
+    "text"
+  ]
+}

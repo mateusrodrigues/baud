@@ -301,6 +301,8 @@ struct Client {
     /// Error responses with a `null` id that came while waiting for a
     /// reply: errors about frames, such as refused input.
     frame_errors: Vec<Value>,
+    /// Notifications that came while waiting for a reply.
+    notes: Vec<Value>,
     /// The scope the hello reported (empty for a client made from a
     /// resync's replies).
     scope: String,
@@ -335,6 +337,7 @@ impl Client {
             input: None,
             next_id: 1,
             frame_errors: Vec::new(),
+            notes: Vec::new(),
             scope,
         })
     }
@@ -356,7 +359,9 @@ impl Client {
                     if v["id"] == json!(id) {
                         return Ok(v);
                     }
-                    if v["id"].is_null() {
+                    if v.get("method").is_some() {
+                        self.notes.push(v);
+                    } else if v["id"].is_null() {
                         self.frame_errors.push(v["error"].clone());
                     }
                 }
@@ -549,7 +554,7 @@ async fn connection_survives_migration() {
 /// Targets are inside the granted session, or name nothing, so whatever
 /// fails for a scope that may make the call fails with something other
 /// than `permission_denied`. A method missing here fails the test.
-fn params_for(method: &str, block: &str, pane: Option<u32>) -> Value {
+fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>) -> Value {
     match method {
         "api.list" | "session.list" => json!({}),
         "api.describe" => json!({"method": "session.list"}),
@@ -567,6 +572,12 @@ fn params_for(method: &str, block: &str, pane: Option<u32>) -> Value {
         "block.subscribe" => json!({"block": block}),
         "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
         "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
+        "block.capture" => json!({"block": block}),
+        "block.send" => json!({"block": block, "text": ""}),
+        "events.subscribe" => json!({}),
+        "events.unsubscribe" => {
+            json!({"subscription": events.expect("subscribed to events first")})
+        }
         other => panic!("no params for {other}: add it to params_for"),
     }
 }
@@ -608,9 +619,10 @@ async fn every_method_every_scope() {
             .unwrap();
         assert_eq!(c.scope, *scope_text, "the hello reports the scope");
         let mut pane = None;
+        let mut events = None;
         let mut first = None;
         for m in baud_proto::methods::all() {
-            let params = params_for(m.name, &granted.block, pane);
+            let params = params_for(m.name, &granted.block, pane, events);
             let r = c.call(m.name, params).await.unwrap();
             let denied = r["error"]["code"] == json!(ErrorCode::PermissionDenied.code());
             let allowed = scopes::decide(scope, m.access).is_some();
@@ -618,6 +630,9 @@ async fn every_method_every_scope() {
             if m.name == "server.hello" {
                 // A second hello is refused for being second, not for scope.
                 assert_eq!(r["error"]["code"], json!(ErrorCode::InvalidRequest.code()));
+            }
+            if m.name == "events.subscribe" {
+                events = Some(r["result"]["subscription"].as_u64().unwrap() as u32);
             }
             if m.name == "block.subscribe" {
                 pane = Some(r["result"]["pane"].as_u64().unwrap() as u32);
@@ -807,13 +822,21 @@ async fn session_grant_stays_in_its_session() {
         .chain(positions)
         .collect::<Vec<_>>();
         for target in &outside {
+            let typist = std::ptr::eq(device, &typist);
             for (method, params) in [
                 ("block.subscribe", json!({"block": target})),
                 (
                     "block.scrollback",
                     json!({"block": target, "start": 0, "count": 10}),
                 ),
+                ("block.capture", json!({"block": target})),
+                ("events.subscribe", json!({"block": target})),
+                ("block.send", json!({"block": target, "text": "x"})),
             ] {
+                if method == "block.send" && !typist {
+                    // A read-only grant is refused before the target.
+                    continue;
+                }
                 let e = c.err(method, params).await;
                 assert_eq!(
                     e["code"],
@@ -909,6 +932,76 @@ async fn session_grant_stays_in_its_session() {
     .await;
     let seen = read_until(&mut vstream, &mut v, vpane, "from-typist").await;
     assert!(!seen.contains("from-viewer"), "{seen:?}");
+    // block.send: the typist's reaches the program; the viewer's is refused.
+    let e = v
+        .err("block.send", json!({"block": "1", "text": "no\n"}))
+        .await;
+    assert_eq!(e["code"], json!(ErrorCode::PermissionDenied.code()), "{e}");
+    t.ok(
+        "block.send",
+        json!({"block": "1", "text": "sent-by-typist\n"}),
+    )
+    .await;
+    let seen = read_until(&mut vstream, &mut v, vpane, "sent-by-typist").await;
+    assert!(!seen.contains("no\r\n"), "{seen:?}");
+
+    // Events: a grant gets its own session's only, and no client's. A
+    // position past the grant's one session, unless the session's ID ends
+    // with it (then it is a suffix that names the session).
+    let past = ["2", "3", "4"]
+        .into_iter()
+        .find(|p| !mine.session.ends_with(p))
+        .unwrap();
+    for (params, error) in [
+        (json!({"session": other.session}), true),
+        (json!({"session": "other"}), true),
+        (json!({"session": past}), true),
+        (json!({"session": "1"}), false),
+        (json!({"session": "mine"}), false),
+    ] {
+        let r = v.call("events.subscribe", params.clone()).await.unwrap();
+        if error {
+            assert_eq!(
+                r["error"]["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "{params}: {r}"
+            );
+        } else {
+            assert_eq!(r["result"]["session"], json!(mine.session), "{params}: {r}");
+        }
+    }
+    v.ok("events.subscribe", json!({})).await;
+    a.ok("session.new_window", json!({"session": other.session}))
+        .await;
+    let theirs = Client::connect(&connector(&admin), &net.target())
+        .await
+        .unwrap();
+    let w = a
+        .ok("session.new_window", json!({"session": mine.session}))
+        .await;
+    let start = Instant::now();
+    while !v
+        .notes
+        .iter()
+        .any(|n| n["params"]["event"]["block"] == w["block"])
+    {
+        assert!(start.elapsed() < TIMEOUT, "no event for the new window");
+        v.ok("api.list", json!({})).await;
+    }
+    for n in &v.notes {
+        assert_eq!(n["method"], "events.event", "{n}");
+        let text = n.to_string();
+        assert!(!text.contains("client"), "{text}");
+        for hidden in [&other.session, &other.block, &other.window] {
+            assert!(!text.contains(hidden.as_str()), "{hidden} in {text}");
+        }
+        assert_eq!(
+            n["params"]["event"]["session"],
+            json!(mine.session),
+            "{text}"
+        );
+    }
+    drop(theirs);
     // The viewer is still attached and may read.
     v.ok(
         "block.scrollback",
@@ -1569,6 +1662,7 @@ async fn resync_replies(r: Resynced) -> (Client, SubscribeResult) {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notes: Vec::new(),
         scope: String::new(),
     };
     (client, sub)
@@ -1745,6 +1839,7 @@ async fn zero_rtt_resync_is_scope_checked() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notes: Vec::new(),
         scope: String::new(),
     };
     wait_for(|| net.get(|s| &s.handshakes) == handshakes + 1).await;
@@ -1864,6 +1959,7 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         input: None,
         next_id: 100,
         frame_errors: Vec::new(),
+        notes: Vec::new(),
         scope: String::new(),
     };
     read_output(&c, 0, "early-input\r\nearly-input").await;

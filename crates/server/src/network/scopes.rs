@@ -149,6 +149,7 @@ fn describe(access: Access) -> String {
         Target::BlockParam => "the `block` param",
         Target::PaneHandle => "a subscribed pane handle",
         Target::Filtered => "every session, filtered",
+        Target::Subscription => "an event subscription of this connection",
     };
     match access {
         Access::Connection => "a connection".into(),
@@ -198,7 +199,12 @@ mod tests {
         // The target never changes the decision, only how the server finds
         // the session.
         for (_, scope) in table_scopes() {
-            for t in [Target::BlockParam, Target::PaneHandle, Target::Filtered] {
+            for t in [
+                Target::BlockParam,
+                Target::PaneHandle,
+                Target::Filtered,
+                Target::Subscription,
+            ] {
                 assert_eq!(decide(scope, Access::Read(t)), decide(scope, read));
                 assert_eq!(decide(scope, Access::Input(t)), decide(scope, input));
             }

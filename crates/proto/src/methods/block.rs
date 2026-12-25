@@ -1,11 +1,11 @@
 //! `block.*`: what happens inside a block. So far, attaching to a terminal
-//! block over the data plane (a snapshot, then its output) and reading its
-//! scrollback.
+//! block over the data plane (a snapshot, then its output), reading its
+//! scrollback, capturing its screen as text and typing into it.
 //!
 //! `block.subscribe` and `block.unsubscribe` need a connection that switched
 //! to frames in the handshake ([`Framing::Frames`](super::Framing::Frames));
 //! on a line-framed connection they fail with `method_not_found`.
-//! `block.scrollback` works on either.
+//! `block.scrollback`, `block.capture` and `block.send` work on either.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -164,4 +164,99 @@ impl Method for Scrollback {
     const SUMMARY: &'static str = "Read lines of a terminal block's scrollback, as VT text";
     type Params = ScrollbackParams;
     type Result = ScrollbackResult;
+}
+
+// ---- block.capture ----
+
+/// `block.capture`: a terminal block's screen, and optionally its newest
+/// scrollback, as plain text.
+pub struct Capture;
+
+/// The most bytes of text a `block.capture` call returns. Scrollback lines
+/// are left out, oldest first, to stay under it; the screen is cut only if
+/// it alone takes more.
+pub const MAX_CAPTURE_TEXT: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureParams {
+    /// The block: a target, resolved like `session.close_block`'s.
+    pub block: String,
+    /// Lines of scrollback to include above the screen, at most: the
+    /// newest ones. Default 0, the screen only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = u32::MAX))]
+    pub scrollback: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureResult {
+    /// The block's ID.
+    pub block: String,
+    /// The output offset the text was read at: it reflects the pane's
+    /// output before it and none after.
+    #[schemars(range(max = u64::MAX))]
+    pub offset: u64,
+    /// The screen's size in cells.
+    #[schemars(range(max = u16::MAX))]
+    pub cols: u16,
+    #[schemars(range(max = u16::MAX))]
+    pub rows: u16,
+    /// Lines of scrollback the pane held.
+    #[schemars(range(max = u32::MAX))]
+    pub scrollback: u32,
+    /// How many of them `text` starts with: at most what was asked for,
+    /// fewer if the pane had fewer or they would have taken more than
+    /// 512 KiB.
+    #[schemars(range(max = u32::MAX))]
+    pub lines: u32,
+    /// The scrollback lines, then the screen, as text without styles: one
+    /// line per row, each ending with a newline, trailing blanks removed.
+    /// A row that soft-wraps runs on into the next one without a newline.
+    /// Blank rows at the bottom of the screen are left out.
+    pub text: String,
+}
+
+impl Method for Capture {
+    const NAME: &'static str = "block.capture";
+    const ACCESS: Access = Access::Read(Target::BlockParam);
+    const SUMMARY: &'static str =
+        "Read a terminal block's screen, and optionally its newest scrollback, as plain text";
+    type Params = CaptureParams;
+    type Result = CaptureResult;
+}
+
+// ---- block.send ----
+
+/// `block.send`: type text into a block, as if from its keyboard.
+pub struct SendText;
+
+/// The most bytes of text one `block.send` call takes.
+pub const MAX_SEND: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendTextParams {
+    /// The block: a target, resolved like `session.close_block`'s.
+    pub block: String,
+    /// What to type, as UTF-8, at most 64 KiB. It reaches the program as
+    /// it is: a newline is `\n`, Enter is usually `\r`, and escape
+    /// sequences pass through. Empty sends nothing.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendTextResult {
+    /// The block's ID.
+    pub block: String,
+}
+
+impl Method for SendText {
+    const NAME: &'static str = "block.send";
+    const ACCESS: Access = Access::Input(Target::BlockParam);
+    const SUMMARY: &'static str = "Type text into a block, as if from its keyboard";
+    type Params = SendTextParams;
+    type Result = SendTextResult;
 }

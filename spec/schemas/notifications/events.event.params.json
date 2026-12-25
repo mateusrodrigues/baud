@@ -1,0 +1,673 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventParams",
+  "type": "object",
+  "properties": {
+    "event": {
+      "$ref": "#/$defs/Event"
+    },
+    "seq": {
+      "description": "The event's place in the server's order: one more for each event\nthe server publishes, from 1.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 1
+    },
+    "subscription": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "subscription",
+    "seq",
+    "event"
+  ],
+  "$defs": {
+    "BlockedKind": {
+      "description": "What a `blocked` record waits for (OSC 7501 `kind`).",
+      "type": "string",
+      "enum": [
+        "permission",
+        "question",
+        "auth"
+      ]
+    },
+    "CellSize": {
+      "description": "A size in terminal cells.",
+      "type": "object",
+      "properties": {
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cols",
+        "rows"
+      ]
+    },
+    "Event": {
+      "description": "A state change on the server. Objects are named by their ID's text form\n(`block:0193…`). Pane events (`title_changed`, `status_changed`,\n`resume_changed`, `cwd_changed`, `block_restarted`, `process_exited`)\nname the block's session and window as of when the event happened.",
+      "oneOf": [
+        {
+          "description": "A session was created. Its first window and block get their own\nevents, right after.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_created"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session"
+          ]
+        },
+        {
+          "description": "A session was closed.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_closed"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session"
+          ]
+        },
+        {
+          "description": "A window (tab) was created.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "window_created"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window"
+          ]
+        },
+        {
+          "description": "A window was closed.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "window_closed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window"
+          ]
+        },
+        {
+          "description": "A window's size in cells changed. Every window of a session gets one.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "window_resized"
+            },
+            "session": {
+              "type": "string"
+            },
+            "size": {
+              "$ref": "#/$defs/CellSize"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "size"
+          ]
+        },
+        {
+          "description": "A block (pane) was created.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "block_created"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block"
+          ]
+        },
+        {
+          "description": "A block was closed: its program exited (a `process_exited` comes\nfirst), or a call closed it.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "block_closed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block"
+          ]
+        },
+        {
+          "description": "A block moved to another window, maybe in another session.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "from_session": {
+              "type": "string"
+            },
+            "from_window": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "block_moved"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "block",
+            "from_session",
+            "from_window",
+            "session",
+            "window"
+          ]
+        },
+        {
+          "description": "A block restored from before the server restarted got a program\nagain: its resumed program (`resumed`), or the default command.\n`reason` says why not resumed, when the block had a resume record:\na name such as `no_rule` (see `spec/osc-7577.md`).",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "block_restarted"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resumed": {
+              "type": "boolean"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block",
+            "resumed"
+          ]
+        },
+        {
+          "description": "An object's label was set, or cleared (`label` left out).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "label_changed"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "object": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "object"
+          ]
+        },
+        {
+          "description": "The block's terminal title changed (OSC 0 or 2). Program text: show\nit sanitized.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "title_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block",
+            "title"
+          ]
+        },
+        {
+          "description": "Records in the block's program status table (OSC 7501) changed, in\nthe order they changed. `state` is the block's rolled-up state after\nthem, left out when it has no records left.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/StatusChange"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "status_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StatusState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block",
+            "changes"
+          ]
+        },
+        {
+          "description": "Records in the block's program resume table (OSC 7577) changed.\nOnly their owners are named: a record's command and folder may hold\nsecrets and never leave the server this way.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ResumeChange"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "resume_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block",
+            "changes"
+          ]
+        },
+        {
+          "description": "The block's working directory changed (OSC 7, when the server turns\nit on). A path that isn't UTF-8 has U+FFFD in place of its bad bytes.",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "cwd_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block",
+            "cwd"
+          ]
+        },
+        {
+          "description": "The block's program exited. `code` is its exit code if it exited\nnormally, `signal` the signal that ended it otherwise. Its block\ncloses right after (a `block_closed` follows).",
+          "type": "object",
+          "properties": {
+            "block": {
+              "type": "string"
+            },
+            "code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "maximum": 2147483647,
+              "minimum": -2147483648
+            },
+            "kind": {
+              "type": "string",
+              "const": "process_exited"
+            },
+            "session": {
+              "type": "string"
+            },
+            "signal": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "maximum": 2147483647,
+              "minimum": -2147483648
+            },
+            "window": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "window",
+            "block"
+          ]
+        },
+        {
+          "description": "A client connected (finished its handshake).",
+          "type": "object",
+          "properties": {
+            "client": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "client_connected"
+            }
+          },
+          "required": [
+            "kind",
+            "client"
+          ]
+        },
+        {
+          "description": "A client disconnected.",
+          "type": "object",
+          "properties": {
+            "client": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "client_disconnected"
+            }
+          },
+          "required": [
+            "kind",
+            "client"
+          ]
+        },
+        {
+          "description": "A client attached to a session.",
+          "type": "object",
+          "properties": {
+            "client": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "client_attached"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "client",
+            "session"
+          ]
+        },
+        {
+          "description": "A client detached from a session.",
+          "type": "object",
+          "properties": {
+            "client": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "client_detached"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "client",
+            "session"
+          ]
+        }
+      ]
+    },
+    "ResumeChange": {
+      "description": "One OSC 7577 record's change, without its contents: which process owns\nit, and whether it was set (stored or replaced) or removed.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648
+        },
+        "set": {
+          "type": "boolean"
+        },
+        "start_time": {
+          "description": "The owner's start time, as the server reads it, which tells a pid\napart from a later process that reuses it.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pid",
+        "start_time",
+        "set"
+      ]
+    },
+    "StatusChange": {
+      "description": "One OSC 7501 record's change: set to `record`, or removed (`record`\nleft out).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The record's id path, such as `build/test`; empty for the root\nrecord.",
+          "type": "string"
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatusRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "StatusRecord": {
+      "description": "An OSC 7501 record. `title` and `msg` are program text, already decoded\nfrom base64: show them sanitized.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The record's own `app`, if it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockedKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "msg": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "progress": {
+          "description": "0 to 100; left out when indeterminate.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "state": {
+          "$ref": "#/$defs/StatusState"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "StatusState": {
+      "description": "An OSC 7501 state.",
+      "type": "string",
+      "enum": [
+        "idle",
+        "working",
+        "done",
+        "blocked",
+        "error"
+      ]
+    }
+  }
+}

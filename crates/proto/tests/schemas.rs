@@ -270,6 +270,53 @@ fn method_params_and_results_validate() {
         &json!({"offset": 9, "scrollback": 20, "start": 18, "lines": 2,
                 "vt": "\x1b[1ma\x1b[0m\r\nb\r\n"}),
     );
+    {
+        use baud_proto::methods::block::{Capture, SendText};
+        use baud_proto::methods::events::{
+            Subscribe as EventsSubscribe, Unsubscribe as EventsUnsubscribe,
+        };
+        assert_valid(&method_file::<Capture>("params"), &json!({"block": "1"}));
+        assert_valid(
+            &method_file::<Capture>("params"),
+            &json!({"block": "1", "scrollback": 100}),
+        );
+        assert_valid(
+            &method_file::<Capture>("result"),
+            &json!({"block": "block:x", "offset": 4, "cols": 80, "rows": 24,
+                    "scrollback": 0, "lines": 0, "text": "$ \n"}),
+        );
+        assert_valid(
+            &method_file::<SendText>("params"),
+            &json!({"block": "1", "text": "ls\r"}),
+        );
+        assert_invalid(&method_file::<SendText>("params"), &json!({"block": "1"}));
+        assert_valid(&method_file::<EventsSubscribe>("params"), &json!({}));
+        assert_valid(
+            &method_file::<EventsSubscribe>("params"),
+            &json!({"block": "1", "kinds": ["process_exited", "block_closed"]}),
+        );
+        for bad in [
+            json!({"kinds": []}),
+            json!({"kinds": ["block_closed", "block_closed"]}),
+            json!({"kinds": ["nope"]}),
+            json!({"extra": 1}),
+        ] {
+            assert_invalid(&method_file::<EventsSubscribe>("params"), &bad);
+        }
+        assert_valid(
+            &method_file::<EventsSubscribe>("result"),
+            &json!({"subscription": 1, "block": "block:x"}),
+        );
+        assert_invalid(
+            &method_file::<EventsSubscribe>("result"),
+            &json!({"subscription": 0}),
+        );
+        assert_valid(
+            &method_file::<EventsUnsubscribe>("params"),
+            &json!({"subscription": 1}),
+        );
+        assert_valid(&method_file::<EventsUnsubscribe>("result"), &json!({}));
+    }
     assert_valid(&method_file::<Unsubscribe>("params"), &json!({"pane": 3}));
     assert_invalid(&method_file::<Unsubscribe>("params"), &json!({"pane": 0}));
     assert_valid(&method_file::<Unsubscribe>("result"), &json!({}));
@@ -375,6 +422,77 @@ fn server_notifications_validate_and_round_trip() {
     assert_invalid(&file, &p(json!(["clipboard", "primary", "clipboard"])));
     assert_invalid(&file, &p(json!(["clipboard", "clipboard"])));
     assert_invalid(&file, &json!({"block": "b", "selections": ["clipboard"]}));
+
+    // An event subscription's notifications.
+    use baud_proto::methods::events::{
+        Event, EventNotification, EventParams, Lagged, LaggedParams, StatusChange, StatusRecord,
+        StatusState,
+    };
+    let file = format!("notifications/{}.params.json", EventNotification::NAME);
+    let params = EventParams {
+        subscription: 1,
+        seq: 7,
+        event: Event::StatusChanged {
+            session: "session:a".into(),
+            window: "window:b".into(),
+            block: "block:c".into(),
+            changes: vec![
+                StatusChange {
+                    id: "build/test".into(),
+                    record: Some(StatusRecord {
+                        state: StatusState::Working,
+                        kind: None,
+                        progress: Some(40),
+                        app: Some("make".into()),
+                        title: None,
+                        msg: Some("compiling".into()),
+                    }),
+                },
+                StatusChange {
+                    id: String::new(),
+                    record: None,
+                },
+            ],
+            state: Some(StatusState::Working),
+        },
+    };
+    let n = Notification::server::<EventNotification>(&params);
+    let wire = serde_json::to_value(&n).unwrap();
+    assert_valid("jsonrpc/notification.json", &wire);
+    assert_valid(&file, &wire["params"]);
+    assert_eq!(wire["params"]["event"]["kind"], "status_changed");
+    let back: Notification = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.server_params::<EventNotification>().unwrap(), params);
+    let event = |e: Value| json!({"subscription": 1, "seq": 1, "event": e});
+    assert_valid(
+        &file,
+        &event(
+            json!({"kind": "process_exited", "session": "s", "window": "w",
+                      "block": "b", "code": 0}),
+        ),
+    );
+    assert_valid(
+        &file,
+        &event(json!({"kind": "label_changed", "object": "o"})),
+    );
+    assert_invalid(
+        &file,
+        &event(json!({"kind": "process_exited", "session": "s"})),
+    );
+    assert_invalid(&file, &event(json!({"kind": "no_such_kind"})));
+    assert_invalid(
+        &file,
+        &json!({"subscription": 0, "seq": 1,
+                                  "event": {"kind": "session_closed", "session": "s"}}),
+    );
+    let file = format!("notifications/{}.params.json", Lagged::NAME);
+    let lagged = serde_json::to_value(LaggedParams {
+        subscription: 2,
+        missed: 1025,
+    })
+    .unwrap();
+    assert_valid(&file, &lagged);
+    assert_invalid(&file, &json!({"subscription": 2, "missed": 0}));
 
     // Notifications are not methods: api.list doesn't offer them.
     for n in notifications() {
