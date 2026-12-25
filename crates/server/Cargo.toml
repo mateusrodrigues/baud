@@ -50,6 +50,19 @@ getrandom = "0.4.3"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.2"
+# The resume journal's sealing (ChaCha20-Poly1305) and key check
+# (HMAC-SHA-256): the aws-lc-rs that rustls already builds.
+aws-lc-rs = "1.19.0"
+
+# The resume journal's key in the OS keystore: the Secret Service over the
+# session bus (pure Rust, on Tokio), and the login keychain on macOS.
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+# Only to tell "no bus" from other failures in secret-service's errors.
+zbus = { version = "6.8.0", default-features = false }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+security-framework = "3.7.0"
 
 [dev-dependencies]
 # The network tests' clients: raw quinn and rustls for the malformed ones,

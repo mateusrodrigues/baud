@@ -6,44 +6,62 @@
 //! mark that a record is about to be tried, before its program starts, so a
 //! crash while resuming never runs it again.
 //!
-//! The file starts with [`MAGIC`]; each entry is a length (u32 LE), a CRC-32
-//! of those four bytes, a CRC-32 of the payload, then the payload: one JSON
-//! [`Entry`]. Reading stops at the first entry that is cut short or fails a
-//! check, and the file is truncated there: records after damage are lost,
-//! never made up.
+//! # Format
+//!
+//! The file starts with a [`HEADER_LEN`]-byte header: [`MAGIC`], the
+//! [`Source`] of the key it is sealed under (one byte), seven zero bytes,
+//! the key's [`check`](JournalKey::check) and 16 random bytes that name this
+//! file. Each entry follows as a length (u32 LE), a CRC-32 of those four
+//! bytes, a CRC-32 of the payload, then the payload: a 12-byte random nonce
+//! and one JSON [`Entry`] sealed with ChaCha20-Poly1305 under the journal
+//! key ([`super::key`]). The associated data is the header and the entry's
+//! index in the file (u64 LE, from 0), so an entry can't be moved within a
+//! file or into another one. Every rewrite starts a new file with a new
+//! name.
+//!
+//! Reading stops at the first entry that is cut short, fails a check or
+//! doesn't open, and the file is truncated there: records after damage are
+//! lost, never made up. A journal sealed under a key the server doesn't
+//! have is not read: nothing resumes, and it is replaced by an empty one.
+//! A journal of the earlier, unsealed format ([`PLAIN_MAGIC`]: the same
+//! entries with a bare JSON payload) is read once and sealed at once.
 //!
 //! The file is created 0600 (in the 0700 state directory). One that isn't a
 //! regular file owned by the server's user, or that others can read or
 //! write, is not read: nothing resumes, and it is replaced by an empty one.
 //! A record accepted for another user is dropped on load.
-//!
-//! Records are stored as they are: `argv` and `cwd` in the clear, in a file
-//! only the user can read. Sealing entries under a key from the OS
-//! keystore is #72.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use baud_osc::resume::{CwdSource, Owner, ResumeRecord};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
+use super::key::{JournalKey, Keys, Source, untrusted};
 use crate::model::BlockId;
 
 /// The journal's name in the server's state directory.
 pub const JOURNAL_FILE: &str = "resume.journal";
-/// The first bytes of a journal (format version 1).
-pub const MAGIC: &[u8; 8] = b"BAUDRSM1";
+/// The first bytes of a sealed journal (format version 2).
+pub const MAGIC: &[u8; 8] = b"BAUDRSM2";
+/// The first bytes of an unsealed journal (format version 1), which is
+/// only read, to seal it.
+pub const PLAIN_MAGIC: &[u8; 8] = b"BAUDRSM1";
+/// The length of a sealed journal's header.
+pub const HEADER_LEN: usize = 40;
 /// Past this size, the journal is rewritten with only the records that
 /// still exist.
 pub const COMPACT_AFTER: u64 = 1 << 20;
 /// Larger entries are damage, not allocated.
 const MAX_ENTRY: u32 = 4 << 20;
 const FRAME_HEADER: usize = 12;
-
+const TAG_LEN: usize = 16;
 /// One change, as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -158,9 +176,91 @@ pub type Records = BTreeMap<BlockId, BTreeMap<Owner, ResumeRecord>>;
 #[derive(Debug, Default)]
 pub struct Loaded {
     pub records: Records,
-    /// Something to log: the file wasn't trusted, was damaged, or held
-    /// another user's records.
+    /// Something to log: the file wasn't trusted, was damaged, was sealed
+    /// under another key or not at all, or held another user's records.
     pub warnings: Vec<String>,
+}
+
+/// Seals and opens one journal file's entries.
+struct Sealer {
+    key: LessSafeKey,
+    header: [u8; HEADER_LEN],
+    /// The index of the next entry.
+    next: u64,
+}
+
+impl Sealer {
+    /// A new file's: its header names it with fresh random bytes.
+    fn new(key: &JournalKey) -> io::Result<Self> {
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(MAGIC);
+        header[8] = key.source().to_byte();
+        header[16..24].copy_from_slice(&key.check());
+        getrandom::fill(&mut header[24..])
+            .map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+        Self::with_header(key, header)
+    }
+
+    fn with_header(key: &JournalKey, header: [u8; HEADER_LEN]) -> io::Result<Self> {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key.expose())
+            .map_err(|_| io::Error::other("the journal key was refused"))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+            header,
+            next: 0,
+        })
+    }
+
+    fn aad(&self, index: u64) -> [u8; HEADER_LEN + 8] {
+        let mut aad = [0u8; HEADER_LEN + 8];
+        aad[..HEADER_LEN].copy_from_slice(&self.header);
+        aad[HEADER_LEN..].copy_from_slice(&index.to_le_bytes());
+        aad
+    }
+
+    /// `entry`, sealed as the next entry and framed.
+    fn seal(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+        let mut sealed = Zeroizing::new(serde_json::to_vec(entry).expect("entries serialize"));
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(self.aad(self.next)),
+                &mut *sealed,
+            )
+            .map_err(|_| io::Error::other("sealing a journal entry failed"))?;
+        self.next += 1;
+        let mut payload = Vec::with_capacity(NONCE_LEN + sealed.len());
+        payload.extend_from_slice(&nonce);
+        payload.extend_from_slice(&sealed);
+        Ok(frame(&payload))
+    }
+
+    /// The entry a frame's payload holds, if it opens as the next one.
+    fn open(&mut self, payload: &[u8]) -> Option<Entry> {
+        if payload.len() < NONCE_LEN + TAG_LEN {
+            return None;
+        }
+        let (nonce, sealed) = payload.split_at(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let mut buf = Zeroizing::new(sealed.to_vec());
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(self.aad(self.next)), &mut buf)
+            .ok()?;
+        let entry = serde_json::from_slice(plain).ok()?;
+        self.next += 1;
+        Some(entry)
+    }
+}
+
+impl std::fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealer")
+            .field("next", &self.next)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The open journal.
@@ -169,69 +269,102 @@ pub struct Journal {
     dir: PathBuf,
     file: File,
     len: u64,
+    key: JournalKey,
+    sealer: Sealer,
     /// A failed append couldn't be cut back off, so a torn entry may sit at
     /// `len`: anything appended after it would be lost on the next load.
     /// Appends fail until a [`rewrite`](Self::rewrite) succeeds.
     poisoned: bool,
 }
 
+/// The [`Source`] of the key the journal in `dir` is sealed under, if
+/// there is a sealed journal there that the server would read.
+pub fn sealed_with(dir: &Path, uid: u32) -> Option<Source> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(dir.join(JOURNAL_FILE))
+        .ok()?;
+    if untrusted(&file, uid).is_some() {
+        return None;
+    }
+    let mut header = [0u8; HEADER_LEN];
+    (&file).read_exact(&mut header).ok()?;
+    (header[..8] == MAGIC[..])
+        .then(|| Source::from_byte(header[8]))
+        .flatten()
+}
+
 impl Journal {
     /// Opens (or creates) the journal in `dir`, the server's state
-    /// directory, and reads it. Only a failure to create or write a usable
+    /// directory, and reads it with `keys`. A journal sealed under one of
+    /// the old keys, or not sealed at all, is sealed again under the new
+    /// one before this returns. Only a failure to create or write a usable
     /// journal is an error; what can't be trusted is left out of the
     /// records and named in the warnings.
-    pub fn open(dir: &Path, uid: u32) -> io::Result<(Self, Loaded)> {
+    pub fn open(dir: &Path, uid: u32, keys: &Keys) -> io::Result<(Self, Loaded)> {
         let path = dir.join(JOURNAL_FILE);
         let mut loaded = Loaded::default();
         let opened = OpenOptions::new()
             .read(true)
             .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(&path);
         let mut file = match opened {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((Self::create(dir)?, loaded));
+                return Ok((Self::create(dir, &keys.seal)?, loaded));
             }
             // A symlink (ELOOP) or anything else odd: not ours to read.
             Err(e) => {
                 loaded
                     .warnings
                     .push(format!("{} not read: {e}; nothing resumes", path.display()));
-                return Ok((Self::create(dir)?, loaded));
+                return Ok((Self::create(dir, &keys.seal)?, loaded));
             }
         };
-        let meta = file.metadata()?;
-        let mode = meta.permissions().mode() & 0o7777;
-        let untrusted = if !meta.is_file() {
-            Some("it isn't a regular file".to_owned())
-        } else if meta.uid() != uid {
-            Some(format!("it belongs to uid {}", meta.uid()))
-        } else if mode & 0o077 != 0 {
-            Some(format!("its mode {mode:04o} lets others open it"))
-        } else {
-            None
-        };
-        if let Some(why) = untrusted {
+        if let Some(why) = untrusted(&file, uid) {
             loaded.warnings.push(format!(
                 "{} not read: {why}; nothing resumes, and it is replaced",
                 path.display()
             ));
-            return Ok((Self::create(dir)?, loaded));
+            return Ok((Self::create(dir, &keys.seal)?, loaded));
         }
 
-        let mut bytes = Vec::new();
+        // Plaintext only if the file is of the unsealed format.
+        let mut bytes = Zeroizing::new(Vec::new());
         file.read_to_end(&mut bytes)?;
-        let (entries, good) = match bytes.get(..MAGIC.len()) {
-            Some(m) if m == MAGIC => read_entries(&bytes),
-            _ if bytes.is_empty() => (Vec::new(), 0),
-            _ => {
+        let (entries, good, reseal, sealer) = if bytes.is_empty() {
+            return Ok((Self::create(dir, &keys.seal)?, loaded));
+        } else if bytes.starts_with(MAGIC) && bytes.len() >= HEADER_LEN {
+            let header: [u8; HEADER_LEN] = bytes[..HEADER_LEN].try_into().expect("checked");
+            let check = &header[16..24];
+            let Some(key) = std::iter::once(&keys.seal)
+                .chain(&keys.old)
+                .find(|k| k.check()[..] == *check)
+            else {
                 loaded.warnings.push(format!(
-                    "{} is not a resume journal; nothing resumes, and it is replaced",
+                    "{} is sealed under a key this server doesn't have; nothing resumes, and \
+                     it is replaced",
                     path.display()
                 ));
-                return Ok((Self::create(dir)?, loaded));
-            }
+                return Ok((Self::create(dir, &keys.seal)?, loaded));
+            };
+            let mut sealer = Sealer::with_header(key, header)?;
+            let (entries, good) = read_entries(&bytes, HEADER_LEN, |p| sealer.open(p));
+            let reseal = !std::ptr::eq(key, &keys.seal);
+            (entries, good, reseal, Some(sealer))
+        } else if bytes.starts_with(PLAIN_MAGIC) {
+            let (entries, good) = read_entries(&bytes, PLAIN_MAGIC.len(), |p| {
+                serde_json::from_slice(p).ok()
+            });
+            (entries, good, true, None)
+        } else {
+            loaded.warnings.push(format!(
+                "{} is not a resume journal; nothing resumes, and it is replaced",
+                path.display()
+            ));
+            return Ok((Self::create(dir, &keys.seal)?, loaded));
         };
         if good < bytes.len() {
             loaded.warnings.push(format!(
@@ -240,21 +373,6 @@ impl Journal {
                 bytes.len() - good
             ));
         }
-        let mut journal = Self {
-            dir: dir.to_owned(),
-            file,
-            len: good as u64,
-            poisoned: false,
-        };
-        if bytes.is_empty() {
-            journal.file.write_all(MAGIC)?;
-            journal.file.sync_all()?;
-            journal.len = MAGIC.len() as u64;
-        } else if good < bytes.len() {
-            journal.file.set_len(good as u64)?;
-            journal.file.sync_all()?;
-        }
-        journal.file.seek(SeekFrom::End(0))?;
 
         let mut others = 0;
         for entry in entries {
@@ -272,19 +390,63 @@ impl Journal {
                 path.display()
             ));
         }
+
+        let journal = match sealer {
+            Some(sealer) if !reseal => {
+                if good < bytes.len() {
+                    file.set_len(good as u64)?;
+                    file.sync_all()?;
+                }
+                file.seek(SeekFrom::End(0))?;
+                Self {
+                    dir: dir.to_owned(),
+                    file,
+                    len: good as u64,
+                    key: keys.seal.clone(),
+                    sealer,
+                    poisoned: false,
+                }
+            }
+            _ => {
+                let mut journal = Self::create(dir, &keys.seal)?;
+                journal.rewrite(
+                    loaded
+                        .records
+                        .iter()
+                        .flat_map(|(b, rs)| rs.values().map(move |r| (*b, r))),
+                )?;
+                loaded.warnings.push(format!(
+                    "{}: sealed under the {} key",
+                    path.display(),
+                    match keys.seal.source() {
+                        Source::Keystore => "keystore's",
+                        Source::File => "key file's",
+                    }
+                ));
+                journal
+            }
+        };
         Ok((journal, loaded))
     }
 
     /// A new, empty journal in place of whatever was there.
-    fn create(dir: &Path) -> io::Result<Self> {
+    fn create(dir: &Path, key: &JournalKey) -> io::Result<Self> {
+        let sealer = Sealer::new(key)?;
         let mut journal = Self {
             dir: dir.to_owned(),
-            file: replace(dir, MAGIC)?,
-            len: MAGIC.len() as u64,
+            file: replace(dir, &sealer.header)?,
+            len: HEADER_LEN as u64,
+            key: key.clone(),
+            sealer,
             poisoned: false,
         };
         journal.file.seek(SeekFrom::End(0))?;
         Ok(journal)
+    }
+
+    /// The key new entries are sealed under.
+    pub fn key(&self) -> &JournalKey {
+        &self.key
     }
 
     /// Appends `entries` and fsyncs them, as one write.
@@ -297,9 +459,16 @@ impl Journal {
                 "an earlier append left a torn entry; waiting for a rewrite",
             ));
         }
+        let next = self.sealer.next;
         let mut out = Vec::new();
         for e in entries {
-            out.extend(frame(e));
+            match self.sealer.seal(e) {
+                Ok(framed) => out.extend(framed),
+                Err(err) => {
+                    self.sealer.next = next;
+                    return Err(err);
+                }
+            }
         }
         if let Err(e) = self
             .file
@@ -311,6 +480,7 @@ impl Journal {
             if self.file.set_len(self.len).is_err() {
                 self.poisoned = true;
             }
+            self.sealer.next = next;
             return Err(e);
         }
         self.len += out.len() as u64;
@@ -322,19 +492,22 @@ impl Journal {
         self.len > COMPACT_AFTER
     }
 
-    /// Replaces the journal, atomically, with one holding only `records`.
+    /// Replaces the journal, atomically, with a new file holding only
+    /// `records`.
     pub fn rewrite<'a>(
         &mut self,
         records: impl IntoIterator<Item = (BlockId, &'a ResumeRecord)>,
     ) -> io::Result<()> {
-        let mut bytes = MAGIC.to_vec();
+        let mut sealer = Sealer::new(&self.key)?;
+        let mut bytes = sealer.header.to_vec();
         for (block, record) in records {
-            bytes.extend(frame(&Entry::set(block, record)));
+            bytes.extend(sealer.seal(&Entry::set(block, record))?);
         }
         let mut file = replace(&self.dir, &bytes)?;
         file.seek(SeekFrom::End(0))?;
         self.file = file;
         self.len = bytes.len() as u64;
+        self.sealer = sealer;
         self.poisoned = false;
         Ok(())
     }
@@ -366,22 +539,24 @@ fn apply(records: &mut Records, entry: Entry) {
     }
 }
 
-fn frame(entry: &Entry) -> Vec<u8> {
-    let payload = serde_json::to_vec(entry).expect("entries serialize");
+fn frame(payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("an entry fits in 4 GiB");
     let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(&len.to_le_bytes()).to_le_bytes());
-    out.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    out.extend_from_slice(payload);
     out
 }
 
-/// The entries of a journal that starts with [`MAGIC`], and how many of its
-/// bytes are good.
-fn read_entries(bytes: &[u8]) -> (Vec<Entry>, usize) {
+/// The entries framed in `bytes` from `pos` on, each payload turned into
+/// one by `decode`, and how many of the bytes are good.
+fn read_entries(
+    bytes: &[u8],
+    mut pos: usize,
+    mut decode: impl FnMut(&[u8]) -> Option<Entry>,
+) -> (Vec<Entry>, usize) {
     let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-    let mut pos = MAGIC.len();
     let mut entries = Vec::new();
     while bytes.len() - pos >= FRAME_HEADER {
         let len = u32_at(pos);
@@ -395,7 +570,7 @@ fn read_entries(bytes: &[u8]) -> (Vec<Entry>, usize) {
         if crc32fast::hash(payload) != u32_at(pos + 8) {
             break;
         }
-        let Ok(entry) = serde_json::from_slice::<Entry>(payload) else {
+        let Some(entry) = decode(payload) else {
             break;
         };
         entries.push(entry);
@@ -433,8 +608,9 @@ fn replace(dir: &Path, bytes: &[u8]) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
-    struct Dir(PathBuf);
+    struct Dir(PathBuf, JournalKey);
 
     impl Dir {
         fn new(name: &str) -> Self {
@@ -443,7 +619,11 @@ mod tests {
             let _ = fs::remove_dir_all(&p);
             fs::create_dir(&p).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
-            Self(p)
+            Self(p, JournalKey::generate(Source::File).unwrap())
+        }
+
+        fn keys(&self) -> Keys {
+            keys(&self.1, &[])
         }
 
         fn file(&self) -> PathBuf {
@@ -480,15 +660,28 @@ mod tests {
         }
     }
 
+    fn keys(seal: &JournalKey, old: &[&JournalKey]) -> Keys {
+        Keys {
+            seal: seal.clone(),
+            old: old.iter().map(|&k| k.clone()).collect(),
+            notes: Vec::new(),
+            retire: None,
+        }
+    }
+
+    fn open(d: &Dir) -> (Journal, Loaded) {
+        Journal::open(&d.0, uid(), &d.keys()).unwrap()
+    }
+
     fn reopen(d: &Dir) -> Loaded {
-        Journal::open(&d.0, uid()).unwrap().1
+        open(d).1
     }
 
     #[test]
     fn changes_survive_a_reopen() {
         let d = Dir::new("reopen");
         let (a, b) = (BlockId::new(), BlockId::new());
-        let (mut j, loaded) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, loaded) = open(&d);
         assert!(loaded.records.is_empty() && loaded.warnings.is_empty());
         let mode = fs::metadata(d.file()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -512,7 +705,7 @@ mod tests {
             ])
         );
         // And appending after a reopen continues the same file.
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.append(&[Entry::Drop { block: a }]).unwrap();
         drop(j);
         assert_eq!(reopen(&d).records.keys().collect::<Vec<_>>(), [&b]);
@@ -522,7 +715,7 @@ mod tests {
     fn a_torn_end_is_cut_off() {
         let d = Dir::new("torn");
         let a = BlockId::new();
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.append(&[Entry::set(a, &record(10, &["nvim"]))]).unwrap();
         j.append(&[Entry::set(a, &record(11, &["htop"]))]).unwrap();
         drop(j);
@@ -546,7 +739,7 @@ mod tests {
     fn an_untrusted_file_is_not_read() {
         let d = Dir::new("untrusted");
         let a = BlockId::new();
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.append(&[Entry::set(a, &record(10, &["nvim"]))]).unwrap();
         drop(j);
         fs::set_permissions(d.file(), fs::Permissions::from_mode(0o644)).unwrap();
@@ -559,10 +752,12 @@ mod tests {
         assert!(reopen(&d).warnings.is_empty());
 
         // Another user's file (as far as this check knows).
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.append(&[Entry::set(a, &record(10, &["nvim"]))]).unwrap();
         drop(j);
-        let loaded = Journal::open(&d.0, uid().wrapping_add(1)).unwrap().1;
+        let loaded = Journal::open(&d.0, uid().wrapping_add(1), &d.keys())
+            .unwrap()
+            .1;
         assert!(loaded.records.is_empty());
         assert!(loaded.warnings[0].contains("belongs to uid"));
 
@@ -584,7 +779,7 @@ mod tests {
         let a = BlockId::new();
         let mut theirs = record(10, &["nvim"]);
         theirs.uid = uid().wrapping_add(1);
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.append(&[
             Entry::set(a, &theirs),
             Entry::set(a, &record(11, &["htop"])),
@@ -601,7 +796,7 @@ mod tests {
         let d = Dir::new("poisoned");
         let a = BlockId::new();
         let r = record(10, &["nvim"]);
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         j.poisoned = true;
         assert!(j.append(&[Entry::set(a, &r)]).is_err());
         j.rewrite([]).unwrap();
@@ -615,7 +810,7 @@ mod tests {
         let d = Dir::new("rewrite");
         let a = BlockId::new();
         let keep = record(10, &["nvim"]);
-        let (mut j, _) = Journal::open(&d.0, uid()).unwrap();
+        let (mut j, _) = open(&d);
         for i in 0..100 {
             j.append(&[Entry::set(a, &record(1000 + i, &["x"]))])
                 .unwrap();
@@ -628,5 +823,178 @@ mod tests {
         assert!(loaded.records[&a][&keep.owner].attempted);
         let mode = fs::metadata(d.file()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// The frames after the header, as (start, end) byte ranges.
+    fn frames(bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut pos = HEADER_LEN;
+        let mut out = Vec::new();
+        while pos < bytes.len() {
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            out.push((pos, pos + FRAME_HEADER + len));
+            pos += FRAME_HEADER + len;
+        }
+        out
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn entries_are_sealed() {
+        let d = Dir::new("sealed");
+        let a = BlockId::new();
+        let (mut j, _) = open(&d);
+        let mut r = record(10, &["nvim", "--secret-flag=hunter2"]);
+        r.cwd = Some(PathBuf::from("/home/u/private-project"));
+        j.append(&[Entry::set(a, &r)]).unwrap();
+        j.append(&[Entry::attempted(a, r.owner)]).unwrap();
+        drop(j);
+        let bytes = fs::read(d.file()).unwrap();
+        assert_eq!(&bytes[..8], MAGIC);
+        assert_eq!(bytes[8], Source::File.to_byte());
+        assert_eq!(bytes[16..24], d.1.check());
+        for secret in [&b"hunter2"[..], b"nvim", b"private-project", b"argv"] {
+            assert!(!contains(&bytes, secret), "{:?} in the clear", secret);
+        }
+        assert_eq!(frames(&bytes).len(), 2);
+        assert_eq!(sealed_with(&d.0, uid()), Some(Source::File));
+        // A rewrite names a new file: a different header.
+        let (mut j, loaded) = open(&d);
+        assert!(loaded.records[&a][&r.owner].attempted);
+        j.rewrite([(a, &r)]).unwrap();
+        drop(j);
+        let after = fs::read(d.file()).unwrap();
+        assert_ne!(after[24..HEADER_LEN], bytes[24..HEADER_LEN]);
+        assert_eq!(after[..24], bytes[..24]);
+    }
+
+    #[test]
+    fn a_journal_sealed_under_another_key_is_replaced() {
+        let d = Dir::new("other-key");
+        let a = BlockId::new();
+        let (mut j, _) = open(&d);
+        j.append(&[Entry::set(a, &record(10, &["nvim"]))]).unwrap();
+        drop(j);
+        let other = JournalKey::generate(Source::Keystore).unwrap();
+        let (j, loaded) = Journal::open(&d.0, uid(), &keys(&other, &[])).unwrap();
+        assert!(loaded.records.is_empty());
+        assert!(
+            loaded.warnings[0].contains("key this server doesn't have"),
+            "{:?}",
+            loaded.warnings
+        );
+        drop(j);
+        // Replaced: an empty journal sealed under the new key.
+        assert_eq!(sealed_with(&d.0, uid()), Some(Source::Keystore));
+        let (_, loaded) = Journal::open(&d.0, uid(), &keys(&other, &[])).unwrap();
+        assert!(loaded.warnings.is_empty() && loaded.records.is_empty());
+    }
+
+    #[test]
+    fn an_old_key_is_read_once_then_replaced() {
+        let d = Dir::new("old-key");
+        let a = BlockId::new();
+        let r = record(10, &["nvim"]);
+        let (mut j, _) = open(&d);
+        j.append(&[Entry::set(a, &r)]).unwrap();
+        drop(j);
+        let new = JournalKey::generate(Source::Keystore).unwrap();
+        let (mut j, loaded) = Journal::open(&d.0, uid(), &keys(&new, &[&d.1])).unwrap();
+        assert_eq!(loaded.records[&a].len(), 1);
+        assert!(loaded.warnings[0].contains("sealed under the keystore's key"));
+        j.append(&[Entry::attempted(a, r.owner)]).unwrap();
+        drop(j);
+        let bytes = fs::read(d.file()).unwrap();
+        assert_eq!(bytes[16..24], new.check());
+        assert_eq!(bytes[8], Source::Keystore.to_byte());
+        // The new key alone reads all of it now.
+        let (_, loaded) = Journal::open(&d.0, uid(), &keys(&new, &[])).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.records[&a][&r.owner].attempted);
+    }
+
+    #[test]
+    fn an_unsealed_journal_is_read_and_sealed() {
+        let d = Dir::new("plain");
+        let a = BlockId::new();
+        let r = record(10, &["nvim", "-S", "Session.vim"]);
+        let mut bytes = PLAIN_MAGIC.to_vec();
+        for e in [Entry::set(a, &r), Entry::attempted(a, r.owner)] {
+            bytes.extend(frame(&serde_json::to_vec(&e).unwrap()));
+        }
+        fs::write(d.file(), &bytes).unwrap();
+        fs::set_permissions(d.file(), fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, loaded) = open(&d);
+        assert!(loaded.records[&a][&r.owner].attempted);
+        assert!(loaded.warnings[0].contains("sealed under the key file's key"));
+        let sealed = fs::read(d.file()).unwrap();
+        assert_eq!(&sealed[..8], MAGIC);
+        assert!(!contains(&sealed, b"Session.vim"));
+        let loaded = reopen(&d);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.records[&a][&r.owner].attempted);
+    }
+
+    #[test]
+    fn entries_cannot_be_moved_or_spliced() {
+        let d = Dir::new("moved");
+        let a = BlockId::new();
+        let (one, two) = (record(10, &["nvim"]), record(11, &["lazygit"]));
+        let (mut j, _) = open(&d);
+        j.append(&[Entry::set(a, &one)]).unwrap();
+        j.append(&[Entry::set(a, &two)]).unwrap();
+        drop(j);
+        let bytes = fs::read(d.file()).unwrap();
+        let f = frames(&bytes);
+        // Swapped: the first frame no longer opens at index 0.
+        let mut swapped = bytes[..HEADER_LEN].to_vec();
+        swapped.extend(&bytes[f[1].0..f[1].1]);
+        swapped.extend(&bytes[f[0].0..f[0].1]);
+        fs::write(d.file(), &swapped).unwrap();
+        let loaded = reopen(&d);
+        assert!(loaded.records.is_empty());
+        assert!(
+            loaded.warnings[0].contains("damaged"),
+            "{:?}",
+            loaded.warnings
+        );
+
+        // Spliced from another file under the same key: its header differs.
+        let e = Dir::new("moved-other");
+        let (mut j, _) = Journal::open(&e.0, uid(), &d.keys()).unwrap();
+        j.append(&[Entry::set(a, &two)]).unwrap();
+        drop(j);
+        let theirs = fs::read(e.file()).unwrap();
+        let g = frames(&theirs);
+        let mut spliced = bytes[..f[0].1].to_vec();
+        spliced.extend(&theirs[g[0].0..g[0].1]);
+        fs::write(d.file(), &spliced).unwrap();
+        let loaded = reopen(&d);
+        assert_eq!(loaded.records[&a].keys().collect::<Vec<_>>(), [&one.owner]);
+
+        // A flipped ciphertext byte with its CRC fixed fails to open.
+        let (mut j, _) = open(&d);
+        j.append(&[Entry::set(a, &two)]).unwrap();
+        drop(j);
+        let mut bytes = fs::read(d.file()).unwrap();
+        let (start, end) = frames(&bytes)[1];
+        bytes[end - 1] ^= 1;
+        let crc = crc32fast::hash(&bytes[start + FRAME_HEADER..end]);
+        bytes[start + 8..start + 12].copy_from_slice(&crc.to_le_bytes());
+        fs::write(d.file(), &bytes).unwrap();
+        assert_eq!(reopen(&d).records[&a].len(), 1);
+    }
+
+    #[test]
+    fn sealed_with_reads_only_a_trusted_sealed_journal() {
+        let d = Dir::new("sealed-with");
+        assert_eq!(sealed_with(&d.0, uid()), None);
+        drop(open(&d));
+        assert_eq!(sealed_with(&d.0, uid()), Some(Source::File));
+        assert_eq!(sealed_with(&d.0, uid().wrapping_add(1)), None);
+        fs::set_permissions(d.file(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(sealed_with(&d.0, uid()), None);
     }
 }

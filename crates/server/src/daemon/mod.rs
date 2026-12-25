@@ -93,7 +93,9 @@
 //! the default command; each gets an [`Event::BlockRestarted`]. Resume
 //! records then go to the resume journal as they change, fsynced before
 //! their event is published, and a record is marked as tried, durably,
-//! before its program starts.
+//! before its program starts. The journal is sealed under a key from the
+//! OS keystore; while the keystore is locked, restored blocks stay not
+//! running, and get their programs once it gives the key.
 //!
 //! [`Event::BlockRestarted`]: crate::events::Event::BlockRestarted
 //!
@@ -358,19 +360,21 @@ impl Daemon {
         let (store, model) =
             Store::open(&config.state_dir, config.persist.clone()).map_err(StartError::Persist)?;
         let recovery = store.recovery().clone();
+        let (tx, rx) = mpsc::channel();
         let resume = match &config.resume {
             Some(c) => {
-                let (engine, notes) = Engine::start(c, &config.state_dir)?;
+                let (mut engine, notes) = Engine::start(c, &config.state_dir)?;
                 for note in notes {
                     log(format_args!("{note}"));
                 }
+                let tx = tx.clone();
+                engine.watch_key(move |keys| tx.send(Msg::ResumeKey(keys)).is_ok())?;
                 Some(engine)
             }
             None => None,
         };
         let network = config.network.as_ref().map(Network::start).transpose()?;
         let bus = EventBus::new();
-        let (tx, rx) = mpsc::channel();
         let core = Core::new(model, store, bus.clone(), tx.clone(), &config, resume);
         Ok(Self {
             listener,

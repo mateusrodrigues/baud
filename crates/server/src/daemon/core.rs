@@ -36,6 +36,7 @@ use crate::persist::Store;
 use crate::pty::{ExitStatus, PtyCommand, PtySize};
 use crate::resume::engine::{Engine, Outcome};
 use crate::resume::gates::Reason;
+use crate::resume::key::Keys;
 use crate::resume::{self, Token};
 
 /// What the main loop is sent.
@@ -69,6 +70,9 @@ pub(super) enum Msg {
     /// A pane reported something. `key` names the pane, not the block: a
     /// pane starts before its block exists.
     Pane { key: u64, report: PaneReport },
+    /// The resume journal's key came after a wait: open the journal and
+    /// restart the blocks restored from the last run.
+    ResumeKey(Keys),
     /// The acceptor stopped: shut down.
     Shutdown,
 }
@@ -219,6 +223,14 @@ impl Core {
                 let _ = reply.send(self.lookup(&target, reach));
             }
             Msg::Pane { key, report } => self.pane_report(key, report),
+            Msg::ResumeKey(keys) => {
+                if let Some(engine) = &mut self.resume {
+                    for note in engine.unlock(keys) {
+                        log(format_args!("{note}"));
+                    }
+                    self.restart_restored();
+                }
+            }
             Msg::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
@@ -230,7 +242,13 @@ impl Core {
     /// if it still is the user's). Each record is marked as tried, durably,
     /// before its program starts; afterwards the journal keeps only the
     /// new panes' records, so no loaded record is ever tried again.
+    ///
+    /// While the engine waits for the journal key, restored blocks stay
+    /// not running: this runs again when the key comes.
     pub(super) fn restart_restored(&mut self) {
+        if self.resume.as_ref().is_some_and(Engine::is_waiting) {
+            return;
+        }
         let Some(mut engine) = self.resume.take() else {
             return;
         };

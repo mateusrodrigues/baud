@@ -65,13 +65,17 @@ Push relay and distro packaging live in separate repos.
   engine in its submodules: the trust rules, built-in and `resume.toml`
   (`rules`), the seven gates as a pure decision (`gates`), how a resumed
   program starts (`run`), the 0600 journal that keeps records across
-  restarts (`journal`), and the engine the daemon runs on restored blocks
-  at startup (`engine`)). It also acts on OSC 133 A, OSC 9;4, OSC 7
-  (opt-in) and OSC 52, whose writes `daemon::clipboard` relays to the
-  active client (spec in `spec/sequences.md`). The `baud-server` binary
-  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
-  the listener on, `--osc7` the working directory reports, `--no-resume`
-  program resume off). Feature `ghostty` switches it to libghostty-vt.
+  restarts, each entry sealed with ChaCha20-Poly1305 (`journal`), its key
+  in the OS keystore (Secret Service, macOS keychain) or else a 0600 file
+  (`key`), and the engine the daemon runs on restored blocks at startup,
+  or once a locked keystore gives the key (`engine`)). It also acts on
+  OSC 133 A, OSC 9;4, OSC 7 (opt-in) and OSC 52, whose writes
+  `daemon::clipboard` relays to the active client (spec in
+  `spec/sequences.md`). The `baud-server` binary (`src/main.rs`) starts it
+  and stops on SIGTERM or SIGINT (`--quic` turns the listener on, `--osc7`
+  the working directory reports, `--no-resume` program resume off,
+  `--resume-key-file` the journal key in a file rather than the keystore).
+  Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window

@@ -5,6 +5,10 @@
 //! program instead. The gates themselves are unit-tested in
 //! `baud_server::resume::gates`.
 //!
+//! The journal is sealed: nothing of a record is in it in the clear, and
+//! while the keystore is locked restored blocks wait without a program,
+//! then resume once it gives the key.
+//!
 //! Records exist only where the server accepts OSC 7577 reports (Linux,
 //! not as root). Elsewhere these tests check that restored blocks get a
 //! fresh program and nothing is resumed.
@@ -15,7 +19,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,8 +32,11 @@ use baud_server::events::{Delivery, Event, Filter, Subscription};
 use baud_server::listener::{BindError, ListenerConfig, connect};
 use baud_server::model::BlockId;
 use baud_server::pty::PtyCommand;
-use baud_server::resume::journal::{Entry, JOURNAL_FILE, Journal};
-use baud_server::resume::{ResumeConfig, is_root, server_uid};
+use baud_server::resume::journal::{Entry, JOURNAL_FILE, Journal, MAGIC};
+use baud_server::resume::key::{
+    self, Fetch, JournalKey, KEY_FILE, Keys, Keystore, Resolution, Source,
+};
+use baud_server::resume::{KeyChoice, ResumeConfig, is_root, server_uid};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,14 +114,27 @@ impl Dirs {
     }
 
     fn config(&self) -> DaemonConfig {
+        self.config_with(KeyChoice::File)
+    }
+
+    fn config_with(&self, key: KeyChoice) -> DaemonConfig {
         let mut config =
             DaemonConfig::named("default", self.0.join("run"), &self.0.join("state")).unwrap();
         config.command = PtyCommand::new("cat");
         config.resume = Some(ResumeConfig {
             rules: Some(self.rules()),
             shell: Some("/bin/sh".into()),
+            key,
         });
         config
+    }
+
+    /// The journal's keys, as the server finds them with its key file.
+    fn keys(&self) -> Keys {
+        match key::resolve(&KeyChoice::File, &self.config().state_dir, server_uid()).unwrap() {
+            Resolution::Ready(keys) => keys,
+            Resolution::Waiting(why) => panic!("{why}"),
+        }
     }
 }
 
@@ -134,13 +155,17 @@ struct Server {
 
 impl Server {
     fn start(dirs: &Dirs) -> Self {
+        Self::start_with(dirs, dirs.config())
+    }
+
+    fn start_with(dirs: &Dirs, config: DaemonConfig) -> Self {
         let socket = ListenerConfig::new(dirs.0.join("run")).socket_path();
         // Other tests spawn programs, and a child holds a copy of every
         // open file until it execs, so a stopped server's lock may stay
         // held for a moment.
         let deadline = Instant::now() + TIMEOUT;
         let daemon = loop {
-            match Daemon::start(dirs.config()) {
+            match Daemon::start(config.clone()) {
                 Err(StartError::Bind(BindError::AlreadyRunning { .. }))
                     if Instant::now() < deadline =>
                 {
@@ -372,7 +397,8 @@ fn a_record_marked_as_tried_is_not_tried_again() {
     let (block, owner) = register(&mut server, &[&probe], &dirs.work());
     server.stop();
     let Some(owner) = owner else { return };
-    let (mut journal, loaded) = Journal::open(&dirs.config().state_dir, server_uid()).unwrap();
+    let (mut journal, loaded) =
+        Journal::open(&dirs.config().state_dir, server_uid(), &dirs.keys()).unwrap();
     assert_eq!(loaded.records.len(), 1);
     let id: BlockId = block.parse().unwrap();
     journal.append(&[Entry::attempted(id, owner)]).unwrap();
@@ -418,10 +444,134 @@ fn closed_blocks_leave_no_record() {
     let (kept, owner) = register(&mut server, &[&probe, "--keep"], &dirs.work());
     server.call("session.close_block", json!({"block": closed}));
     server.stop();
-    let (_, loaded) = Journal::open(&dirs.config().state_dir, server_uid()).unwrap();
+    let (_, loaded) = Journal::open(&dirs.config().state_dir, server_uid(), &dirs.keys()).unwrap();
     let blocks: Vec<String> = loaded.records.keys().map(ToString::to_string).collect();
     if owner.is_some() {
         assert_eq!(blocks, [kept]);
+    } else {
+        assert!(blocks.is_empty());
+    }
+}
+
+/// The journal holds nothing of a record in the clear, and its key file
+/// (the tests' choice) is private.
+#[test]
+fn the_journal_is_sealed() {
+    let dirs = Dirs::new();
+    dirs.trust_probe();
+    let probe = dirs.probe().display().to_string();
+    let mut server = Server::start(&dirs);
+    let (_, owner) = register(
+        &mut server,
+        &[&probe, "--keep", "token-like-secret"],
+        &dirs.work(),
+    );
+    server.stop();
+    if is_root() {
+        return;
+    }
+    let state = dirs.config().state_dir;
+    let bytes = fs::read(state.join(JOURNAL_FILE)).unwrap();
+    assert_eq!(&bytes[..8], MAGIC);
+    let work = dirs.work().display().to_string();
+    for clear in [probe.as_str(), "token-like-secret", "--keep", work.as_str()] {
+        let found = bytes.windows(clear.len()).any(|w| w == clear.as_bytes());
+        assert!(!found, "{clear} is in the journal");
+    }
+    let key = fs::metadata(state.join(KEY_FILE)).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+    if owner.is_some() {
+        let (_, loaded) = Journal::open(&state, server_uid(), &dirs.keys()).unwrap();
+        assert_eq!(loaded.records.len(), 1);
+    }
+}
+
+/// A keystore that can be locked: it keeps one key, made on first ask.
+#[derive(Debug, Default)]
+struct Lockable {
+    locked: AtomicBool,
+    key: std::sync::Mutex<Option<JournalKey>>,
+}
+
+impl Keystore for Lockable {
+    fn name(&self) -> &str {
+        "the test keystore"
+    }
+
+    fn get_or_create(&self, _id: &str) -> Fetch {
+        if self.locked.load(Ordering::SeqCst) {
+            return Fetch::NotNow("locked".into());
+        }
+        let mut key = self.key.lock().unwrap();
+        let key = key.get_or_insert_with(|| JournalKey::generate(Source::Keystore).unwrap());
+        Fetch::Key(key.clone())
+    }
+}
+
+/// While the keystore is locked, restored blocks stay not running and new
+/// ones work as usual; once it unlocks, the restored ones get their
+/// programs, resumed if their records pass.
+#[test]
+fn restored_blocks_wait_for_a_locked_keystore() {
+    let dirs = Dirs::new();
+    dirs.trust_probe();
+    let probe = dirs.probe().display().to_string();
+    let store = Arc::new(Lockable::default());
+    let config = || dirs.config_with(KeyChoice::Keystore(store.clone()));
+    let mut server = Server::start_with(&dirs, config());
+    let (block, owner) = register(&mut server, &[&probe], &dirs.work());
+    server.stop();
+    if is_root() {
+        return;
+    }
+    // No key file: the key is in the keystore.
+    assert!(!dirs.config().state_dir.join(KEY_FILE).exists());
+
+    store.locked.store(true, Ordering::SeqCst);
+    let mut server = Server::start_with(&dirs, config());
+    assert_eq!(server.running(), [(block.clone(), false)]);
+    // A new block runs, and its record waits for the journal too.
+    let (fresh, fresh_owner) = register(&mut server, &[&probe, "--keep"], &dirs.work());
+    thread::sleep(Duration::from_millis(1500));
+    let mut running = server.running();
+    running.sort();
+    let mut expected = vec![(block.clone(), false), (fresh.clone(), true)];
+    expected.sort();
+    assert_eq!(running, expected);
+    assert_eq!(ran(&dirs), None);
+
+    store.locked.store(false, Ordering::SeqCst);
+    let restarted = server.restarted(&block);
+    assert_eq!(restarted, (owner.is_some(), None));
+    let mut running = server.running();
+    running.sort();
+    let mut expected = vec![(block.clone(), true), (fresh.clone(), true)];
+    expected.sort();
+    assert_eq!(running, expected);
+    if owner.is_some() {
+        server.wait("the resumed program", |e| match e {
+            Event::TitleChanged { title, .. } if title == "resumed" => Some(()),
+            _ => None,
+        });
+    }
+    server.stop();
+
+    // The journal now holds the record the new block made while waiting,
+    // sealed under the keystore's key.
+    let keys = match key::resolve(
+        &KeyChoice::Keystore(store.clone()),
+        &dirs.config().state_dir,
+        server_uid(),
+    )
+    .unwrap()
+    {
+        Resolution::Ready(keys) => keys,
+        Resolution::Waiting(why) => panic!("{why}"),
+    };
+    let (_, loaded) = Journal::open(&dirs.config().state_dir, server_uid(), &keys).unwrap();
+    let blocks: Vec<String> = loaded.records.keys().map(ToString::to_string).collect();
+    if fresh_owner.is_some() {
+        assert_eq!(blocks, [fresh]);
     } else {
         assert!(blocks.is_empty());
     }
