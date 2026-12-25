@@ -721,6 +721,8 @@ mod tests {
             dirs = ["/srv"]
             allow = ["-d"]
             ban = ["--tree"]
+            [program.nvim]
+            allow = ["+42"]
             [program.ssh]
             [program.bash]
             "#,
@@ -736,6 +738,9 @@ mod tests {
             go(&["htop", "--tree", "--nope"], "/srv"),
             Err(Reason::FlagBanned)
         );
+        // A listed `+` argument matches only itself.
+        assert!(go(&["nvim", "+42", "notes.md"], "/home/u").is_ok());
+        assert_eq!(go(&["nvim", "+!id"], "/home/u"), Err(Reason::FlagNotListed));
         // A wrapper stays one with a rule; without arguments it isn't.
         assert!(go(&["ssh", "devbox"], "/home/u").is_ok());
         assert_eq!(

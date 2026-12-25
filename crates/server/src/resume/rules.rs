@@ -26,9 +26,10 @@
 //! ban = []
 //! ```
 //!
-//! - A flag is an argument that starts with `-`. Each one in a record must
-//!   be allowed or dropped, or the record isn't resumed; `--name=value`
-//!   matches the flag `--name`. Other arguments ride on the rule.
+//! - A flag is an argument that starts with `-` or `+` (`nvim +cmd`). Each
+//!   one in a record must be allowed or dropped, or the record isn't
+//!   resumed; `--name=value` matches the flag `--name`, and a `+` argument
+//!   matches only itself. Other arguments ride on the rule.
 //! - `dirs` are absolute, or start with `~/` for the home directory. A
 //!   record resumes only in one of them or below it.
 //! - Unknown keys, a flag listed twice, a relative folder or a bad program
@@ -342,14 +343,14 @@ fn check_program(name: &str) -> Result<(), String> {
 }
 
 fn check_flag(flag: &str) -> Result<(), String> {
-    let ok = flag.starts_with('-')
+    let ok = flag.starts_with(['-', '+'])
         && !flag.contains('=')
         && !flag.chars().any(|c| c.is_whitespace() || c.is_control());
     if ok {
         Ok(())
     } else {
         Err(format!(
-            "{flag:?} is not a flag (it must start with '-' and hold no '=' or spaces)"
+            "{flag:?} is not a flag (it must start with '-' or '+' and hold no '=' or spaces)"
         ))
     }
 }
@@ -454,6 +455,7 @@ mod tests {
                 "listed twice",
             ),
             ("[program.x]\nallow = [\"a\"]", "not a flag"),
+            ("[program.x]\nallow = [\"+a b\"]", "space in a + flag"),
             ("[program.x]\nallow = [\"--a=b\"]", "flag with a value"),
             ("[program.x]\ndirs = [\"src\"]", "relative folder"),
             ("[program.x]\ndirs = [\"/a/../b\"]", "dot-dot"),
