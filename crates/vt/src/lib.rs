@@ -19,7 +19,13 @@
 //! fed to a new terminal, they rebuild it. The server sends them to a client
 //! that attaches to a pane, and the client's own terminal parses them like
 //! any other output.
+//!
+//! A client's terminal also turns the person's input into the bytes the
+//! program expects, since that depends on its modes: [`KeyEvent`]s,
+//! [`MouseEvent`]s, pastes and focus changes ([`Terminal::encode_key`] and
+//! its siblings). The server's never does.
 
+mod input;
 mod osc;
 
 use std::ops::Range;
@@ -29,6 +35,7 @@ mod alacritty;
 #[cfg(feature = "ghostty")]
 mod ghostty;
 
+pub use input::{InputModes, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent};
 pub use osc::{DEFAULT_MAX_OSC_LEN, MAX_PENDING, Osc, OscTap, OscTerminator};
 
 /// Replay bytes that wrap a line ending in the spacer a wide character that
@@ -259,6 +266,28 @@ pub trait Terminal {
 
     /// Sets where engine-generated replies go. Without one they are dropped.
     fn set_pty_writer(&mut self, writer: PtyWriter);
+
+    /// What the program asked for that decides who gets an input event.
+    fn input_modes(&self) -> InputModes;
+
+    /// The bytes a key event sends to the program, in the terminal's
+    /// current modes. Empty for one that sends nothing: a modifier alone, a
+    /// release the program didn't ask for.
+    fn encode_key(&mut self, event: &KeyEvent) -> Vec<u8>;
+
+    /// The bytes a mouse event sends to the program: empty unless it asked
+    /// for such events, and for motion within the cell last reported.
+    fn encode_mouse(&mut self, event: &MouseEvent) -> Vec<u8>;
+
+    /// The bytes that paste `text`. Control characters in it become spaces,
+    /// so it can't end its own bracket ([`InputModes::bracketed_paste`]) or
+    /// send an escape sequence or Ctrl-C. Without bracketing, each line
+    /// break runs as Enter does: a shell may want to ask first.
+    fn encode_paste(&self, text: &str) -> Vec<u8>;
+
+    /// The bytes that tell the program its pane got or lost focus: empty
+    /// unless it asked (mode 1004).
+    fn encode_focus(&self, focused: bool) -> Vec<u8>;
 }
 
 /// The backend used by default: libghostty-vt when the `ghostty` feature is
