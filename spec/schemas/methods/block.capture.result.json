@@ -15,7 +15,7 @@
       "minimum": 0
     },
     "lines": {
-      "description": "How many of them `text` starts with: at most what was asked for,\nfewer if the pane had fewer or they would have taken more than\n512 KiB.",
+      "description": "How many of them `text` starts with: at most what was asked for,\nfewer if the pane had fewer or the text would have taken more than\n512 KiB as a JSON string.",
       "type": "integer",
       "format": "uint32",
       "maximum": 4294967295,

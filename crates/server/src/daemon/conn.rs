@@ -1050,16 +1050,11 @@ fn capture(offset: u64, term: &dyn baud_vt::Terminal, want: usize) -> Captured {
     if !screen.is_empty() {
         screen.push('\n');
     }
-    if screen.len() > proto_block::MAX_CAPTURE_TEXT {
-        let mut cut = proto_block::MAX_CAPTURE_TEXT;
-        while !screen.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        screen.truncate(cut);
-    }
+    let fit = json_fit(&screen, proto_block::MAX_CAPTURE_TEXT);
+    screen.truncate(fit);
     let scrollback = term.scrollback_len();
     let first = scrollback - want.min(scrollback);
-    let mut budget = proto_block::MAX_CAPTURE_TEXT - screen.len();
+    let mut budget = proto_block::MAX_CAPTURE_TEXT - json_len(&screen);
     // Newest first, a chunk at a time, until the budget runs out: a large
     // `want` reads only what fits.
     const CHUNK: usize = 256;
@@ -1070,10 +1065,11 @@ fn capture(offset: u64, term: &dyn baud_vt::Terminal, want: usize) -> Captured {
         for row in term.scrollback(start..end).iter().rev() {
             let mut piece = String::new();
             push_row(&mut piece, row);
-            if piece.len() > budget {
+            let len = json_len(&piece);
+            if len > budget {
                 break 'read;
             }
-            budget -= piece.len();
+            budget -= len;
             pieces.push(piece);
         }
         end = start;
@@ -1089,6 +1085,34 @@ fn capture(offset: u64, term: &dyn baud_vt::Terminal, want: usize) -> Captured {
         lines,
         text,
     }
+}
+
+/// The bytes a character takes inside a JSON string as serde_json writes
+/// it: two for `"`, `\\` and the short escapes, six for other controls.
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The bytes `s` takes inside a JSON string, quotes not counted.
+fn json_len(s: &str) -> usize {
+    s.chars().map(json_char_len).sum()
+}
+
+/// The longest prefix of `s`, in bytes, that takes at most `budget` bytes
+/// inside a JSON string.
+fn json_fit(s: &str, budget: usize) -> usize {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += json_char_len(c);
+        if used > budget {
+            return i;
+        }
+    }
+    s.len()
 }
 
 /// Appends a row's text: trailing blanks removed and a newline, unless it
@@ -1131,4 +1155,38 @@ fn to_value<T: serde::Serialize>(value: T) -> CallResult {
 
 fn shutting_down() -> ErrorObject {
     ErrorObject::new(ErrorCode::InternalError, "the server is shutting down")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json_fit, json_len};
+
+    #[test]
+    fn json_len_matches_serde_json() {
+        for s in [
+            "",
+            "plain",
+            "line\nquote\" back\\slash\ttab\r",
+            "\u{1b}[31m\u{0}\u{7f}\u{8}\u{c}",
+            "é→😀\u{9b}\u{2028}",
+        ] {
+            let encoded = serde_json::to_string(s).unwrap();
+            assert_eq!(json_len(s), encoded.len() - 2, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn json_fit_cuts_on_a_char_within_the_budget() {
+        let s = "a\nb\u{1b}é";
+        // a=1, \n=2, b=1, ESC=6, é=2
+        assert_eq!(json_fit(s, 0), 0);
+        assert_eq!(json_fit(s, 2), 1);
+        assert_eq!(json_fit(s, 3), 2);
+        assert_eq!(json_fit(s, 9), 3);
+        assert_eq!(json_fit(s, 10), 4);
+        assert_eq!(json_fit(s, 11), 4);
+        assert_eq!(json_fit(s, 12), s.len());
+        let fit = json_fit(s, 11);
+        assert!(json_len(&s[..fit]) <= 11);
+    }
 }

@@ -172,9 +172,10 @@ impl Method for Scrollback {
 /// scrollback, as plain text.
 pub struct Capture;
 
-/// The most bytes of text a `block.capture` call returns. Scrollback lines
-/// are left out, oldest first, to stay under it; the screen is cut only if
-/// it alone takes more.
+/// The most bytes a `block.capture` call's text takes once written as a
+/// JSON string, escapes counted, so the answer fits in one control frame
+/// or line. Scrollback lines are left out, oldest first, to stay under it;
+/// the screen is cut only if it alone takes more.
 pub const MAX_CAPTURE_TEXT: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,8 +208,8 @@ pub struct CaptureResult {
     #[schemars(range(max = u32::MAX))]
     pub scrollback: u32,
     /// How many of them `text` starts with: at most what was asked for,
-    /// fewer if the pane had fewer or they would have taken more than
-    /// 512 KiB.
+    /// fewer if the pane had fewer or the text would have taken more than
+    /// 512 KiB as a JSON string.
     #[schemars(range(max = u32::MAX))]
     pub lines: u32,
     /// The scrollback lines, then the screen, as text without styles: one

@@ -12,6 +12,8 @@ name = "baud"
 path = "src/main.rs"
 
 [dependencies]
+# Sanitizing program text (titles, status, paths) before printing it.
+baud-client-core = { path = "../client-core" }
 baud-proto = { path = "../proto" }
 clap = { version = "4.6.10", features = ["derive"] }
 serde = "1.0.229"

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::events::EventBus;
 use baud_server::pty::PtyCommand;
 use serde_json::{Value, json};
 
@@ -62,6 +63,7 @@ impl Drop for Dirs {
 struct Server {
     shutdown: ShutdownHandle,
     thread: Option<JoinHandle<Result<(), StartError>>>,
+    events: EventBus,
 }
 
 impl Server {
@@ -70,8 +72,24 @@ impl Server {
         config.command = PtyCommand::new("cat");
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
+        let events = daemon.events();
         let thread = Some(thread::spawn(move || daemon.run()));
-        Self { shutdown, thread }
+        Self {
+            shutdown,
+            thread,
+            events,
+        }
+    }
+
+    /// Spawns `baud args` once no event subscription is left from an
+    /// earlier run, and returns once it has subscribed.
+    fn spawn_subscribed(&self, dirs: &Dirs, args: &[&str]) -> std::process::Child {
+        eventually("earlier subscriptions gone", || {
+            self.events.subscriber_count() == 0
+        });
+        let child = spawn(dirs, args);
+        eventually("subscribed", || self.events.subscriber_count() > 0);
+        child
     }
 }
 
@@ -559,6 +577,7 @@ fn runtime_dir_falls_back_to_the_state_dir() {
     let daemon = Daemon::start(config).unwrap();
     let _server = Server {
         shutdown: daemon.shutdown_handle(),
+        events: daemon.events(),
         thread: Some(thread::spawn(move || daemon.run())),
     };
     let r = Run::from(
@@ -671,7 +690,7 @@ fn finish(mut child: std::process::Child) -> Run {
 #[test]
 fn run_capture_send_and_wait() {
     let dirs = Dirs::new();
-    let _server = Server::start(&dirs, "default");
+    let server = Server::start(&dirs, "default");
 
     // run --wait exits with the program's status, and --json adds it to
     // what was made.
@@ -723,10 +742,7 @@ fn run_capture_send_and_wait() {
     );
 
     // wait follows it in the background; send types the line it reads.
-    let waiting = spawn(&dirs, &["--json", "wait", &block]);
-    // Give wait time to subscribe; it would see the exit or report the
-    // block gone either way, but this checks it follows a live block.
-    thread::sleep(std::time::Duration::from_millis(200));
+    let waiting = server.spawn_subscribed(&dirs, &["--json", "wait", &block]);
     let r = run(&dirs, &["send", &block, "go", "--enter"]);
     assert_eq!((r.code, r.stdout.as_str()), (0, ""), "{}", r.stderr);
     let w = finish(waiting);
@@ -790,8 +806,7 @@ fn run_capture_send_and_wait() {
     // A block that a call closes before its program exits.
     let doomed = ok(&dirs, &["run", "--", "cat"]);
     let doomed = str_of(&doomed["block"]).to_owned();
-    let waiting = spawn(&dirs, &["--json", "wait", &doomed]);
-    thread::sleep(std::time::Duration::from_millis(200));
+    let waiting = server.spawn_subscribed(&dirs, &["--json", "wait", &doomed]);
     ok(&dirs, &["session", "close-block", &doomed]);
     let e = finish(waiting).json_error(1);
     assert!(str_of(&e["message"]).contains("closed"), "{e}");
@@ -800,7 +815,7 @@ fn run_capture_send_and_wait() {
 #[test]
 fn events_stream_one_line_each() {
     let dirs = Dirs::new();
-    let _server = Server::start(&dirs, "default");
+    let server = Server::start(&dirs, "default");
 
     // Two block_created events as JSON lines, then it stops. Sessions are
     // made until it has seen two, since it may not have subscribed yet.
@@ -840,7 +855,7 @@ fn events_stream_one_line_each() {
 
     // For people, one session's events, until its block closes.
     let s = ok(&dirs, &["session", "create", "-l", "watched", "--", "cat"]);
-    let events = spawn(
+    let events = server.spawn_subscribed(
         &dirs,
         &[
             "events",
@@ -852,7 +867,6 @@ fn events_stream_one_line_each() {
             "1",
         ],
     );
-    thread::sleep(std::time::Duration::from_millis(200));
     ok(&dirs, &["session", "close", "watched"]);
     let out = finish(events);
     assert_eq!(out.code, 0, "{}", out.stderr);

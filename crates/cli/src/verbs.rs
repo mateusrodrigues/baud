@@ -9,6 +9,7 @@
 
 use std::io::{self, Read, Write};
 
+use baud_client_core::status::sanitize;
 use baud_proto::methods::block::{Capture, CaptureParams, MAX_SEND, SendText, SendTextParams};
 use baud_proto::methods::events::{
     EventKind, EventNotification, Lagged, Subscribe, SubscribeParams,
@@ -296,6 +297,9 @@ pub fn send(
     args: SendArgs,
     text: &str,
 ) -> Result<String, Failure> {
+    // The first call resolves the target; the rest go to the block it
+    // named, even if a position or label would now name another.
+    let mut block = args.block;
     let mut rest = text;
     loop {
         let mut cut = rest.len().min(MAX_SEND);
@@ -304,13 +308,14 @@ pub fn send(
         }
         let (part, tail) = rest.split_at(cut);
         let r = client.call::<SendText>(&SendTextParams {
-            block: args.block.clone(),
+            block,
             text: part.to_owned(),
         })?;
         rest = tail;
         if rest.is_empty() {
             return Ok(Output { json }.typed(&r, |_| String::new()));
         }
+        block = r.block;
     }
 }
 
@@ -394,7 +399,11 @@ pub fn events(client: &mut Client, json: bool, args: EventsArgs) -> Result<Done,
 }
 
 /// `seq kind field=value ...`: strings as they are, anything else as JSON.
-/// What a field holds is in the `events.event` schema.
+/// What a field holds is in the `events.event` schema. Titles, status
+/// text and paths come from programs, so the line is sanitized: controls
+/// and invisible formatting characters (a newline in a title included)
+/// show as escapes such as `<U+001B>`, and can't drive the terminal or
+/// reorder what it shows.
 fn human_event(params: &Value) -> String {
     let event = &params["event"];
     let mut out = format!(
@@ -422,6 +431,7 @@ fn human_event(params: &Value) -> String {
             }
         }
     }
+    let mut out = sanitize(&out, usize::MAX);
     out.push('\n');
     out
 }
@@ -434,4 +444,39 @@ fn line(v: &Value) -> String {
     let mut s = v.to_string();
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_event;
+    use serde_json::json;
+
+    #[test]
+    fn human_events_escape_what_programs_wrote() {
+        let line = human_event(&json!({
+            "subscription": 1,
+            "seq": 7,
+            "event": {
+                "kind": "title_changed",
+                "block": "b1",
+                "title": "a\u{1b}]0;x\u{7}b\u{9b}2J\nc\u{202e}d",
+            },
+        }));
+        assert_eq!(
+            line,
+            "7 title_changed block=b1 \
+             title=a<U+001B>]0;x<U+0007>b<U+009B>2J<U+000A>c<U+202E>d\n"
+        );
+        // JSON values are escaped too: serde_json leaves DEL and C1 as
+        // they are.
+        let line = human_event(&json!({
+            "seq": 8,
+            "event": {"kind": "status_changed", "block": "b1", "changes": [{"msg": "x\u{7f}\u{85}"}]},
+        }));
+        assert!(
+            !line.contains('\u{7f}') && !line.contains('\u{85}'),
+            "{line:?}"
+        );
+        assert!(line.contains("<U+007F><U+0085>"), "{line:?}");
+    }
 }

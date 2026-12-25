@@ -193,7 +193,9 @@ scrollback lines, then the screen, without styles, one line per row, each
 ending with a newline and without trailing blanks. A row that soft-wraps
 runs on into the next without a newline, so a long line comes back whole.
 Blank rows at the bottom of the screen are left out. The text stays under
-512 KiB: scrollback lines are left out, oldest first, to fit. While the
+512 KiB written as a JSON string, escapes counted, so the answer fits in
+one control frame: scrollback lines are left out, oldest first, to fit,
+and the screen is cut only if it alone takes more. While the
 alternate screen is active it is captured, with no scrollback.
 
 `block.send` takes a block target and `text` (UTF-8, at most 64 KiB, else
