@@ -76,8 +76,6 @@ Families:
 - **TODO**: the methods in each family beyond the placeholders below.
 - **TODO**: event notifications (state changes from the server's event bus):
   subscription, names and payloads.
-- **TODO**: pane size: which control plane calls carry it and how the
-  "most recently active client sets the size" policy is expressed. (#30)
 
 ## Methods so far
 
@@ -90,6 +88,8 @@ Their shapes may change until protocol version 1.
 | `api.describe` | [params](schemas/methods/api.describe.params.json) | [result](schemas/methods/api.describe.result.json) | one method's params and result schemas |
 | `session.create` | [params](schemas/methods/session.create.params.json) | [result](schemas/methods/session.create.result.json) | a new session with one window and one block running a program |
 | `session.list` | [params](schemas/methods/session.list.params.json) | [result](schemas/methods/session.list.result.json) | every session with its windows and blocks |
+| `session.attach` | [params](schemas/methods/session.attach.params.json) | [result](schemas/methods/session.attach.result.json) | attach this connection to a session, so its windows fit the client's viewport |
+| `session.detach` | [params](schemas/methods/session.detach.params.json) | [result](schemas/methods/session.detach.result.json) | detach this connection from its session |
 | `session.close` | [params](schemas/methods/session.close.params.json) | [result](schemas/methods/session.close.result.json) | close a session and stop its programs |
 | `session.new_window` | [params](schemas/methods/session.new_window.params.json) | [result](schemas/methods/session.new_window.result.json) | add a window (tab) running a program, and make it active |
 | `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
@@ -126,10 +126,12 @@ block (input, capture, title).
   a letter, digit or `_`, and not all digits. Anything else is
   `invalid_params`.
 - **Sizes.** Every window of a session has the same size in cells, set by
-  the session's size policy; blocks split it with no cells for dividers. A
-  split that would leave a block smaller than 2×1 cells fails with
-  `no_space`. Until clients report their size (#30), windows
-  are 80×24, or the server's fixed size if its policy is fixed.
+  the session's size policy from the viewports of the clients attached to
+  it ([Sizes and attaching](#sizes-and-attaching)); blocks split it with
+  no cells for dividers. A split that would leave a block smaller than 2×1
+  cells fails with `no_space`. A new session's windows are 80×24, or the
+  server's fixed size if its policy is fixed, until an attached client
+  reports a viewport.
 - **Closing.** `session.close` and `session.close_block` stop the programs
   they remove and return what they removed (`blocks`, `windows`,
   `sessions`): closing a window's last block closes the window, and a
@@ -141,6 +143,33 @@ block (input, capture, title).
   the default command (see [osc-7577.md](osc-7577.md#resume-engine)).
   With resume off, a restored block lists as `"running": false`.
   Splitting it, or making a new window, starts programs as usual.
+
+### Sizes and attaching
+
+`session.attach` takes a session target and attaches the connection to
+it: from then on the connection's viewport, which it reports in viewport
+frames on the data plane, counts towards the size of the session's
+windows under the session's size policy, and attaching counts as
+activity, so under the default policy (latest active) a client that has
+reported a viewport takes the size. A connection is attached to one
+session at a time; attaching to another detaches it from the first. It
+answers with the session as `session.list` describes it, after the
+attach: if the client took the size, the windows already have it.
+`session.detach` takes no params and answers with the session it
+detached from, if any; that session's windows may resize to the clients
+still attached. Closing the connection detaches it too. Both need a
+connection that asked for frames; on a line-framed connection they fail
+with `method_not_found`. Attaching publishes `client_attached` (and
+`client_detached` for a session it leaves) on the event bus, and every
+size change `window_resized`.
+
+In `session.list` and `session.attach`, each window has its `size` (what
+the policy picked), its `effective_size` (the size it is laid out at:
+`size`, grown in either dimension where the layout needs more to give
+every block 2×1 cells) and each block's `area`, its cell rect within the
+effective size in the server's rounding, which is its pane's size. The
+policy, the viewport frame and how a client learns each pane's size (the
+`resized` frame) are in [data-plane.md](data-plane.md#pane-size).
 
 - **TODO**: `session.select_window`, focus, labels, moves and swaps.
 - **TODO**: whether a block whose program exited may stay open (like
@@ -237,6 +266,10 @@ A per-session grant reaches its own session and nothing else:
 - **Lists.** `session.list` leaves every other session out.
 - **Frames.** Input and ack frames are checked per frame, against the
   session of the pane's block ([data-plane.md](data-plane.md#panes-and-offsets)).
+  Viewport frames need input too: through the size policy they can resize
+  the attached session's programs ([data-plane.md](data-plane.md#attaching-and-viewports)).
+- **Attaching.** `session.attach` resolves its target within the grant's
+  session, as `block` targets are.
 - **Events.** No method streams events yet. When `events.*` lands, a
   subscription needs read access over every session, filtered: a
   per-session grant gets only events about its own session, and none of
@@ -268,7 +301,8 @@ codes it doesn't know.
 | -32002 | `permission_denied` | the connection's access scope doesn't allow this call, or its target is outside a per-session grant ([Access scopes](#access-scopes)) | — |
 | -32003 | `not_found` | the target session, window, block or client doesn't exist | — |
 | -32004 | `ambiguous` | the target matches more than one object | — |
-| -32005 | `no_space` | the window has no room: a block would get smaller than the minimum (2×1 cells) | — |
+| -32005 | `no_space` | the window has no room: a block would get smaller than the minimum (2×1 cells) | [`{"block", "orientation", "have", "need"}`](schemas/errors/no_space.data.json) |
+| -32006 | `too_large` | the layout would need more than 65,535 cells either way to give every block the minimum | [`{"orientation", "need"}`](schemas/errors/too_large.data.json) |
 
 The names are stable and are what logs and the CLI's `--json` output show.
 The Baud codes (-32000 and below) are provisional until the methods that

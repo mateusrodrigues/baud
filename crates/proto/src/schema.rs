@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use schemars::{Schema, schema_for};
 
 use crate::jsonrpc::{ErrorObject, Notification, Request, Response};
+use crate::methods::session::{NoSpaceData, TooLargeData};
 use crate::methods::{self, UnsupportedVersionData};
 
 /// Schema files keyed by their path under `spec/schemas/`, each pretty-printed
@@ -36,6 +37,11 @@ pub fn generate() -> BTreeMap<String, String> {
     put(
         "errors/unsupported_version.data.json".into(),
         schema_for!(UnsupportedVersionData),
+    );
+    put("errors/no_space.data.json".into(), schema_for!(NoSpaceData));
+    put(
+        "errors/too_large.data.json".into(),
+        schema_for!(TooLargeData),
     );
 
     for m in methods::all() {

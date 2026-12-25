@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::{ScrollbackResult, SubscribeResult};
-use baud_proto::methods::session::{Closed, SessionCreateResult, SessionListResult};
+use baud_proto::methods::session::{
+    CellSize, Closed, SessionCreateResult, SessionInfo, SessionListResult,
+};
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::events::{Delivery, Event, EventBus, Filter, Subscription};
@@ -953,6 +955,173 @@ fn a_window_smaller_than_a_block_still_runs_one() {
     }
 }
 
+/// The size of every window of `session`, from `session.list`, with its
+/// effective size.
+fn window_sizes(c: &mut Client, session: &str) -> Vec<((u16, u16), (u16, u16))> {
+    let list = c.list();
+    let s = list.sessions.iter().find(|s| s.id == session).unwrap();
+    s.windows
+        .iter()
+        .map(|w| {
+            (
+                (w.size.cols, w.size.rows),
+                (w.effective_size.cols, w.effective_size.rows),
+            )
+        })
+        .collect()
+}
+
+fn viewport(cols: u16, rows: u16, user: bool) -> Frame {
+    Frame::Viewport {
+        size: Some(CellSize { cols, rows }),
+        user,
+    }
+}
+
+/// Clients attach to a session and report their viewports; the default
+/// policy gives the windows the size of the client that acted last
+/// (attached, typed, or was resized by its user), and the programs' PTYs
+/// follow. A viewport change the user didn't make doesn't take the size.
+#[test]
+fn attached_viewports_size_the_windows() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let (left, right) = (dirs.root.join("left"), dirs.root.join("right"));
+    let s: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({"command": size_reporter(&left)})))
+            .unwrap();
+    c.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right", "command": size_reporter(&right)}),
+    );
+    c.ok("session.new_window", json!({"session": s.session}));
+    wait_for_size(&left, 40, 24);
+
+    // A desktop client attaches; with no viewport yet nothing changes.
+    let mut desk = FrameClient::hello(&dirs.socket());
+    let attached = desk.ok("session.attach", json!({"session": s.session}));
+    let info: SessionInfo = serde_json::from_value(attached["session"].clone()).unwrap();
+    assert_eq!(info.id, s.session);
+    assert_eq!(
+        (info.windows[0].size.cols, info.windows[0].size.rows),
+        (80, 24)
+    );
+    let mut f = desk.follow(&s.block);
+    // Its user drags its window: every window of the session takes the
+    // size, and the panes split it.
+    desk.send(&viewport(100, 30, true));
+    wait_for_size(&left, 50, 30);
+    wait_for_size(&right, 50, 30);
+    assert_eq!(
+        window_sizes(&mut c, &s.session),
+        [((100, 30), (100, 30)); 2]
+    );
+    // The subscriber's stream says so, at the offset the size changed.
+    while !f
+        .resizes
+        .iter()
+        .any(|&(_, cols, rows)| (cols, rows) == (50, 30))
+    {
+        assert!(desk.step(&mut f), "the stream closed");
+    }
+
+    // A phone attaches with a smaller viewport: attaching is activity, so
+    // it takes the size.
+    let mut phone = FrameClient::hello(&dirs.socket());
+    phone.send(&viewport(60, 20, false));
+    phone.ok("session.attach", json!({"session": s.session}));
+    wait_for_size(&left, 30, 20);
+    assert_eq!(window_sizes(&mut c, &s.session), [((60, 20), (60, 20)); 2]);
+
+    // Typing on the desktop takes it back.
+    desk.send(&input(f.pane, 0, b"x"));
+    wait_for_size(&left, 50, 30);
+
+    // The phone's keyboard comes up: a change its user didn't make
+    // doesn't take the size from the desktop being typed on.
+    phone.send(&viewport(60, 12, false));
+    phone.ok("session.list", json!({}));
+    assert_eq!(
+        window_sizes(&mut c, &s.session),
+        [((100, 30), (100, 30)); 2]
+    );
+    // Until the phone's user makes one.
+    phone.send(&viewport(64, 12, true));
+    wait_for_size(&left, 32, 12);
+
+    // The phone leaves: the size goes back to the desktop. Detaching says
+    // where it was attached.
+    let detached = phone.ok("session.detach", json!({}));
+    assert_eq!(detached["session"], json!(s.session));
+    assert_eq!(phone.ok("session.detach", json!({})), json!({}));
+    wait_for_size(&left, 50, 30);
+
+    // A minimized desktop has no viewport; with no attached client that
+    // has one, the windows keep their size.
+    desk.send(&Frame::Viewport {
+        size: None,
+        user: false,
+    });
+    desk.ok("session.list", json!({}));
+    assert_eq!(
+        window_sizes(&mut c, &s.session),
+        [((100, 30), (100, 30)); 2]
+    );
+}
+
+/// `session.attach` and `session.detach` need a frames connection (the
+/// viewport travels on the data plane), and the target is resolved as
+/// usual.
+#[test]
+fn attaching_needs_frames_and_a_session() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = Client::hello(&dirs.socket());
+    let s: SessionCreateResult = serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    for (method, params) in [
+        ("session.attach", json!({"session": s.session})),
+        ("session.detach", json!({})),
+    ] {
+        assert_eq!(c.err(method, params), code(ErrorCode::MethodNotFound));
+    }
+    let mut f = FrameClient::hello(&dirs.socket());
+    assert_eq!(
+        f.err("session.attach", json!({"session": "nothing"})),
+        code(ErrorCode::NotFound)
+    );
+    assert_eq!(f.ok("session.detach", json!({})), json!({}));
+    // Attaching to another session moves the attachment.
+    let t: SessionCreateResult = serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    f.ok("session.attach", json!({"session": s.session}));
+    f.ok("session.attach", json!({"session": t.session}));
+    assert_eq!(
+        f.ok("session.detach", json!({}))["session"],
+        json!(t.session)
+    );
+}
+
+/// `no_space` and `too_large` carry their fields as `data`.
+#[test]
+fn layout_errors_carry_their_fields() {
+    let dirs = Dirs::new();
+    let mut config = dirs.config();
+    config.size_policy = SizePolicy::Fixed(Size::new(3, 1));
+    let _server = Server::start(config);
+    let mut c = Client::hello(&dirs.socket());
+    let s: SessionCreateResult = serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let r = c.call(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right"}),
+    );
+    assert_eq!(r["error"]["code"], json!(code(ErrorCode::NoSpace)), "{r}");
+    assert_eq!(
+        r["error"]["data"],
+        json!({"block": s.block, "orientation": "horizontal", "have": 3, "need": 4}),
+        "{r}"
+    );
+}
+
 #[test]
 fn overlong_lines_and_bad_utf8_are_parse_errors() {
     let dirs = Dirs::new();
@@ -1152,6 +1321,13 @@ impl FrameClient {
                         seq: offset,
                     });
                 }
+                // A resumed stream starts with the pane's size, and any
+                // resize comes between the output before and after it.
+                Some(Frame::Resized {
+                    pane: p, offset, ..
+                }) if p == pane => {
+                    assert_eq!(offset, start + out.len() as u64, "a resize out of place");
+                }
                 other => panic!(
                     "waiting for {want:?} in {:?}, got {other:?}",
                     String::from_utf8_lossy(&out)
@@ -1185,6 +1361,8 @@ struct Follow {
     out: Vec<u8>,
     /// Snapshots-on-lag seen.
     lags: usize,
+    /// Resized frames seen: offset, cols, rows.
+    resizes: Vec<(u64, u16, u16)>,
 }
 
 impl Follow {
@@ -1209,6 +1387,7 @@ impl FrameClient {
             offset: r.offset,
             out: Vec::new(),
             lags: 0,
+            resizes: Vec::new(),
         }
     }
 
@@ -1258,6 +1437,13 @@ impl FrameClient {
                         acked: FrameType::Snapshot,
                         seq: offset,
                     });
+                    return true;
+                }
+                Some(Frame::Resized { pane, offset, size }) if pane == f.pane => {
+                    assert!(snapshot.is_none(), "a resize inside a snapshot");
+                    assert_eq!(offset, f.offset, "a resize out of place");
+                    f.term.resize(VtSize::new(size.cols, size.rows));
+                    f.resizes.push((offset, size.cols, size.rows));
                     return true;
                 }
                 Some(Frame::Closed { pane, offset }) if pane == f.pane => {

@@ -41,6 +41,14 @@
 //!   client ([`Outbox::typed`]) lifts that for the pane for [`JUST_TYPED`],
 //!   so echo doesn't wait.
 //!
+//! - Resizes: when the pane's size changes, the pane thread tells its tap
+//!   the offset the new size starts at ([`Tap::resized`]), and each
+//!   subscriber gets a resized frame at that offset, between the output
+//!   before it and the output after it. A pane waiting for a snapshot gets
+//!   none: the snapshot's header carries the size. The tap remembers the
+//!   resizes in its retained output, so a stream that resumes starts with
+//!   the size at its offset and gets the resizes since.
+//!
 //! - Snapshot-on-lag (rule 4): output a client hasn't been sent yet is
 //!   capped per pane at about two windows ([`Flow::backlog_limit`]). Past
 //!   that, the outbox drops the pane's backlog, and output after it, and
@@ -58,6 +66,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use baud_proto::frame::{Frame, FrameType, HEADER_LEN, Header, PaneHandle};
+use baud_proto::methods::session::CellSize;
 
 /// How much of a pane's latest output its tap keeps (at least; it drops
 /// whole chunks), so a client that lost its connection can resume where its
@@ -152,6 +161,43 @@ struct TapState {
     recent: VecDeque<(u64, Arc<[u8]>)>,
     /// Bytes in `recent`.
     recent_len: usize,
+    /// The pane's size, if the tap was told it.
+    size: Option<CellSize>,
+    /// The resizes within `recent`, oldest first: the offset each took
+    /// effect at, and the size before it. What a resume needs to rebuild
+    /// the size at its offset and the resizes after it.
+    resizes: VecDeque<(u64, CellSize)>,
+}
+
+impl TapState {
+    /// The pane's size for the output from `offset` on (every resize at or
+    /// before `offset` applied), if the tap knows it. `offset` is within
+    /// the retained output.
+    fn size_at(&self, offset: u64) -> Option<CellSize> {
+        match self.resizes.iter().find(|&&(at, _)| at > offset) {
+            Some(&(_, before)) => Some(before),
+            None => self.size,
+        }
+    }
+
+    /// The resizes after `offset`, oldest first, with the size each set.
+    fn resizes_after(&self, offset: u64) -> Vec<(u64, CellSize)> {
+        let mut out = Vec::new();
+        let sizes = self
+            .resizes
+            .iter()
+            .skip(1)
+            .map(|&(_, before)| Some(before))
+            .chain([self.size]);
+        for (&(at, _), size) in self.resizes.iter().zip(sizes) {
+            if let Some(size) = size
+                && at > offset
+            {
+                out.push((at, size));
+            }
+        }
+        out
+    }
 }
 
 /// How a subscriber's stream starts; see [`Tap::attach`].
@@ -173,8 +219,16 @@ pub(super) enum AttachError {
 }
 
 impl Tap {
+    #[cfg(test)]
     pub(super) fn new() -> Arc<Self> {
         Arc::default()
+    }
+
+    /// A tap for a pane of `size`.
+    pub(super) fn with_size(size: CellSize) -> Arc<Self> {
+        let tap = Self::default();
+        lock(&tap.state).size = Some(size);
+        Arc::new(tap)
     }
 
     /// A chunk of the pane's output. Called on the pane thread.
@@ -194,11 +248,45 @@ impl Tap {
             state.recent_len -= oldest.len();
             state.recent.pop_front();
         }
+        let oldest = state.recent.front().map_or(offset, |c| c.0);
+        while state.resizes.front().is_some_and(|&(at, _)| at < oldest) {
+            state.resizes.pop_front();
+        }
         state
             .subscribers
             .retain(|(outbox, pane)| match outbox.upgrade() {
                 Some(outbox) => {
                     outbox.push_output(*pane, offset, &data);
+                    true
+                }
+                None => false,
+            });
+    }
+
+    /// The pane's size changed to `size`, from output offset `offset` on.
+    /// Called on the pane thread between two chunks of output, where the
+    /// tap's offset is the terminal's ([`Pane::resize_then`]).
+    ///
+    /// [`Pane::resize_then`]: crate::pane::Pane::resize_then
+    pub(super) fn resized(&self, offset: u64, size: CellSize) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        debug_assert_eq!(offset, state.offset);
+        let offset = state.offset;
+        let before = state.size.replace(size);
+        if before == Some(size) {
+            return;
+        }
+        if let Some(before) = before {
+            state.resizes.push_back((offset, before));
+        }
+        state
+            .subscribers
+            .retain(|(outbox, pane)| match outbox.upgrade() {
+                Some(outbox) => {
+                    outbox.push_resize(*pane, offset, size);
                     true
                 }
                 None => false,
@@ -242,6 +330,15 @@ impl Tap {
                     .filter(|(at, data)| at + data.len() as u64 > from);
                 for (at, data) in retained {
                     outbox.push_output_from(pane, *at, data, from);
+                }
+                // The client's terminal may not have the size the output
+                // from `from` on is for: say what it is, then the resizes
+                // since.
+                if let Some(size) = state.size_at(from) {
+                    outbox.push_resize(pane, from, size);
+                }
+                for (at, size) in state.resizes_after(from) {
+                    outbox.push_resize(pane, at, size);
                 }
                 Attached {
                     offset: from,
@@ -450,6 +547,9 @@ struct PaneOut {
     /// snapshot-on-lag asked for at the close follows it.
     snapshots: VecDeque<SnapshotOut>,
     chunks: VecDeque<Chunk>,
+    /// Resized frames to send, oldest first: the offset each is at, and
+    /// the new size. One goes out once the output before its offset has.
+    resizes: VecDeque<(u64, CellSize)>,
     /// Bytes in `chunks` not yet sent.
     queued: usize,
     /// The block closed at this offset: send the rest, then a closed frame.
@@ -858,10 +958,34 @@ impl Outbox {
             p.dropped += p.queued as u64;
             p.chunks.clear();
             p.queued = 0;
+            // The snapshot's header carries the size.
+            p.resizes.clear();
             p.lag = Lag::Waiting;
         }
         let started = p.started;
         self.note_backlog(&state);
+        drop(state);
+        if started {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Queues a resized frame for `pane`: its size is `size` from output
+    /// offset `offset` on. Dropped while the pane waits for a snapshot,
+    /// whose header carries the size.
+    fn push_resize(&self, pane: PaneHandle, offset: u64, size: CellSize) {
+        let mut state = self.lock();
+        if state.closed || state.draining {
+            return;
+        }
+        let Some(p) = state.panes.get_mut(&pane) else {
+            return;
+        };
+        if p.closed_at.is_some() || p.lag != Lag::Live {
+            return;
+        }
+        p.resizes.push_back((offset, size));
+        let started = p.started;
         drop(state);
         if started {
             self.ready.notify_one();
@@ -1138,6 +1262,20 @@ impl OutState {
                     continue;
                 }
             }
+            // A resize goes as soon as the output before it has, without
+            // waiting for the window: it is tiny and not acked.
+            if let Some(&(at, size)) = p.resizes.front()
+                && p.chunks.front().is_none_or(|c| c.next_offset() >= at)
+            {
+                p.resizes.pop_front();
+                self.turn = pane.get().wrapping_add(1);
+                let frame = Frame::Resized {
+                    pane,
+                    offset: at,
+                    size,
+                };
+                return Some(frame.to_bytes().expect("a resized frame is valid"));
+            }
             if !p.chunks.is_empty() {
                 let held = if coalescing { p.held_until(now) } else { None };
                 if let Some(at) = held {
@@ -1208,8 +1346,12 @@ fn output_frame(pane: PaneHandle, p: &mut PaneOut, room: u64, now: Instant) -> V
     let fits = usize::try_from(room)
         .unwrap_or(usize::MAX)
         .saturating_sub(HEADER_LEN);
-    let limit = fits.clamp(MIN_FRAME, MAX_OUTPUT_FRAME);
     let offset = p.chunks.front().expect("not empty").next_offset();
+    // Output after a resize waits for its resized frame.
+    let before_resize = p.resizes.front().map_or(usize::MAX, |&(at, _)| {
+        usize::try_from(at - offset).unwrap_or(usize::MAX)
+    });
+    let limit = fits.clamp(MIN_FRAME, MAX_OUTPUT_FRAME).min(before_resize);
     let mut payload = Vec::new();
     while let Some(chunk) = p.chunks.front_mut() {
         // Output after a dropped backlog starts a new frame.
@@ -2008,6 +2150,110 @@ mod tests {
             attach_started(&Outbox::new(), &tap, 1, Some(10), b""),
             Err(AttachError::Closed)
         );
+    }
+
+    fn cells(cols: u16, rows: u16) -> CellSize {
+        CellSize { cols, rows }
+    }
+
+    fn resized(pane_n: u32, offset: u64, size: CellSize) -> Frame {
+        Frame::Resized {
+            pane: pane(pane_n),
+            offset,
+            size,
+        }
+    }
+
+    #[test]
+    fn a_resize_goes_between_the_output_before_and_after_it() {
+        let tap = Tap::with_size(cells(80, 24));
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        tap.output(b"old".to_vec());
+        tap.resized(3, cells(100, 30));
+        tap.output(b"new".to_vec());
+        // The same size again is no resize.
+        tap.resized(6, cells(100, 30));
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"old")));
+        assert_eq!(try_next(&outbox), Some(resized(1, 3, cells(100, 30))));
+        assert_eq!(try_next(&outbox), Some(output(1, 3, b"new")));
+        assert_eq!(try_next(&outbox), None);
+    }
+
+    #[test]
+    fn a_resize_cuts_a_frame_and_doesnt_wait_for_the_window() {
+        let tap = Tap::with_size(cells(80, 24));
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        tap.output(b"ab".to_vec());
+        tap.resized(2, cells(40, 12));
+        tap.output(b"cd".to_vec());
+        tap.resized(4, cells(80, 24));
+        // Queued before the writer looks: still two output frames, a
+        // resized frame after each.
+        assert_eq!(try_next(&outbox), Some(output(1, 0, b"ab")));
+        assert_eq!(try_next(&outbox), Some(resized(1, 2, cells(40, 12))));
+        assert_eq!(try_next(&outbox), Some(output(1, 2, b"cd")));
+        // The window is full of unacked output now; the resize goes anyway.
+        outbox.lock().panes.get_mut(&pane(1)).unwrap().flow.window = 0;
+        assert_eq!(try_next(&outbox), Some(resized(1, 4, cells(80, 24))));
+    }
+
+    #[test]
+    fn a_lagging_pane_gets_no_resize_its_snapshot_carries_the_size() {
+        let tap = Tap::with_size(cells(80, 24));
+        let outbox = Outbox::new();
+        let asked = Asked::default();
+        started_lagging(&outbox, &tap, 1, &asked);
+        tap.resized(0, cells(100, 30));
+        tap.output(vec![0; MIN_BACKLOG_LIMIT + 1]);
+        tap.resized(MIN_BACKLOG_LIMIT as u64 + 1, cells(120, 40));
+        assert_eq!(try_next(&outbox), None);
+        let at = MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.lag_snapshot(asked.take().remove(0), at, || b"snap".to_vec());
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, at, b"snap")));
+        assert_eq!(try_next(&outbox), None);
+    }
+
+    #[test]
+    fn a_resume_starts_with_the_size_at_its_offset_then_the_resizes_since() {
+        let tap = Tap::with_size(cells(80, 24));
+        tap.output(b"0123".to_vec());
+        tap.resized(4, cells(100, 30));
+        tap.output(b"4567".to_vec());
+        tap.resized(8, cells(120, 40));
+        tap.output(b"89".to_vec());
+        let outbox = Outbox::new();
+        attach_started(&outbox, &tap, 1, Some(2), b"unused").unwrap();
+        assert_eq!(try_next(&outbox), Some(resized(1, 2, cells(80, 24))));
+        assert_eq!(try_next(&outbox), Some(output(1, 2, b"23")));
+        assert_eq!(try_next(&outbox), Some(resized(1, 4, cells(100, 30))));
+        assert_eq!(try_next(&outbox), Some(output(1, 4, b"4567")));
+        assert_eq!(try_next(&outbox), Some(resized(1, 8, cells(120, 40))));
+        assert_eq!(try_next(&outbox), Some(output(1, 8, b"89")));
+        assert_eq!(try_next(&outbox), None);
+
+        // From a resize's own offset, the stream starts at the new size.
+        let outbox = Outbox::new();
+        attach_started(&outbox, &tap, 1, Some(8), b"unused").unwrap();
+        assert_eq!(try_next(&outbox), Some(resized(1, 8, cells(120, 40))));
+        assert_eq!(try_next(&outbox), Some(output(1, 8, b"89")));
+        // And from the end, with nothing to replay, just the size.
+        let outbox = Outbox::new();
+        attach_started(&outbox, &tap, 1, Some(10), b"unused").unwrap();
+        assert_eq!(try_next(&outbox), Some(resized(1, 10, cells(120, 40))));
+        assert_eq!(try_next(&outbox), None);
+    }
+
+    #[test]
+    fn resizes_older_than_the_retained_output_are_forgotten() {
+        let tap = Tap::with_size(cells(80, 24));
+        tap.resized(0, cells(100, 30));
+        tap.output(vec![0; RETAINED_OUTPUT]);
+        assert_eq!(lock(&tap.state).resizes.len(), 1);
+        tap.output(vec![0; RETAINED_OUTPUT]);
+        assert!(lock(&tap.state).resizes.is_empty());
+        assert_eq!(lock(&tap.state).size, Some(cells(100, 30)));
     }
 
     #[test]

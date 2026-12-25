@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AttachResult",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The session as it is after attaching: if this client's viewport\ntook over the size, its windows already have the new one.",
+      "$ref": "#/$defs/SessionInfo"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session"
+  ],
+  "$defs": {
+    "BlockInfo": {
+      "type": "object",
+      "properties": {
+        "area": {
+          "description": "Where the block sits in its window, in the server's rounding: its\npane's size, within `effective_size`. Clients draw these rects\nrather than work out their own from the layout.",
+          "$ref": "#/$defs/CellArea"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "running": {
+          "description": "Whether a program runs in the block. Blocks restored after a server\nrestart are not running.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "area",
+        "running"
+      ]
+    },
+    "CellArea": {
+      "description": "A block's area in whole cells, from its window's top left corner.",
+      "type": "object",
+      "properties": {
+        "col": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "row": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "col",
+        "row",
+        "cols",
+        "rows"
+      ]
+    },
+    "CellSize": {
+      "description": "A size in terminal cells.",
+      "type": "object",
+      "properties": {
+        "cols": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cols",
+        "rows"
+      ]
+    },
+    "SessionInfo": {
+      "type": "object",
+      "properties": {
+        "active_window": {
+          "description": "The window clients show for this session.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "windows": {
+          "description": "Windows in tab order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WindowInfo"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "active_window",
+        "windows"
+      ]
+    },
+    "WindowInfo": {
+      "type": "object",
+      "properties": {
+        "blocks": {
+          "description": "Blocks in reading order (top to bottom, left to right).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlockInfo"
+          }
+        },
+        "effective_size": {
+          "description": "The size the window's blocks are laid out at: `size`, grown in\neither dimension where the layout needs more to give every block\nthe minimum (2x1 cells). A client draws the window at this size,\nletterboxed or scaled to fit its viewport.",
+          "$ref": "#/$defs/CellSize"
+        },
+        "focused": {
+          "description": "The block with input focus.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "The window's size, shared by every window of its session: what the\nsession's size policy picked from the attached clients' viewports.",
+          "$ref": "#/$defs/CellSize"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "size",
+        "effective_size",
+        "focused",
+        "blocks"
+      ]
+    }
+  }
+}

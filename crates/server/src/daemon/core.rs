@@ -28,7 +28,8 @@ use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, PaneChange};
 use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
-    Model, ModelError, Removed, ResolveError, Scope, SessionId, Size, SizePolicy,
+    Model, ModelError, Orientation, Removed, ResolveError, Scope, SessionId, Size, SizeCause,
+    SizePolicy, Window,
 };
 use crate::network::Reach;
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
@@ -58,6 +59,16 @@ pub(super) enum Msg {
     },
     /// A connection closed.
     Disconnect(ClientId),
+    /// A connection reported its viewport (a viewport frame).
+    Viewport {
+        client: ClientId,
+        size: Option<Size>,
+        cause: SizeCause,
+    },
+    /// A connection carried the person's input, the first since another
+    /// connection did (see `conn::ActivityEpoch`): it is now the most
+    /// recently active client, for the size policy.
+    Touch(ClientId),
     /// A connection asks for a running block's pane, to stream it or read
     /// its terminal. The target is resolved within `reach` (see
     /// [`Core::resolve_within`]).
@@ -83,6 +94,13 @@ pub(super) enum Call {
     NewSplit(proto::NewSplitParams),
     ResizeBlock(proto::ResizeBlockParams),
     CloseBlock(proto::CloseBlockParams),
+    /// Attaches `client` to the session the target names, within `reach`.
+    Attach {
+        client: ClientId,
+        session: String,
+        reach: Reach,
+    },
+    Detach(ClientId),
 }
 
 /// A running block's pane: what a connection needs to stream it, forward
@@ -211,6 +229,20 @@ impl Core {
                 self.recipients.insert(client, recipient);
             }
             Msg::Disconnect(client) => self.disconnect(client),
+            Msg::Viewport {
+                client,
+                size,
+                cause,
+            } => {
+                if self.model.set_client_size(client, size, cause).is_ok() {
+                    self.commit_resized();
+                }
+            }
+            Msg::Touch(client) => {
+                if self.model.touch_client(client).is_ok() {
+                    self.commit_resized();
+                }
+            }
             Msg::Lookup {
                 target,
                 reach,
@@ -379,7 +411,63 @@ impl Core {
                 let removed = self.model.close_block(block).map_err(model_error)?;
                 self.closed(session, removed)
             }
+            Call::Attach {
+                client,
+                session,
+                reach,
+            } => self.attach(client, &session, reach),
+            Call::Detach(client) => {
+                let old = self.model.detach(client).map_err(model_error)?;
+                let events = old
+                    .map(|session| Event::ClientDetached { client, session })
+                    .into_iter()
+                    .collect();
+                self.commit(events);
+                json(&proto::DetachResult {
+                    session: old.map(|s| s.to_string()),
+                })
+            }
         }
+    }
+
+    /// Attaches `client` to a session: its viewport counts towards the
+    /// session's size from now on, and attaching is activity, so under the
+    /// default policy its viewport sets the size now.
+    fn attach(&mut self, client: ClientId, target: &str, reach: Reach) -> CallResult {
+        let session = match reach {
+            Reach::All => self.model.resolve_session(target).map_err(resolve_error)?,
+            Reach::Session(id) => {
+                let own = session_id(id);
+                match self.model.resolve_session_among(target, own) {
+                    Ok(s) if s == own => s,
+                    _ => {
+                        return Err(ErrorObject::new(
+                            ErrorCode::PermissionDenied,
+                            format!(
+                                "{target:?} names no session this device's session grant reaches"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        let old = self.model.client(client).and_then(|c| c.attached());
+        self.model.attach(client, session).map_err(model_error)?;
+        let mut events = Vec::new();
+        if old != Some(session) {
+            if let Some(old) = old {
+                events.push(Event::ClientDetached {
+                    client,
+                    session: old,
+                });
+            }
+            events.push(Event::ClientAttached { client, session });
+        }
+        self.commit(events);
+        let session = self.model.session(session).expect("attached");
+        json(&proto::AttachResult {
+            session: self.session_info(session),
+        })
     }
 
     fn session_create(&mut self, p: proto::SessionCreateParams) -> CallResult {
@@ -480,7 +568,6 @@ impl Core {
     }
 
     fn session_list(&self, reach: Reach) -> proto::SessionListResult {
-        let label = |l: Option<&Label>| l.map(|l| l.as_str().to_owned());
         let sessions = self
             .model
             .sessions()
@@ -488,42 +575,46 @@ impl Core {
                 Reach::All => true,
                 Reach::Session(id) => s.id() == session_id(id),
             })
-            .map(|s| proto::SessionInfo {
-                id: s.id().to_string(),
-                label: label(s.label()),
-                active_window: s.active_window().to_string(),
-                windows: s
-                    .windows()
-                    .iter()
-                    .map(|&w| {
-                        let w = self.model.window(w).expect("listed windows exist");
-                        proto::WindowInfo {
-                            id: w.id().to_string(),
-                            label: label(w.label()),
-                            size: proto::CellSize {
-                                cols: w.size().cols,
-                                rows: w.size().rows,
-                            },
-                            focused: w.focused().to_string(),
-                            blocks: w
-                                .cells()
-                                .into_iter()
-                                .map(|(b, area)| {
-                                    let block = self.model.block(b).expect("laid out blocks exist");
-                                    proto::BlockInfo {
-                                        id: b.to_string(),
-                                        label: label(block.label()),
-                                        area: cell_area(area),
-                                        running: block.terminal().is_some(),
-                                    }
-                                })
-                                .collect(),
-                        }
-                    })
-                    .collect(),
-            })
+            .map(|s| self.session_info(s))
             .collect();
         proto::SessionListResult { sessions }
+    }
+
+    /// A session as `session.list` and `session.attach` describe it.
+    fn session_info(&self, s: &crate::model::Session) -> proto::SessionInfo {
+        proto::SessionInfo {
+            id: s.id().to_string(),
+            label: label_text(s.label()),
+            active_window: s.active_window().to_string(),
+            windows: s
+                .windows()
+                .iter()
+                .map(|&w| self.window_info(self.model.window(w).expect("listed windows exist")))
+                .collect(),
+        }
+    }
+
+    fn window_info(&self, w: &Window) -> proto::WindowInfo {
+        proto::WindowInfo {
+            id: w.id().to_string(),
+            label: label_text(w.label()),
+            size: cell_size(w.size()),
+            effective_size: cell_size(w.effective_size()),
+            focused: w.focused().to_string(),
+            blocks: w
+                .cells()
+                .into_iter()
+                .map(|(b, area)| {
+                    let block = self.model.block(b).expect("laid out blocks exist");
+                    proto::BlockInfo {
+                        id: b.to_string(),
+                        label: label_text(block.label()),
+                        area: cell_area(area),
+                        running: block.terminal().is_some(),
+                    }
+                })
+                .collect(),
+        }
     }
 
     /// Finishes a close: events, stopping the removed blocks' programs, and
@@ -688,6 +779,22 @@ impl Core {
         }
     }
 
+    /// After a change that can only have resized windows (a client's
+    /// viewport or activity): like [`commit`](Self::commit) if some window
+    /// did resize, else nothing, so activity that changes nothing costs no
+    /// write.
+    fn commit_resized(&mut self) {
+        let resized = self.model.take_resized();
+        if resized.is_empty() {
+            return;
+        }
+        self.record();
+        for e in Event::windows_resized(&self.model, &resized) {
+            self.bus.publish(e);
+        }
+        self.sync_sizes();
+    }
+
     /// After every change: make it durable, publish its events and any
     /// window resizes, then give every pane its block's size.
     fn commit(&mut self, events: Vec<Event>) {
@@ -712,7 +819,8 @@ impl Core {
 
     /// Resizes each pane whose block's area no longer matches its size.
     /// Layout changes (splits, closes, dividers) and window resizes both end
-    /// up here.
+    /// up here. Each pane's tap marks the resize in its subscribers'
+    /// streams, at the offset the new size starts at.
     fn sync_sizes(&mut self) {
         let areas: Vec<(BlockId, CellRect)> = self
             .model
@@ -728,7 +836,14 @@ impl Core {
             if live.size == size {
                 continue;
             }
-            match live.pane.resize(PtySize::new(size.cols, size.rows)) {
+            let tap = Arc::clone(&live.tap);
+            let cells = cell_size(size);
+            let resized =
+                live.pane
+                    .resize_then(PtySize::new(size.cols, size.rows), move |offset| {
+                        tap.resized(offset, cells);
+                    });
+            match resized {
                 Ok(()) => live.size = size,
                 Err(e) => log(format_args!("cannot resize {block}: {e}")),
             }
@@ -755,7 +870,7 @@ impl Core {
         // its folder at every prompt.
         let mut last_title = None;
         let mut last_cwd = None;
-        let tap = Tap::new();
+        let tap = Tap::with_size(cell_size(size));
         let output = {
             let tap = Arc::clone(&tap);
             move |bytes| tap.output(bytes)
@@ -999,6 +1114,17 @@ fn direction(d: proto::Direction) -> Direction {
     }
 }
 
+fn label_text(l: Option<&Label>) -> Option<String> {
+    l.map(|l| l.as_str().to_owned())
+}
+
+fn cell_size(s: Size) -> proto::CellSize {
+    proto::CellSize {
+        cols: s.cols,
+        rows: s.rows,
+    }
+}
+
 fn cell_area(a: CellRect) -> proto::CellArea {
     proto::CellArea {
         col: a.col,
@@ -1037,10 +1163,44 @@ fn model_error(e: ModelError) -> ErrorObject {
     }
 }
 
+/// A layout error as the control plane answers it: `no_space` and
+/// `too_large` carry their fields as `data`.
 fn layout_error(e: LayoutError) -> ErrorObject {
-    let code = match e {
-        LayoutError::NoSpace { .. } | LayoutError::TooLarge { .. } => ErrorCode::NoSpace,
-        _ => ErrorCode::InvalidParams,
+    let orientation = |o: Orientation| match o {
+        Orientation::Horizontal => proto::Orientation::Horizontal,
+        Orientation::Vertical => proto::Orientation::Vertical,
     };
-    ErrorObject::new(code, e.to_string())
+    let message = e.to_string();
+    let (code, data) = match e {
+        LayoutError::NoSpace {
+            block,
+            orientation: o,
+            have,
+            need,
+        } => (
+            ErrorCode::NoSpace,
+            serde_json::to_value(proto::NoSpaceData {
+                block: block.to_string(),
+                orientation: orientation(o),
+                have,
+                need,
+            }),
+        ),
+        LayoutError::TooLarge {
+            orientation: o,
+            need,
+        } => (
+            ErrorCode::TooLarge,
+            serde_json::to_value(proto::TooLargeData {
+                orientation: orientation(o),
+                need,
+            }),
+        ),
+        _ => return ErrorObject::new(ErrorCode::InvalidParams, message),
+    };
+    let e = ErrorObject::new(code, message);
+    match data {
+        Ok(data) => e.with_data(data),
+        Err(_) => e,
+    }
 }

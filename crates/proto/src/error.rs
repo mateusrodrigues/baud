@@ -36,15 +36,20 @@ pub enum ErrorCode {
     /// -32004: the target matches more than one object.
     Ambiguous,
     /// -32005: the window has no room for the split: a block would get
-    /// smaller than the minimum block size.
+    /// smaller than the minimum block size. Its data is a
+    /// [`NoSpaceData`](crate::methods::session::NoSpaceData).
     NoSpace,
+    /// -32006: the layout would need more cells than any window has
+    /// (65,535 either way) to give every block the minimum size. Its data
+    /// is a [`TooLargeData`](crate::methods::session::TooLargeData).
+    TooLarge,
     /// Any other code.
     Other(i32),
 }
 
 impl ErrorCode {
     /// Every named code, in table order.
-    pub const ALL: [ErrorCode; 11] = [
+    pub const ALL: [ErrorCode; 12] = [
         ErrorCode::ParseError,
         ErrorCode::InvalidRequest,
         ErrorCode::MethodNotFound,
@@ -56,6 +61,7 @@ impl ErrorCode {
         ErrorCode::NotFound,
         ErrorCode::Ambiguous,
         ErrorCode::NoSpace,
+        ErrorCode::TooLarge,
     ];
 
     pub const fn code(self) -> i32 {
@@ -71,6 +77,7 @@ impl ErrorCode {
             ErrorCode::NotFound => -32003,
             ErrorCode::Ambiguous => -32004,
             ErrorCode::NoSpace => -32005,
+            ErrorCode::TooLarge => -32006,
             ErrorCode::Other(c) => c,
         }
     }
@@ -96,6 +103,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::Ambiguous => "ambiguous",
             ErrorCode::NoSpace => "no_space",
+            ErrorCode::TooLarge => "too_large",
             ErrorCode::Other(_) => "other",
         }
     }
@@ -113,6 +121,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "Not found",
             ErrorCode::Ambiguous => "Ambiguous target",
             ErrorCode::NoSpace => "No space",
+            ErrorCode::TooLarge => "Layout too large",
             ErrorCode::Other(_) => "Error",
         }
     }

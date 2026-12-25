@@ -99,8 +99,8 @@ pub fn table() -> String {
          access (baud_proto::Method::ACCESS); don't edit by hand. Regenerate with\n\
          BAUD_UPDATE_SCOPES=1 cargo test -p baud-server --test scopes -->\n\n\
          Which calls each access scope may make. The server checks every request\n\
-         against the connection's scope before the method runs, and every input\n\
-         and ack frame; the client never does. A local socket connection has\n\
+         against the connection's scope before the method runs, and every input,\n\
+         ack and viewport frame; the client never does. A local socket connection has\n\
          scope `full`. See [control-plane.md](control-plane.md#access-scopes)\n\
          for the rules.\n\n\
          - **yes**: allowed, on every session.\n\
@@ -149,6 +149,8 @@ fn describe(access: Access) -> String {
         Target::BlockParam => "the `block` param",
         Target::PaneHandle => "a subscribed pane handle",
         Target::Filtered => "every session, filtered",
+        Target::SessionParam => "the `session` param",
+        Target::Attached => "the attached session",
     };
     match access {
         Access::Connection => "a connection".into(),
@@ -198,7 +200,13 @@ mod tests {
         // The target never changes the decision, only how the server finds
         // the session.
         for (_, scope) in table_scopes() {
-            for t in [Target::BlockParam, Target::PaneHandle, Target::Filtered] {
+            for t in [
+                Target::BlockParam,
+                Target::PaneHandle,
+                Target::Filtered,
+                Target::SessionParam,
+                Target::Attached,
+            ] {
                 assert_eq!(decide(scope, Access::Read(t)), decide(scope, read));
                 assert_eq!(decide(scope, Access::Input(t)), decide(scope, input));
             }

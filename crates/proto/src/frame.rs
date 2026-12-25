@@ -24,9 +24,12 @@
 //! encodes back to the same bytes. Both are plain functions over byte
 //! slices that never panic, for fuzzing.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Read};
 use std::num::NonZeroU32;
+
+use crate::methods::session::CellSize;
 
 /// The header's length in bytes.
 pub const HEADER_LEN: usize = 18;
@@ -39,8 +42,7 @@ pub const MAX_PAYLOAD: usize = 1 << 20;
 /// for the same snapshot. A snapshot's last frame doesn't have it.
 pub const FLAG_MORE: u8 = 0x01;
 
-/// Type codes. Reserved codes are for frames later issues add; until then
-/// they are rejected like unknown ones.
+/// Type codes. Any other code is rejected.
 pub mod code {
     /// Both directions: one JSON-RPC message.
     pub const CONTROL: u8 = 0x01;
@@ -50,10 +52,12 @@ pub mod code {
     pub const SNAPSHOT: u8 = 0x11;
     /// Server to client: the pane's stream ended.
     pub const CLOSED: u8 = 0x12;
+    /// Server to client: the pane's size changed.
+    pub const RESIZED: u8 = 0x13;
     /// Client to server: keystrokes or pasted text.
     pub const INPUT: u8 = 0x20;
-    /// Reserved: client to server, a size report (#30).
-    pub const RESIZE: u8 = 0x21;
+    /// Client to server: the client's viewport size.
+    pub const VIEWPORT: u8 = 0x21;
     /// Client to server: an output frame arrived.
     pub const ACK: u8 = 0x22;
 }
@@ -99,17 +103,21 @@ pub enum FrameType {
     Output,
     Snapshot,
     Closed,
+    Resized,
     Input,
+    Viewport,
     Ack,
 }
 
 impl FrameType {
-    pub const ALL: [FrameType; 6] = [
+    pub const ALL: [FrameType; 8] = [
         FrameType::Control,
         FrameType::Output,
         FrameType::Snapshot,
         FrameType::Closed,
+        FrameType::Resized,
         FrameType::Input,
+        FrameType::Viewport,
         FrameType::Ack,
     ];
 
@@ -119,7 +127,9 @@ impl FrameType {
             FrameType::Output => code::OUTPUT,
             FrameType::Snapshot => code::SNAPSHOT,
             FrameType::Closed => code::CLOSED,
+            FrameType::Resized => code::RESIZED,
             FrameType::Input => code::INPUT,
+            FrameType::Viewport => code::VIEWPORT,
             FrameType::Ack => code::ACK,
         }
     }
@@ -131,9 +141,10 @@ impl FrameType {
             code::OUTPUT => FrameType::Output,
             code::SNAPSHOT => FrameType::Snapshot,
             code::CLOSED => FrameType::Closed,
+            code::RESIZED => FrameType::Resized,
             code::INPUT => FrameType::Input,
+            code::VIEWPORT => FrameType::Viewport,
             code::ACK => FrameType::Ack,
-            code::RESIZE => return Err(FrameError::ReservedType(code)),
             _ => return Err(FrameError::UnknownType(code)),
         })
     }
@@ -143,8 +154,10 @@ impl FrameType {
     pub const fn sender(self) -> Sender {
         match self {
             FrameType::Control => Sender::Both,
-            FrameType::Output | FrameType::Snapshot | FrameType::Closed => Sender::Server,
-            FrameType::Input | FrameType::Ack => Sender::Client,
+            FrameType::Output | FrameType::Snapshot | FrameType::Closed | FrameType::Resized => {
+                Sender::Server
+            }
+            FrameType::Input | FrameType::Viewport | FrameType::Ack => Sender::Client,
         }
     }
 
@@ -164,12 +177,12 @@ impl FrameType {
 
     /// Whether the header names a pane.
     const fn has_pane(self) -> bool {
-        !matches!(self, FrameType::Control)
+        !matches!(self, FrameType::Control | FrameType::Viewport)
     }
 
     /// Whether `seq` means something; if not, it must be 0.
     const fn has_seq(self) -> bool {
-        !matches!(self, FrameType::Control)
+        !matches!(self, FrameType::Control | FrameType::Viewport)
     }
 
     /// The payload lengths this type allows.
@@ -179,6 +192,8 @@ impl FrameType {
                 (1, MAX_PAYLOAD)
             }
             FrameType::Closed => (0, 0),
+            FrameType::Resized => (RESIZED_LEN, RESIZED_LEN),
+            FrameType::Viewport => (VIEWPORT_LEN, VIEWPORT_LEN),
             FrameType::Ack => (1, 1),
         }
     }
@@ -191,7 +206,9 @@ impl fmt::Display for FrameType {
             FrameType::Output => "output",
             FrameType::Snapshot => "snapshot",
             FrameType::Closed => "closed",
+            FrameType::Resized => "resized",
             FrameType::Input => "input",
+            FrameType::Viewport => "viewport",
             FrameType::Ack => "ack",
         })
     }
@@ -227,6 +244,17 @@ pub enum Frame {
     /// block closed) at output offset `offset`; the handle is retired. No
     /// payload.
     Closed { pane: PaneHandle, offset: u64 },
+    /// Server to client: the pane's size changed to `size` at output offset
+    /// `offset`: output from there on is for the new size, so the client
+    /// resizes its terminal for the pane between the output before
+    /// `offset` and the output from it. Not acked. A stream that resumes
+    /// (`block.subscribe` with `resume`, answered without a snapshot)
+    /// starts with one, giving the pane's size at the resume offset.
+    Resized {
+        pane: PaneHandle,
+        offset: u64,
+        size: CellSize,
+    },
     /// Client to server: input for the pane. `offset` counts the input bytes
     /// this connection sent to this pane before this frame, so each input
     /// frame starts where the previous one ended. Not empty.
@@ -244,7 +272,22 @@ pub enum Frame {
         acked: FrameType,
         seq: u64,
     },
+    /// Client to server: the client's viewport, the space it has to show a
+    /// window, in cells; `None` while it shows none (minimized, or in the
+    /// background). `user` says whether the person caused the change (by
+    /// dragging a desktop window, say) rather than the system (rotation, an
+    /// on-screen keyboard, a window getting focus): only a change the user
+    /// made counts as activity for the size policy. No pane; `seq` is 0.
+    Viewport { size: Option<CellSize>, user: bool },
 }
+
+/// A [`Frame::Resized`] payload's length: `cols` and `rows`, u16 each.
+pub const RESIZED_LEN: usize = 4;
+
+/// A [`Frame::Viewport`] payload's length: `cols` and `rows`, u16 each
+/// (both 0 for no viewport), then the cause, 1 if the user caused the
+/// change and 0 if not.
+pub const VIEWPORT_LEN: usize = 5;
 
 impl Frame {
     pub fn frame_type(&self) -> FrameType {
@@ -253,7 +296,9 @@ impl Frame {
             Frame::Output { .. } => FrameType::Output,
             Frame::Snapshot { .. } => FrameType::Snapshot,
             Frame::Closed { .. } => FrameType::Closed,
+            Frame::Resized { .. } => FrameType::Resized,
             Frame::Input { .. } => FrameType::Input,
+            Frame::Viewport { .. } => FrameType::Viewport,
             Frame::Ack { .. } => FrameType::Ack,
         }
     }
@@ -261,10 +306,11 @@ impl Frame {
     /// The pane it is about, if any.
     pub fn pane(&self) -> Option<PaneHandle> {
         match self {
-            Frame::Control(_) => None,
+            Frame::Control(_) | Frame::Viewport { .. } => None,
             Frame::Output { pane, .. }
             | Frame::Snapshot { pane, .. }
             | Frame::Closed { pane, .. }
+            | Frame::Resized { pane, .. }
             | Frame::Input { pane, .. }
             | Frame::Ack { pane, .. } => Some(*pane),
         }
@@ -272,30 +318,38 @@ impl Frame {
 
     fn seq(&self) -> u64 {
         match self {
-            Frame::Control(_) => 0,
+            Frame::Control(_) | Frame::Viewport { .. } => 0,
             Frame::Output { offset, .. }
             | Frame::Snapshot { offset, .. }
             | Frame::Closed { offset, .. }
+            | Frame::Resized { offset, .. }
             | Frame::Input { offset, .. } => *offset,
             Frame::Ack { seq, .. } => *seq,
         }
     }
 
-    fn payload(&self) -> &[u8] {
+    fn payload(&self) -> Cow<'_, [u8]> {
         match self {
-            Frame::Control(text) => text.as_bytes(),
+            Frame::Control(text) => Cow::Borrowed(text.as_bytes()),
             Frame::Output { data, .. }
             | Frame::Snapshot { data, .. }
-            | Frame::Input { data, .. } => data,
-            Frame::Closed { .. } => &[],
-            Frame::Ack { acked, .. } => std::slice::from_ref(match acked {
-                FrameType::Control => &code::CONTROL,
-                FrameType::Output => &code::OUTPUT,
-                FrameType::Snapshot => &code::SNAPSHOT,
-                FrameType::Closed => &code::CLOSED,
-                FrameType::Input => &code::INPUT,
-                FrameType::Ack => &code::ACK,
-            }),
+            | Frame::Input { data, .. } => Cow::Borrowed(data),
+            Frame::Closed { .. } => Cow::Borrowed(&[]),
+            Frame::Resized { size, .. } => {
+                let mut b = Vec::with_capacity(RESIZED_LEN);
+                b.extend_from_slice(&size.cols.to_le_bytes());
+                b.extend_from_slice(&size.rows.to_le_bytes());
+                Cow::Owned(b)
+            }
+            Frame::Viewport { size, user } => {
+                let size = size.unwrap_or(CellSize { cols: 0, rows: 0 });
+                let mut b = Vec::with_capacity(VIEWPORT_LEN);
+                b.extend_from_slice(&size.cols.to_le_bytes());
+                b.extend_from_slice(&size.rows.to_le_bytes());
+                b.push(u8::from(*user));
+                Cow::Owned(b)
+            }
+            Frame::Ack { acked, .. } => Cow::Owned(vec![acked.code()]),
         }
     }
 
@@ -321,10 +375,10 @@ impl Frame {
             })?,
         };
         header.check()?;
-        check_payload(ty, payload)?;
+        check_payload(ty, &payload)?;
         out.reserve(HEADER_LEN + payload.len());
         out.extend_from_slice(&header.to_bytes());
-        out.extend_from_slice(payload);
+        out.extend_from_slice(&payload);
         Ok(())
     }
 
@@ -497,6 +551,21 @@ impl Header {
                 pane: pane(),
                 offset: self.seq,
             },
+            FrameType::Resized => {
+                let (cols, rows) = cells(&payload);
+                Frame::Resized {
+                    pane: pane(),
+                    offset: self.seq,
+                    size: CellSize { cols, rows },
+                }
+            }
+            FrameType::Viewport => {
+                let (cols, rows) = cells(&payload);
+                Frame::Viewport {
+                    size: (cols != 0).then_some(CellSize { cols, rows }),
+                    user: payload[4] == 1,
+                }
+            }
             FrameType::Input => Frame::Input {
                 pane: pane(),
                 offset: self.seq,
@@ -509,6 +578,15 @@ impl Header {
             },
         })
     }
+}
+
+/// The `cols` and `rows` at the start of a resized or viewport payload, of
+/// a length already checked.
+fn cells(payload: &[u8]) -> (u16, u16) {
+    (
+        u16::from_le_bytes([payload[0], payload[1]]),
+        u16::from_le_bytes([payload[2], payload[3]]),
+    )
 }
 
 /// Checks that a frame of type `ty` may carry `flags`.
@@ -535,6 +613,18 @@ fn check_payload(ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
                 FrameType::from_code(payload[0]).map_err(|_| FrameError::Acked(payload[0]))?;
             if !acked.is_acked() {
                 return Err(FrameError::Acked(payload[0]));
+            }
+        }
+        FrameType::Resized => {
+            let (cols, rows) = cells(payload);
+            if cols == 0 || rows == 0 {
+                return Err(FrameError::Size);
+            }
+        }
+        FrameType::Viewport => {
+            let (cols, rows) = cells(payload);
+            if (cols == 0) != (rows == 0) || payload[4] > 1 {
+                return Err(FrameError::Size);
             }
         }
         FrameType::Output | FrameType::Snapshot | FrameType::Closed | FrameType::Input => {}
@@ -621,8 +711,6 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<Frame>, ReadError> {
 pub enum FrameError {
     /// A type code this version doesn't know.
     UnknownType(u8),
-    /// A type code reserved for a later version.
-    ReservedType(u8),
     /// The flags byte has a bit this frame type may not carry.
     Flags(u8),
     /// The type is about a pane, but `pane` is 0.
@@ -643,13 +731,15 @@ pub enum FrameError {
     Acked(u8),
     /// A snapshot doesn't start with a valid [`SnapshotHeader`].
     SnapshotHeader,
+    /// A resized frame's size has a 0 in it, or a viewport frame's has one
+    /// 0 but not both, or a cause that is neither 0 nor 1.
+    Size,
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FrameError::UnknownType(c) => write!(f, "unknown frame type 0x{c:02x}"),
-            FrameError::ReservedType(c) => write!(f, "frame type 0x{c:02x} is reserved"),
             FrameError::Flags(b) => write!(f, "frame flags 0x{b:02x} not allowed here"),
             FrameError::MissingPane(t) => write!(f, "{t} frame without a pane"),
             FrameError::UnexpectedPane(t) => write!(f, "{t} frame with a pane"),
@@ -672,6 +762,7 @@ impl fmt::Display for FrameError {
             FrameError::Newline => f.write_str("control frame payload has a newline"),
             FrameError::Acked(c) => write!(f, "ack of frame type 0x{c:02x}, which isn't acked"),
             FrameError::SnapshotHeader => f.write_str("snapshot without a valid header"),
+            FrameError::Size => f.write_str("resized or viewport frame with an invalid size"),
         }
     }
 }

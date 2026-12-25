@@ -20,7 +20,7 @@
       "type": "object",
       "properties": {
         "area": {
-          "description": "Where the block sits in its window.",
+          "description": "Where the block sits in its window, in the server's rounding: its\npane's size, within `effective_size`. Clients draw these rects\nrather than work out their own from the layout.",
           "$ref": "#/$defs/CellArea"
         },
         "id": {
@@ -145,6 +145,10 @@
             "$ref": "#/$defs/BlockInfo"
           }
         },
+        "effective_size": {
+          "description": "The size the window's blocks are laid out at: `size`, grown in\neither dimension where the layout needs more to give every block\nthe minimum (2x1 cells). A client draws the window at this size,\nletterboxed or scaled to fit its viewport.",
+          "$ref": "#/$defs/CellSize"
+        },
         "focused": {
           "description": "The block with input focus.",
           "type": "string"
@@ -159,7 +163,7 @@
           ]
         },
         "size": {
-          "description": "The window's size, shared by every window of its session.",
+          "description": "The window's size, shared by every window of its session: what the\nsession's size policy picked from the attached clients' viewports.",
           "$ref": "#/$defs/CellSize"
         }
       },
@@ -167,6 +171,7 @@
       "required": [
         "id",
         "size",
+        "effective_size",
         "focused",
         "blocks"
       ]

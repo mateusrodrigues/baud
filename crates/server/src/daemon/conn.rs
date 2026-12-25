@@ -24,13 +24,21 @@
 //! doesn't list is `method_not_found` and a refused one `permission_denied`,
 //! both before the method's code is reached. What the authority grants (a
 //! [`Reach`]) goes along to whatever resolves targets or lists sessions.
-//! Input and ack frames are checked the same way, per frame.
+//! Input, ack and viewport frames are checked the same way, per frame.
+//!
+//! A frames connection may attach to a session (`session.attach`) and
+//! report its viewport in viewport frames; the main loop's model applies
+//! the session's size policy. Input counts as activity for that policy: a
+//! connection tells the main loop when it carries input for the first time
+//! since another connection was active ([`ActivityEpoch`]), not on every
+//! keystroke.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -47,7 +55,7 @@ use super::clipboard::{self, Activity, Recipient};
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
-use crate::model::{BlockId, ClientId, Label, SessionId};
+use crate::model::{BlockId, ClientId, Label, SessionId, Size, SizeCause};
 use crate::network::{Authority, Reach};
 use crate::pane::{PaneInput, PaneReader};
 
@@ -61,6 +69,38 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one write to the socket may block before the writer checks
 /// whether the connection is closing.
 const WRITE_POLL: Duration = Duration::from_millis(100);
+
+/// Bumped whenever a connection's client becomes the most recently active
+/// one, for the size policy: on input, attaching, or a viewport change the
+/// user made. A connection that carries input remembers the value its own
+/// activity left; while nobody else has bumped it since, the model already
+/// has this client as the latest active one, and the input needs no
+/// message to the main loop.
+static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+/// A connection's place in [`ACTIVITY`].
+#[derive(Default)]
+struct ActivityEpoch(u64);
+
+impl ActivityEpoch {
+    /// Records activity by this connection. Returns whether another
+    /// connection was active since this one last was (or this one never
+    /// was), so the main loop has to hear of it.
+    fn bump(&mut self) -> bool {
+        let latest = ACTIVITY.load(Ordering::Relaxed);
+        let news = self.0 == 0 || self.0 != latest;
+        if news {
+            self.0 = ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        news
+    }
+
+    /// Records activity the main loop already knows of (attaching, a
+    /// viewport the user changed).
+    fn known(&mut self) {
+        self.0 = ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+}
 
 /// Serves a local socket connection until the client closes it, sends
 /// something the server can't recover from, or the server shuts it down.
@@ -159,6 +199,8 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
         start_after_reply: None,
         retired: None,
         activity: None,
+        epoch: ActivityEpoch::default(),
+        viewport_refused: false,
     };
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
         let Out::Lines(writer) = std::mem::replace(&mut conn.out, Out::Frames(Arc::clone(&outbox)))
@@ -370,6 +412,11 @@ struct Conn<'a, W> {
     /// When this connection last carried input, if it may be handed
     /// clipboard writes (see [`clipboard`]).
     activity: Option<Activity>,
+    /// Where this connection stands in the size policy's activity order.
+    epoch: ActivityEpoch,
+    /// Whether the client was told its viewport frames are refused; it is
+    /// told once.
+    viewport_refused: bool,
 }
 
 impl<W: Write> Conn<'_, W> {
@@ -514,6 +561,24 @@ impl<W: Write> Conn<'_, W> {
             }
             proto::CloseBlock::NAME => {
                 self.call(Call::CloseBlock(req.params::<proto::CloseBlock>()?))
+            }
+            proto::Attach::NAME => {
+                let p = req.params::<proto::Attach>()?;
+                self.outbox(proto::Attach::NAME)?;
+                let client = self.client.expect("after the handshake");
+                let result = self.call(Call::Attach {
+                    client,
+                    session: p.session,
+                    reach,
+                })?;
+                self.epoch.known();
+                Ok(result)
+            }
+            proto::Detach::NAME => {
+                req.params::<proto::Detach>()?;
+                self.outbox(proto::Detach::NAME)?;
+                let client = self.client.expect("after the handshake");
+                self.call(Call::Detach(client))
             }
             other => Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
@@ -729,11 +794,14 @@ impl<W: Write> Conn<'_, W> {
             Frame::Control(text) => self.message(&text),
             Frame::Input { pane, offset, data } => self.input(pane, offset, data),
             Frame::Ack { pane, acked, seq } => self.ack(pane, acked, seq),
-            Frame::Output { .. } | Frame::Snapshot { .. } | Frame::Closed { .. } => self
-                .protocol_error(
-                    ErrorCode::InvalidRequest,
-                    format!("{} frames come from the server", frame.frame_type()),
-                ),
+            Frame::Viewport { size, user } => self.viewport(size, user),
+            Frame::Output { .. }
+            | Frame::Snapshot { .. }
+            | Frame::Closed { .. }
+            | Frame::Resized { .. } => self.protocol_error(
+                ErrorCode::InvalidRequest,
+                format!("{} frames come from the server", frame.frame_type()),
+            ),
         }
     }
 
@@ -785,6 +853,11 @@ impl<W: Write> Conn<'_, W> {
         if let Some(activity) = &self.activity {
             activity.touch();
         }
+        if self.epoch.bump()
+            && let Some(client) = self.client
+        {
+            let _ = self.tx.send(Msg::Touch(client));
+        }
         match sub.input.write(data) {
             Ok(()) => {}
             // The program isn't reading its input; the spec lets the server
@@ -798,6 +871,37 @@ impl<W: Write> Conn<'_, W> {
         if let Out::Frames(outbox) = &self.out {
             outbox.typed(pane);
         }
+        Step::Continue
+    }
+
+    /// A viewport frame: the client's viewport for the size policy. Needs a
+    /// scope that may send input; a refused one is dropped, as refused
+    /// input is, and the client told once.
+    fn viewport(&mut self, size: Option<methods::session::CellSize>, user: bool) -> Step {
+        if let Err(e) = self
+            .authority
+            .permit(methods::VIEWPORT_FRAME_ACCESS, "a viewport frame")
+        {
+            if !std::mem::replace(&mut self.viewport_refused, true) {
+                let _ = self.send(&Response::error(None, e));
+            }
+            return Step::Continue;
+        }
+        let Some(client) = self.client else {
+            return Step::Continue;
+        };
+        let cause = if user {
+            self.epoch.known();
+            SizeCause::User
+        } else {
+            SizeCause::Automatic
+        };
+        let size = size.map(|s| Size::new(s.cols, s.rows));
+        let _ = self.tx.send(Msg::Viewport {
+            client,
+            size,
+            cause,
+        });
         Step::Continue
     }
 

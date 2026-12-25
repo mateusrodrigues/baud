@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NoSpaceData",
+  "description": "The `data` of a `no_space` error: the block that has no room, and how\nmany cells it has and needs along the split's axis.",
+  "type": "object",
+  "properties": {
+    "block": {
+      "type": "string"
+    },
+    "have": {
+      "description": "Columns (horizontal) or rows (vertical) the block has.",
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "need": {
+      "description": "What it would need for the change to fit.",
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "orientation": {
+      "$ref": "#/$defs/Orientation"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "orientation",
+    "have",
+    "need"
+  ],
+  "$defs": {
+    "Orientation": {
+      "description": "How a split divides its area, as error data names it.",
+      "oneOf": [
+        {
+          "description": "Side by side: the split divides columns.",
+          "type": "string",
+          "const": "horizontal"
+        },
+        {
+          "description": "Stacked: the split divides rows.",
+          "type": "string",
+          "const": "vertical"
+        }
+      ]
+    }
+  }
+}

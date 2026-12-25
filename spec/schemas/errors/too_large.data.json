@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TooLargeData",
+  "description": "The `data` of a `too_large` error: the layout would need `need` cells\nalong `orientation`, more than the 65,535 any window has.",
+  "type": "object",
+  "properties": {
+    "need": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "orientation": {
+      "$ref": "#/$defs/Orientation"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "orientation",
+    "need"
+  ],
+  "$defs": {
+    "Orientation": {
+      "description": "How a split divides its area, as error data names it.",
+      "oneOf": [
+        {
+          "description": "Side by side: the split divides columns.",
+          "type": "string",
+          "const": "horizontal"
+        },
+        {
+          "description": "Stacked: the split divides rows.",
+          "type": "string",
+          "const": "vertical"
+        }
+      ]
+    }
+  }
+}

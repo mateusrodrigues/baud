@@ -7,6 +7,7 @@ use baud_proto::frame::{
     self, FLAG_MORE, Frame, FrameError, FrameType, HEADER_LEN, Header, MAX_PAYLOAD, PaneHandle,
     ReadError, SNAPSHOT_HEADER_LEN, Sender, SnapshotHeader, code, decode, read_frame,
 };
+use baud_proto::methods::session::CellSize;
 use proptest::prelude::*;
 
 fn pane(n: u32) -> PaneHandle {
@@ -67,7 +68,55 @@ fn samples() -> Vec<Frame> {
             acked: FrameType::Snapshot,
             seq: 777,
         },
+        Frame::Resized {
+            pane: pane(5),
+            offset: 800,
+            size: CellSize {
+                cols: 132,
+                rows: 43,
+            },
+        },
+        Frame::Viewport {
+            size: Some(CellSize {
+                cols: 200,
+                rows: 50,
+            }),
+            user: true,
+        },
+        Frame::Viewport {
+            size: None,
+            user: false,
+        },
     ]
+}
+
+#[test]
+fn resized_and_viewport_payloads() {
+    let f = Frame::Resized {
+        pane: pane(2),
+        offset: 9,
+        size: CellSize {
+            cols: 0x0102,
+            rows: 24,
+        },
+    };
+    assert_eq!(
+        f.to_bytes().unwrap(),
+        raw(code::RESIZED, 0, 2, 9, &[0x02, 0x01, 24, 0])
+    );
+    let f = Frame::Viewport {
+        size: Some(CellSize { cols: 80, rows: 24 }),
+        user: true,
+    };
+    assert_eq!(
+        f.to_bytes().unwrap(),
+        raw(code::VIEWPORT, 0, 0, 0, &[80, 0, 24, 0, 1])
+    );
+    let f = Frame::Viewport {
+        size: None,
+        user: false,
+    };
+    assert_eq!(f.to_bytes().unwrap(), raw(code::VIEWPORT, 0, 0, 0, &[0; 5]));
 }
 
 #[test]
@@ -163,9 +212,45 @@ fn malformed_frames_are_rejected() {
     let cases: Vec<(Vec<u8>, FrameError)> = vec![
         (raw(0x00, 0, 0, 0, b"x"), E::UnknownType(0x00)),
         (raw(0xff, 0, 1, 0, b"x"), E::UnknownType(0xff)),
+        (raw(0x14, 0, 1, 0, b"x"), E::UnknownType(0x14)),
         (
-            raw(code::RESIZE, 0, 1, 0, b"x"),
-            E::ReservedType(code::RESIZE),
+            raw(code::RESIZED, 0, 0, 0, &[80, 0, 24, 0]),
+            E::MissingPane(FrameType::Resized),
+        ),
+        (
+            raw(code::RESIZED, 0, 1, 0, &[80, 0, 24]),
+            E::PayloadLength {
+                ty: FrameType::Resized,
+                len: 3,
+            },
+        ),
+        (raw(code::RESIZED, 0, 1, 0, &[0, 0, 24, 0]), E::Size),
+        (raw(code::RESIZED, 0, 1, 0, &[80, 0, 0, 0]), E::Size),
+        (
+            raw(code::VIEWPORT, 0, 1, 0, &[80, 0, 24, 0, 0]),
+            E::UnexpectedPane(FrameType::Viewport),
+        ),
+        (
+            raw(code::VIEWPORT, 0, 0, 1, &[80, 0, 24, 0, 0]),
+            E::UnexpectedSeq(FrameType::Viewport),
+        ),
+        (
+            raw(code::VIEWPORT, 0, 0, 0, &[80, 0, 24, 0]),
+            E::PayloadLength {
+                ty: FrameType::Viewport,
+                len: 4,
+            },
+        ),
+        (
+            raw(code::VIEWPORT, 1, 0, 0, &[80, 0, 24, 0, 0]),
+            E::Flags(1),
+        ),
+        (raw(code::VIEWPORT, 0, 0, 0, &[80, 0, 0, 0, 0]), E::Size),
+        (raw(code::VIEWPORT, 0, 0, 0, &[0, 0, 24, 0, 1]), E::Size),
+        (raw(code::VIEWPORT, 0, 0, 0, &[80, 0, 24, 0, 2]), E::Size),
+        (
+            raw(code::ACK, 0, 1, 0, &[code::RESIZED]),
+            E::Acked(code::RESIZED),
         ),
         (raw(code::OUTPUT, 1, 1, 0, b"x"), E::Flags(1)),
         (raw(code::SNAPSHOT, 2, 1, 0, b"x"), E::Flags(2)),
@@ -387,7 +472,9 @@ fn senders() {
     assert_eq!(FrameType::Output.sender(), Sender::Server);
     assert_eq!(FrameType::Snapshot.sender(), Sender::Server);
     assert_eq!(FrameType::Closed.sender(), Sender::Server);
+    assert_eq!(FrameType::Resized.sender(), Sender::Server);
     assert_eq!(FrameType::Input.sender(), Sender::Client);
+    assert_eq!(FrameType::Viewport.sender(), Sender::Client);
     assert_eq!(FrameType::Ack.sender(), Sender::Client);
 }
 
@@ -406,11 +493,6 @@ fn spec_lists_every_frame_type() {
             "spec/data-plane.md lacks the row {row:?}"
         );
     }
-    let row = format!("| `0x{:02x}` | resize |", code::RESIZE);
-    assert!(
-        spec.contains(&row),
-        "spec/data-plane.md lacks the row {row:?}"
-    );
     assert!(spec.contains(&format!("{HEADER_LEN}-byte header")));
     assert!(spec.contains(&format!("{} MiB", frame::MAX_PAYLOAD >> 20)));
 }
@@ -442,6 +524,21 @@ fn any_frame() -> impl Strategy<Value = Frame> {
             }
         }),
         (any_pane(), any::<u64>()).prop_map(|(pane, offset)| Frame::Closed { pane, offset }),
+        (any_pane(), any::<u64>(), 1..=u16::MAX, 1..=u16::MAX).prop_map(
+            |(pane, offset, cols, rows)| Frame::Resized {
+                pane,
+                offset,
+                size: CellSize { cols, rows },
+            }
+        ),
+        (
+            prop::option::of((1..=u16::MAX, 1..=u16::MAX)),
+            any::<bool>()
+        )
+            .prop_map(|(size, user)| Frame::Viewport {
+                size: size.map(|(cols, rows)| CellSize { cols, rows }),
+                user,
+            }),
         (any_pane(), any::<u64>(), data()).prop_map(|(pane, offset, data)| Frame::Input {
             pane,
             offset,

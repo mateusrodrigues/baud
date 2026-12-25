@@ -10,11 +10,51 @@
 //! Every method that makes a block starts a program in it: `command` if
 //! given (an argv array, looked up on `PATH` unless it holds a `/`), else
 //! the server's default, the user's login shell.
+//!
+//! Every window of a session has one size in cells, which the session's
+//! size policy picks from the viewports of the clients attached to it
+//! (`session.attach`, then viewport frames on the data plane). See
+//! `spec/data-plane.md` for the policy.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Access, Method, NoParams, Target};
+
+/// How a split divides its area, as error data names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    /// Side by side: the split divides columns.
+    Horizontal,
+    /// Stacked: the split divides rows.
+    Vertical,
+}
+
+/// The `data` of a `no_space` error: the block that has no room, and how
+/// many cells it has and needs along the split's axis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoSpaceData {
+    pub block: String,
+    pub orientation: Orientation,
+    /// Columns (horizontal) or rows (vertical) the block has.
+    #[schemars(range(max = u16::MAX))]
+    pub have: u16,
+    /// What it would need for the change to fit.
+    #[schemars(range(max = u16::MAX))]
+    pub need: u16,
+}
+
+/// The `data` of a `too_large` error: the layout would need `need` cells
+/// along `orientation`, more than the 65,535 any window has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TooLargeData {
+    pub orientation: Orientation,
+    #[schemars(range(max = u32::MAX))]
+    pub need: u32,
+}
 
 /// A size in terminal cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -126,8 +166,14 @@ pub struct WindowInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The window's size, shared by every window of its session.
+    /// The window's size, shared by every window of its session: what the
+    /// session's size policy picked from the attached clients' viewports.
     pub size: CellSize,
+    /// The size the window's blocks are laid out at: `size`, grown in
+    /// either dimension where the layout needs more to give every block
+    /// the minimum (2x1 cells). A client draws the window at this size,
+    /// letterboxed or scaled to fit its viewport.
+    pub effective_size: CellSize,
     /// The block with input focus.
     pub focused: String,
     /// Blocks in reading order (top to bottom, left to right).
@@ -140,7 +186,9 @@ pub struct BlockInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Where the block sits in its window.
+    /// Where the block sits in its window, in the server's rounding: its
+    /// pane's size, within `effective_size`. Clients draw these rects
+    /// rather than work out their own from the layout.
     pub area: CellArea,
     /// Whether a program runs in the block. Blocks restored after a server
     /// restart are not running.
@@ -153,6 +201,61 @@ impl Method for SessionList {
     const SUMMARY: &'static str = "List sessions with their windows and blocks";
     type Params = NoParams;
     type Result = SessionListResult;
+}
+
+// ---- session.attach ----
+
+/// `session.attach`: show a session on this connection. From then on the
+/// connection's viewport (viewport frames) counts towards the size of the
+/// session's windows, under the session's size policy, and attaching
+/// counts as activity, which under the default policy hands the size to
+/// this client. A connection is attached to one session at a time:
+/// attaching to another detaches it from the first.
+pub struct Attach;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachParams {
+    /// Target: the session to attach to.
+    pub session: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachResult {
+    /// The session as it is after attaching: if this client's viewport
+    /// took over the size, its windows already have the new one.
+    pub session: SessionInfo,
+}
+
+impl Method for Attach {
+    const NAME: &'static str = "session.attach";
+    const ACCESS: Access = Access::Read(Target::SessionParam);
+    const SUMMARY: &'static str = "Attach this connection to a session, so its windows fit it";
+    type Params = AttachParams;
+    type Result = AttachResult;
+}
+
+// ---- session.detach ----
+
+/// `session.detach`: stop showing the attached session. Its windows may
+/// resize to the clients still attached.
+pub struct Detach;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DetachResult {
+    /// The session this connection was attached to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+impl Method for Detach {
+    const NAME: &'static str = "session.detach";
+    const ACCESS: Access = Access::Read(Target::Attached);
+    const SUMMARY: &'static str = "Detach this connection from its session";
+    type Params = NoParams;
+    type Result = DetachResult;
 }
 
 // ---- session.close ----

@@ -1084,6 +1084,23 @@ impl<H> Model<H> {
         resolve(target, candidates, |id| self.sessions.contains_key(&id))
     }
 
+    /// Resolves a target string as [`resolve_session`](Self::resolve_session)
+    /// does, but with `only` as the one candidate for labels, positions and
+    /// suffixes (so position 1 is `only`). A full ID still resolves to any
+    /// session, so check the result.
+    pub fn resolve_session_among(
+        &self,
+        target: &str,
+        only: SessionId,
+    ) -> Result<SessionId, ResolveError> {
+        let candidates = self
+            .sessions
+            .get(&only)
+            .map(|s| (s.id, s.label.as_ref()))
+            .into_iter();
+        resolve(target, candidates, |id| self.sessions.contains_key(&id))
+    }
+
     /// Resolves a target string to a window within `scope`, as
     /// [`resolve_session`](Self::resolve_session) does. Positions count across
     /// the scope in [`windows_in`](Self::windows_in) order.

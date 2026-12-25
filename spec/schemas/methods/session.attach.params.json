@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AttachParams",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "Target: the session to attach to.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session"
+  ]
+}
