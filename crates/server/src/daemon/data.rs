@@ -425,6 +425,10 @@ struct OutState {
     draining: bool,
     /// Encoded control frames, in order.
     control: VecDeque<Vec<u8>>,
+    /// The latest clipboard write not sent yet, as an encoded control
+    /// frame: it goes after the queued control frames, and a newer write
+    /// replaces it.
+    clipboard: Option<Vec<u8>>,
     panes: BTreeMap<PaneHandle, PaneOut>,
     /// Where the turn-taking between panes continues: the first handle not
     /// below this one.
@@ -777,6 +781,20 @@ impl Outbox {
         true
     }
 
+    /// Sets the clipboard write to send next, after the queued control
+    /// frames, replacing one not sent yet. Returns false, queueing nothing,
+    /// once the outbox is closing.
+    pub(super) fn set_clipboard(&self, frame: Vec<u8>) -> bool {
+        let mut state = self.lock();
+        if state.closed || state.draining {
+            return false;
+        }
+        state.clipboard = Some(frame);
+        drop(state);
+        self.ready.notify_one();
+        true
+    }
+
     /// Makes room for `pane`'s output, held back until
     /// [`start_pane`](Self::start_pane). `snapshotter` asks the pane for
     /// snapshots-on-lag.
@@ -946,6 +964,9 @@ impl Outbox {
             }
             if state.draining {
                 return None;
+            }
+            if let Some(frame) = state.clipboard.take() {
+                return Some(frame);
             }
             let mut asks = Vec::new();
             let mut due = None;
@@ -1247,7 +1268,8 @@ mod tests {
     /// The next frame, if one is ready at `now`.
     fn try_next_at(outbox: &Outbox, now: Instant) -> Option<Frame> {
         let mut state = outbox.lock();
-        let bytes = match state.control.pop_front() {
+        let control = state.control.pop_front();
+        let bytes = match control.or_else(|| state.clipboard.take()) {
             Some(c) => c,
             None => {
                 let mut asks = Vec::new();
@@ -1478,6 +1500,24 @@ mod tests {
         let frame = outbox.next().expect("the held output");
         assert!(Instant::now() >= flushed + COALESCE, "it waited");
         assert_eq!(decode(&frame).unwrap().unwrap().0, output(1, 1, b"b"));
+    }
+
+    #[test]
+    fn only_the_latest_clipboard_write_waits_and_it_follows_control() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        started(&outbox, &tap, 1);
+        tap.output(vec![1; 3]);
+        let control = |s: &str| Frame::Control(s.into()).to_bytes().unwrap();
+        assert!(outbox.set_clipboard(control("\"old\"")));
+        assert!(outbox.set_clipboard(control("\"new\"")));
+        assert!(outbox.push_control(control("{}")));
+        assert_eq!(try_next(&outbox), Some(Frame::Control("{}".into())));
+        assert_eq!(try_next(&outbox), Some(Frame::Control("\"new\"".into())));
+        assert_eq!(try_next(&outbox), Some(output(1, 0, &[1; 3])));
+        assert_eq!(try_next(&outbox), None);
+        outbox.close();
+        assert!(!outbox.set_clipboard(control("\"late\"")));
     }
 
     #[test]

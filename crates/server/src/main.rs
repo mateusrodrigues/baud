@@ -71,6 +71,9 @@ Options:
                       others; it is re-read when it changes. The host key
                       clients pin is <server state dir>/host_key, created
                       on first use
+  --osc7              Track each block's working directory from the OSC 7
+                      reports shells send, for the event bus. Off by
+                      default; reports naming another machine are ignored
   -h, --help          Print this help
   -V, --version       Print the version
 ";
@@ -82,6 +85,8 @@ Options:
         /// Where QUIC listens, if it is on.
         quic: Option<SocketAddr>,
         authorized_devices: Option<PathBuf>,
+        /// Act on OSC 7 working directory reports.
+        osc7: bool,
     }
 
     /// `ADDR` of `--quic-listen`: an IP address, optionally with a port.
@@ -126,6 +131,7 @@ Options:
             state_dir: None,
             quic: None,
             authorized_devices: None,
+            osc7: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -164,6 +170,7 @@ Options:
                 "--authorized-devices" => {
                     out.authorized_devices = Some(value("--authorized-devices")?);
                 }
+                "--osc7" => out.osc7 = true,
                 other => return Err(format!("unexpected argument {other:?}")),
             }
         }
@@ -226,6 +233,7 @@ Options:
         }
         let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
+        config.cwd_reports = args.osc7;
         if let Some(bind) = args.quic {
             // A terminal server on the network running as root would hand
             // every paired device a root shell.

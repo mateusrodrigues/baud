@@ -14,6 +14,9 @@ OSC 7577 support, and the test vectors that server and client both run against.
 - [osc-7577.md](osc-7577.md): OSC 7577 (program resume) as Baud implements
   it so far (tokens, reports and records; no resuming yet), and the format
   of its conformance vectors in [vectors/osc-7577.json](vectors/osc-7577.json).
+- [sequences.md](sequences.md): the other sequences the server acts on:
+  OSC 133 prompts, OSC 9;4 progress, OSC 7 working directories (opt-in)
+  and OSC 52 clipboard writes, relayed to the active client.
 - [schemas/](schemas/): JSON Schemas for the control plane, generated from
   `crates/proto`. Don't edit by hand; regenerate with
   `BAUD_UPDATE_SCHEMAS=1 cargo test -p baud-proto --test schemas`.

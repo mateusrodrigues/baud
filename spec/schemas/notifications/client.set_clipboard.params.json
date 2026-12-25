@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetClipboardParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block whose program wrote it.",
+      "type": "string"
+    },
+    "data": {
+      "description": "The data, as standard padded base64. Empty clears the selections.\nUsually UTF-8 text, but not always: a client that can only hold\ntext decides what to do with other bytes.",
+      "type": "string"
+    },
+    "selections": {
+      "description": "The selections to write: one or both, each at most once.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Selection"
+      },
+      "maxItems": 2,
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "selections",
+    "data"
+  ],
+  "$defs": {
+    "Selection": {
+      "description": "A selection a program can write.",
+      "oneOf": [
+        {
+          "description": "The clipboard.",
+          "type": "string",
+          "const": "clipboard"
+        },
+        {
+          "description": "The primary selection, on platforms that have one (X11, Wayland).\nOthers ignore it.",
+          "type": "string",
+          "const": "primary"
+        }
+      ]
+    }
+  }
+}

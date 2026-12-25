@@ -150,3 +150,50 @@ proptest! {
         }
     }
 }
+
+/// Bytes biased toward OSC 7, 52 and 9;4 bodies.
+fn other_body() -> impl Strategy<Value = Vec<u8>> {
+    let token = prop_oneof![
+        Just(b"7;".to_vec()),
+        Just(b"52;".to_vec()),
+        Just(b"9;4;".to_vec()),
+        Just(b"file://".to_vec()),
+        Just(b"/".to_vec()),
+        Just(b"%".to_vec()),
+        Just(b";".to_vec()),
+        Just(b"?".to_vec()),
+        "[cpsq0-9]{0,3}".prop_map(String::into_bytes),
+        "[0-9a-fA-F%]{0,4}".prop_map(String::into_bytes),
+        "[A-Za-z0-9+/]{0,8}={0,3}".prop_map(String::into_bytes),
+        prop::collection::vec(any::<u8>(), 0..6),
+    ];
+    prop::collection::vec(token, 0..16).prop_map(|t| t.concat())
+}
+
+proptest! {
+    #[test]
+    fn the_other_parsers_never_panic(body in other_body()) {
+        use baud_osc::clipboard::{self, ClipboardOp};
+        use baud_osc::cwd;
+        use baud_osc::status::parse_progress;
+
+        if let Some(ProgressReport::Working(Some(p))) = parse_progress(&body) {
+            prop_assert!(p <= 100);
+        }
+        if let Some(r) = cwd::parse(&body) {
+            prop_assert_eq!(r.path.first(), Some(&b'/'));
+            prop_assert!(r.path.len() <= cwd::MAX_PATH_LEN);
+            prop_assert!(!r.path.iter().any(|&b| b < 0x20 || b == 0x7f));
+            prop_assert!(r.host.len() <= cwd::MAX_HOST_LEN);
+        }
+        if let Some(ClipboardOp::Write { selections, data }) = clipboard::parse(&body) {
+            prop_assert!(selections.clipboard || selections.primary);
+            prop_assert!(data.len() <= body.len());
+            let again = format!("52;c;{}", clipboard::encode(&data));
+            match clipboard::parse(again.as_bytes()) {
+                Some(ClipboardOp::Write { data: d, .. }) => prop_assert_eq!(d, data),
+                other => prop_assert!(false, "{:?}", other),
+            }
+        }
+    }
+}
