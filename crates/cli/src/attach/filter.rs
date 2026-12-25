@@ -12,9 +12,10 @@
 //! resize or move the terminal the user runs `baud attach` in.
 //!
 //! Everything else passes through unchanged and in order. A sequence split
-//! between two chunks of output is held until it is complete; one that
+//! between two chunks of output is held until it is complete. One that
 //! grows past a limit is let through as it is, since by then it can't be a
-//! query.
+//! query, unless it already shows it is one to drop (an OSC 52, a DECRQSS
+//! or XTGETTCAP), which is then dropped to its end.
 
 /// The longest CSI sequence held to decide on it.
 const MAX_CSI: usize = 256;
@@ -40,8 +41,14 @@ enum State {
     /// In an OSC or DCS sequence too long to hold: passed through until
     /// its terminator.
     Pass,
-    /// Like `Pass`, after an ESC.
+    /// Like `Pass`, after an ESC, held until the next byte says whether it
+    /// ends the string or starts a sequence of its own.
     PassEsc,
+    /// In an OSC or DCS sequence too long to hold and known to be dropped:
+    /// discarded until its terminator.
+    Drop,
+    /// Like `Drop`, after an ESC.
+    DropEsc,
 }
 
 /// A filter over one pane's output stream.
@@ -111,9 +118,13 @@ impl QueryFilter {
                     BEL => self.end_string(out),
                     ESC => self.state = State::StrEsc,
                     _ if self.held.len() >= MAX_STRING => {
-                        out.extend_from_slice(&self.held);
+                        if is_dropped_prefix(&self.held) {
+                            self.state = State::Drop;
+                        } else {
+                            out.extend_from_slice(&self.held);
+                            self.state = State::Pass;
+                        }
                         self.held.clear();
-                        self.state = State::Pass;
                     }
                     _ => {}
                 }
@@ -138,20 +149,31 @@ impl QueryFilter {
                     }
                 }
             }
-            State::Pass => {
-                out.push(b);
+            State::Pass | State::Drop => {
+                let pass = self.state == State::Pass;
                 match b {
-                    BEL => self.state = State::Ground,
-                    ESC => self.state = State::PassEsc,
+                    BEL => {
+                        if pass {
+                            out.push(b);
+                        }
+                        self.state = State::Ground;
+                    }
+                    ESC => self.state = if pass { State::PassEsc } else { State::DropEsc },
+                    _ if pass => out.push(b),
                     _ => {}
                 }
             }
-            State::PassEsc => {
+            State::PassEsc | State::DropEsc => {
+                let pass = self.state == State::PassEsc;
+                self.state = State::Ground;
                 if b == b'\\' {
-                    out.push(b);
-                    self.state = State::Ground;
+                    if pass {
+                        out.extend_from_slice(b"\x1b\\");
+                    }
                 } else {
-                    self.state = State::Ground;
+                    // ESC cut the string short: what follows is a sequence
+                    // of its own, judged as one.
+                    self.byte(ESC, out);
                     self.byte(b, out);
                 }
             }
@@ -201,26 +223,26 @@ fn is_dropped_csi(seq: &[u8]) -> bool {
 }
 
 /// Whether a whole OSC or DCS sequence (from `ESC ]` or `ESC P` to its
-/// terminator) is one to drop.
+/// terminator, if it has one) is one to drop.
 fn is_dropped_string(seq: &[u8]) -> bool {
-    let body = match seq.last() {
-        Some(&BEL) => &seq[2..seq.len() - 1],
-        // ESC \
-        _ => &seq[2..seq.len().saturating_sub(2).max(2)],
+    let body = if seq.ends_with(&[BEL]) {
+        &seq[2..seq.len() - 1]
+    } else if seq.ends_with(b"\x1b\\") {
+        &seq[2..seq.len() - 2]
+    } else {
+        &seq[2..]
     };
-    match seq.get(1) {
-        Some(b']') => {
-            // Clipboard: the server relays writes, and reads are never
-            // answered.
-            body.starts_with(b"52;")
-                // Queries end in `?`: colors (`4;n;?`, `10;?`, `11;?`...),
-                // and OSC 7501's support query.
-                || body.ends_with(b"?")
-        }
-        // DECRQSS (`DCS $ q`) and XTGETTCAP (`DCS + q`).
-        Some(b'P') => body.starts_with(b"$q") || body.starts_with(b"+q"),
-        _ => false,
-    }
+    is_dropped_prefix(seq)
+        // Queries end in `;?`: colors (`4;n;?`, `10;?`, `11;?`...), and
+        // OSC 7501's support query. A title that ends in `?` is no query.
+        || (seq.get(1) == Some(&b']') && body.ends_with(b";?"))
+}
+
+/// Whether an OSC or DCS sequence's start says it is dropped, however it
+/// ends: OSC 52 (the server relays clipboard writes, and reads are never
+/// answered), DECRQSS (`DCS $ q`) and XTGETTCAP (`DCS + q`).
+fn is_dropped_prefix(seq: &[u8]) -> bool {
+    seq.starts_with(b"\x1b]52;") || seq.starts_with(b"\x1bP$q") || seq.starts_with(b"\x1bP+q")
 }
 
 #[cfg(test)]
@@ -302,6 +324,40 @@ mod tests {
         // judged on its own.
         assert_eq!(run(&[b"\x1b]0;t\x1b[6nz"]), b"\x1b]0;tz");
         assert_eq!(run(&[b"\x1b]52;c;x\x1b[1mz"]), b"\x1b[1mz");
+        assert_eq!(run(&[b"\x1b]52;?\x1b[1mz"]), b"\x1b[1mz");
+        assert_eq!(run(&[b"\x1b]11;?\x1b[1mz"]), b"\x1b[1mz");
+    }
+
+    #[test]
+    fn overlong_dropped_strings_stay_dropped() {
+        for start in [&b"\x1b]52;c;"[..], b"\x1bP$q", b"\x1bP+q"] {
+            let mut long = start.to_vec();
+            long.extend(std::iter::repeat_n(b'A', MAX_STRING + 10));
+            for end in [&b"\x07"[..], b"\x1b\\"] {
+                let seq = [&long[..], end].concat();
+                assert_eq!(run(&[b"a", &seq, b"z"]), b"az", "{start:?}");
+                // Split anywhere, the same.
+                let (x, y) = seq.split_at(MAX_STRING / 2 + 3);
+                assert_eq!(run(&[b"a", x, y, b"z"]), b"az");
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_after_an_overlong_string_is_caught() {
+        let mut long = b"\x1b]0;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', MAX_STRING + 10));
+        // Cut short by a query: the string goes, the query doesn't.
+        assert_eq!(run(&[&long, b"\x1b[6nz"]), [&long[..], b"z"].concat());
+        let mut dropped = b"\x1b]52;c;".to_vec();
+        dropped.extend(std::iter::repeat_n(b'A', MAX_STRING + 10));
+        assert_eq!(run(&[&dropped, b"\x1b[1mz"]), b"\x1b[1mz");
+    }
+
+    #[test]
+    fn titles_ending_in_a_question_mark_pass() {
+        let s: &[u8] = b"\x1b]0;Save?\x07\x1b]2;Quit?\x1b\\";
+        assert_eq!(run(&[s]), s);
     }
 
     #[test]

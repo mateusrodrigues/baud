@@ -223,12 +223,23 @@ fn attach_types_resizes_and_detaches() {
 #[test]
 fn another_detach_key() {
     let server = Server::start();
-    server.ok(&["session", "create"]);
+    // Without ISIG in the block's terminal, so Ctrl-\ reaches `cat` as a
+    // byte instead of stopping it with SIGQUIT.
+    server.ok(&[
+        "session",
+        "create",
+        "--",
+        "sh",
+        "-c",
+        "stty -isig; echo ready; exec cat",
+    ]);
     let mut a = server.attach_ready(PtySize::new(80, 24), &["--detach-key", "^b"]);
     server.wait_for_size(json!({"cols": 80, "rows": 24}));
-    // Ctrl-\ is a key like any other now.
+    a.expect("ready");
+    // Ctrl-\ is a key like any other now: `cat` gets it and echoes the
+    // line back.
     a.type_(b"x\x1cy\r");
-    a.expect("y\r\n");
+    a.expect("y\r\nx");
     a.type_(b"\x02");
     let (code, out) = a.wait();
     assert_eq!(code, 0, "{out}");

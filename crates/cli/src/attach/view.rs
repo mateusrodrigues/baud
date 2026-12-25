@@ -14,6 +14,7 @@
 
 use std::io::Write;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use baud_proto::methods::session::CellSize;
@@ -31,8 +32,11 @@ pub enum Event {
     Resized(CellSize),
     /// The pane's stream ended; another may follow.
     Closed,
-    /// The terminal `baud attach` runs in changed size.
-    Terminal(CellSize),
+    /// The terminal `baud attach` runs in changed size: the new size is in
+    /// the [`TerminalSize`] slot. (The slot, not the event, carries it: the
+    /// event may not fit in a full queue, and the input thread never waits
+    /// on this one.)
+    Terminal,
     /// Bytes for the terminal itself, as they are (an OSC 52 clipboard
     /// write).
     Raw(Vec<u8>),
@@ -51,9 +55,19 @@ const RESET_MODES: &[u8] = b"\x1b[?1049l\
 /// and the pane's resize comes back, usually well within this.
 const SETTLE: Duration = Duration::from_millis(200);
 
+/// The terminal's latest size, set by the input thread on SIGWINCH and
+/// taken by the render thread.
+pub type TerminalSize = Arc<Mutex<Option<CellSize>>>;
+
 /// Draws one pane, on its own thread, until `events` closes; then leaves the
 /// terminal as [`RESET_MODES`] does, with the cursor on its last line.
-pub fn run(events: Receiver<Event>, tty: CellSize, hint: String, mut out: impl Write) {
+pub fn run(
+    events: Receiver<Event>,
+    tty: CellSize,
+    resized: TerminalSize,
+    hint: String,
+    mut out: impl Write,
+) {
     let mut screen = Screen::new(tty, hint);
     let mut buf = Vec::new();
     loop {
@@ -69,6 +83,14 @@ pub fn run(events: Receiver<Event>, tty: CellSize, hint: String, mut out: impl W
         // Draw once for everything that is waiting.
         while let Ok(event) = events.try_recv() {
             screen.handle(event, &mut buf);
+        }
+        let size = resized.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(size) = size {
+            screen.terminal(size, &mut buf);
+        }
+        // Output that keeps coming doesn't hold off the deadline.
+        if screen.settle.is_some_and(|at| Instant::now() >= at) {
+            screen.refit(&mut buf);
         }
         screen.paint(&mut buf);
         if out.write_all(&buf).and_then(|()| out.flush()).is_err() {
@@ -141,17 +163,24 @@ impl Screen {
                 self.term = None;
                 self.dirty = false;
             }
-            Event::Terminal(size) => {
-                self.tty = size;
-                if self.passthrough && self.term.is_some() {
-                    // The pane will most likely follow (this client set its
-                    // size): wait for it rather than flash the text view.
-                    self.settle = Some(Instant::now() + SETTLE);
-                } else {
-                    self.refit(out);
-                }
-            }
+            // The run loop reads the size after this.
+            Event::Terminal => {}
             Event::Raw(bytes) => out.extend_from_slice(&bytes),
+        }
+    }
+
+    /// The terminal changed size.
+    fn terminal(&mut self, size: CellSize, out: &mut Vec<u8>) {
+        if size == self.tty {
+            return;
+        }
+        self.tty = size;
+        if self.passthrough && self.term.is_some() {
+            // The pane will most likely follow (this client set its size):
+            // wait for it rather than flash the text view.
+            self.settle = Some(Instant::now() + SETTLE);
+        } else {
+            self.refit(out);
         }
     }
 
@@ -221,6 +250,12 @@ fn paint_text(snap: &Snapshot, tty: CellSize, hint: &str, out: &mut Vec<u8>) {
             for cell in row.cells.iter().skip(left) {
                 let w = usize::from(cell.width);
                 if w == 0 {
+                    // The trailing half of a wide character whose leading
+                    // half is left of the view: a blank keeps the columns.
+                    if used == 0 {
+                        out.push(b' ');
+                        used = 1;
+                    }
                     continue;
                 }
                 if used + w > cols {
@@ -320,6 +355,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_character_cut_at_the_left_edge_keeps_the_columns() {
+        let snap = snapshot(size(12, 1), "中abcdefgh".as_bytes());
+        // The cursor is at column 10: the view starts at column 1, the
+        // trailing half of 中.
+        let rows = painted(&snap, size(10, 2));
+        assert_eq!(rows[0], " abcdefgh");
+    }
+
+    #[test]
     fn the_status_line_is_clipped() {
         let snap = snapshot(size(4, 1), b"x");
         let rows = painted(&snap, size(6, 2));
@@ -349,7 +393,7 @@ mod tests {
         s.handle(Event::Output(b"!".to_vec()), &mut out);
         assert!(out.is_empty());
         // The terminal follows: bytes again, starting with the screen.
-        s.handle(Event::Terminal(size(8, 3)), &mut out);
+        s.terminal(size(8, 3), &mut out);
         assert!(s.passthrough);
         assert!(s.settle.is_none());
         let shown = snapshot(size(8, 3), &out);
@@ -358,7 +402,7 @@ mod tests {
         // The terminal changes size while the bytes go through: it waits
         // for the pane to follow, and the pane's resize refits.
         out.clear();
-        s.handle(Event::Terminal(size(9, 3)), &mut out);
+        s.terminal(size(9, 3), &mut out);
         assert!(s.passthrough && s.settle.is_some() && out.is_empty());
         s.handle(Event::Resized(size(9, 3)), &mut out);
         assert!(s.passthrough && s.settle.is_none());

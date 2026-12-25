@@ -169,7 +169,11 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
     let (render_tx, render_rx) = mpsc::sync_channel(RENDER_QUEUE);
     let hint = args.detach_key.hint();
     let tty_now = tty_size.unwrap_or(FALLBACK_SIZE);
-    let render = thread::spawn(move || view::run(render_rx, tty_now, hint, io::stdout()));
+    let tty_slot = view::TerminalSize::default();
+    let render = {
+        let slot = tty_slot.clone();
+        thread::spawn(move || view::run(render_rx, tty_now, slot, hint, io::stdout()))
+    };
     let writer = conn.writer.clone();
     let stream = lock(&writer).try_clone();
     let reader = {
@@ -198,7 +202,7 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
         &writer,
         &signals,
         &wake,
-        &render_tx,
+        (&render_tx, &tty_slot),
         args.detach_key,
     );
     shared.finish(end);
@@ -251,7 +255,7 @@ fn input_loop(
     writer: &Mutex<UnixStream>,
     signals: &tty::Signals,
     wake: &tty::Pipe,
-    render: &SyncSender<Event>,
+    (render, tty_slot): (&SyncSender<Event>, &view::TerminalSize),
     detach: DetachKey,
 ) -> End {
     let stdin = io::stdin();
@@ -276,7 +280,10 @@ fn input_loop(
                     if let Err(f) = send(writer, &frame) {
                         return End::Failed(f);
                     }
-                    let _ = render.send(Event::Terminal(size.unwrap_or(FALLBACK_SIZE)));
+                    *lock(tty_slot) = Some(size.unwrap_or(FALLBACK_SIZE));
+                    // Never wait on the render thread: with its queue full
+                    // it is busy, and reads the slot before it next draws.
+                    let _ = render.try_send(Event::Terminal);
                 } else {
                     return End::Signal(sig);
                 }
