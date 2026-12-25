@@ -110,8 +110,8 @@ SIGTERM, SIGHUP or SIGQUIT, exits 1, and SIGINT 130. The terminal is put
 back on every one of them. Without a terminal on stdin and stdout it's a
 usage error.
 
-One block at a time so far: switching blocks and windows waits on the
-calls in #196.
+One block at a time so far: it doesn't switch blocks or windows yet, nor
+follow the focus when another client moves it.
 
 ## Exit status
 

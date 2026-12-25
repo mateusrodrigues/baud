@@ -261,3 +261,35 @@ impl Method for SendText {
     type Params = SendTextParams;
     type Result = SendTextResult;
 }
+
+// ---- block.set_label ----
+
+/// `block.set_label`: set or clear a block's label.
+pub struct SetLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelParams {
+    /// Target: the block to label.
+    pub block: String,
+    /// The new label: 1 to 64 ASCII letters, digits, `-`, `_` and `.`,
+    /// starting with a letter, digit or `_`, and not all digits. Left out:
+    /// clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelResult {
+    /// The block `block` resolved to.
+    pub block: String,
+}
+
+impl Method for SetLabel {
+    const NAME: &'static str = "block.set_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a block's label";
+    type Params = SetLabelParams;
+    type Result = SetLabelResult;
+}

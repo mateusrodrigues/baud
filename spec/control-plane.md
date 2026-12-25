@@ -90,6 +90,10 @@ Their shapes may change until protocol version 1.
 | `session.detach` | [params](schemas/methods/session.detach.params.json) | [result](schemas/methods/session.detach.result.json) | detach this connection from its session |
 | `session.close` | [params](schemas/methods/session.close.params.json) | [result](schemas/methods/session.close.result.json) | close a session and stop its programs |
 | `session.new_window` | [params](schemas/methods/session.new_window.params.json) | [result](schemas/methods/session.new_window.result.json) | add a window (tab) running a program, and make it active |
+| `session.select_window` | [params](schemas/methods/session.select_window.params.json) | [result](schemas/methods/session.select_window.result.json) | make a window its session's active one |
+| `session.focus_block` | [params](schemas/methods/session.focus_block.params.json) | [result](schemas/methods/session.focus_block.result.json) | focus a block, and make its window active |
+| `session.set_label` | [params](schemas/methods/session.set_label.params.json) | [result](schemas/methods/session.set_label.result.json) | set or clear a session's label |
+| `session.set_window_label` | [params](schemas/methods/session.set_window_label.params.json) | [result](schemas/methods/session.set_window_label.result.json) | set or clear a window's label |
 | `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
 | `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block |
 | `session.close_block` | [params](schemas/methods/session.close_block.params.json) | [result](schemas/methods/session.close_block.result.json) | close a block and stop its program |
@@ -98,6 +102,7 @@ Their shapes may change until protocol version 1.
 | `block.scrollback` | [params](schemas/methods/block.scrollback.params.json) | [result](schemas/methods/block.scrollback.result.json) | read a range of a block's scrollback lines as VT bytes |
 | `block.capture` | [params](schemas/methods/block.capture.params.json) | [result](schemas/methods/block.capture.result.json) | read a block's screen, and optionally its newest scrollback, as plain text |
 | `block.send` | [params](schemas/methods/block.send.params.json) | [result](schemas/methods/block.send.result.json) | type text into a block, as if from its keyboard |
+| `block.set_label` | [params](schemas/methods/block.set_label.params.json) | [result](schemas/methods/block.set_label.result.json) | set or clear a block's label |
 | `events.subscribe` | [params](schemas/methods/events.subscribe.params.json) | [result](schemas/methods/events.subscribe.result.json) | stream the server's events to this connection, optionally for one session or block |
 | `events.unsubscribe` | [params](schemas/methods/events.unsubscribe.params.json) | [result](schemas/methods/events.unsubscribe.result.json) | end an event subscription |
 | `devices.list` | [params](schemas/methods/devices.list.params.json) | [result](schemas/methods/devices.list.result.json) | the devices the server trusts, with their open connections |
@@ -112,13 +117,14 @@ Their shapes may change until protocol version 1.
 ### Sessions, windows and blocks
 
 The `session.*` family covers everything that makes, removes or lays out
-sessions, windows and blocks. `block.*` is left for what happens inside a
-block (input, capture, title).
+sessions, windows and blocks. `block.*` is left for a block itself and what
+happens inside it (its label, input, capture, title).
 
 - **IDs.** Objects are named by their ID's text form, `<kind>:<uuid>`, such
   as `block:01938f6e-6b8a-7c4e-9d3a-2f1b0c9e8d7a`. IDs are UUIDv7, never
   reused, so they sort in creation order.
-- **Targets.** A param that picks an existing object (`session`, `block`)
+- **Targets.** A param that picks an existing object (`session`, `window`,
+  `block`)
   is a target string, resolved like the CLI's targets: full ID (with or
   without the `<kind>:` prefix), then label, then 1-based position across
   the server, then a suffix of the ID. No match is `not_found`; more than one
@@ -131,7 +137,18 @@ block (input, capture, title).
   session (see the events below).
 - **Labels.** 1 to 64 ASCII letters, digits, `-`, `_` and `.`, starting with
   a letter, digit or `_`, and not all digits. Anything else is
-  `invalid_params`.
+  `invalid_params`. `session.set_label`, `session.set_window_label` and
+  `block.set_label` set one, or clear it when `label` is left out. Labels
+  needn't be unique.
+- **Focus.** Each window has one focused block, and each session one active
+  window; both are the server's, shared by every client of the session, and
+  survive a restart. `session.select_window` changes the active window.
+  `session.focus_block` focuses a block in its window and makes that window
+  active. A new window becomes active and a new split takes its window's
+  focus, but a split doesn't change the active window. When the focused
+  block closes, a neighbour takes the focus; when the active window
+  closes, the tab that takes its place becomes active. Neither call counts
+  as activity for the size policy, and calls that change nothing succeed.
 - **Sizes.** Every window of a session has the same size in cells, set by
   the session's size policy from the viewports of the clients attached to
   it ([Sizes and attaching](#sizes-and-attaching)); blocks split it with
@@ -178,7 +195,7 @@ effective size in the server's rounding, which is its pane's size. The
 policy, the viewport frame and how a client learns each pane's size (the
 `resized` frame) are in [data-plane.md](data-plane.md#pane-size).
 
-- **TODO**: `session.select_window`, focus, labels, moves and swaps.
+- **TODO**: moving and swapping blocks, moving focus in a direction.
 - **TODO**: whether a block whose program exited may stay open (like
   tmux's `remain-on-exit`) instead of closing.
 
@@ -284,12 +301,15 @@ objects involved by ID, as of when it happened:
 |---|---|---|
 | `session_created`, `session_closed` | `session` | a session was made or closed; a new session's window and block follow |
 | `window_created`, `window_closed` | `session`, `window` | a window was made or closed |
-| `window_resized` | `session`, `window`, `size` (`cols`, `rows`) | the window's size changed |
+| `window_resized` | `session`, `window`, `size` (`cols`, `rows`) | the window's size changed; `layout_changed` follows |
+| `layout_changed` | `session`, `window`, `size`, `effective_size`, `blocks` (each `block`, `area`) | where the window's blocks sit changed: a split, a close, a divider, a resize |
+| `focus_changed` | `session`, `window`, `block` | the window's focus moved to `block` |
+| `active_window_changed` | `session`, `window` | the session's active window is now `window` |
 | `block_created` | `session`, `window`, `block` | a block was made |
 | `block_closed` | `session`, `window`, `block` | a block was closed: its program exited, or a call closed it |
 | `block_moved` | `block`, `from_session`, `from_window`, `session`, `window` | a block moved (no call moves blocks yet) |
 | `block_restarted` | `session`, `window`, `block`, `resumed`, `reason`? | a restored block got a program again after a restart ([osc-7577.md](osc-7577.md#resume-engine)) |
-| `label_changed` | `object`, `label`? | a label was set or cleared (no call sets labels yet) |
+| `label_changed` | `session`, `object`, `label`? | the label of `object` (a session, window or block in `session`) was set, or cleared |
 | `title_changed` | `session`, `window`, `block`, `title` | the terminal title changed (OSC 0 or 2) |
 | `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them |
 | `resume_changed` | `session`, `window`, `block`, `changes` | OSC 7577 records changed; only their owners (`pid`, `start_time`) and whether each was set |
@@ -297,6 +317,32 @@ objects involved by ID, as of when it happened:
 | `process_exited` | `session`, `window`, `block`, `code`? or `signal`? | the block's program exited; `block_closed` follows |
 | `client_connected`, `client_disconnected` | `client` | a client finished its handshake, or left |
 | `client_attached`, `client_detached` | `client`, `session` | a client attached to or detached from a session |
+
+`layout_changed`, `focus_changed`, `active_window_changed` and
+`label_changed` say how things are now, whatever changed them, and are
+sent only when something did change:
+
+- `layout_changed` carries the window's whole layout as `session.list`
+  gives it: its `size`, its `effective_size` and every block's `area`, in
+  reading order. It replaces what the client had. Clients draw these rects
+  rather than work out their own.
+- A new object gets them too, right after its `_created` events: a new
+  window its layout and focus, a new session its active window, and an
+  object made with a label its label. So a client that subscribes, reads
+  `session.list` once and then applies the events in order stays up to
+  date without reading it again, unless it lags. Events from before the
+  read may still arrive after its answer; the ones after them put the
+  client right.
+- One call's events come together, in this order: objects closed or made,
+  window sizes, then for each session its label, each window's label,
+  blocks' labels, layout and focus, and last its active window.
+- A subscription to one block gets `focus_changed` when the block gains the
+  focus, not when it loses it, and no `layout_changed`, which is about the
+  window.
+
+A layout says where each pane is drawn. The moment a pane's own output
+switches to its new size is in its stream, as a resized frame
+([data-plane.md](data-plane.md#pane-size)).
 
 The [events.event schema](schemas/notifications/events.event.params.json)
 has every member. Program text (titles, status `title` and `msg`) arrives
@@ -419,16 +465,23 @@ generated from the declarations, with a test that fails if it is stale or
 misses a method that has schemas. A method the server doesn't list is
 `method_not_found`; a call the scope doesn't allow is `permission_denied`.
 Layout changes (`session.new_split`, `session.resize_block`,
-`session.close_block`) count as starting or killing sessions.
+`session.close_block`) count as starting or killing sessions. So do labels,
+because scripts find blocks by them: whoever may set one can point another
+client's `block.send` somewhere else. Changing the focus or the active
+window (`session.focus_block`, `session.select_window`) counts as sending
+input, like a viewport frame: it changes what every client of the session
+shows, which a viewer may not, and someone who types into a session needs
+it.
 
 A per-session grant reaches its own session and nothing else:
 
-- **Targets.** A `block` target is resolved among the session's blocks
-  only, so a label, a position or an ID suffix counts within the session,
-  and the block found must be in it. A target that names a block elsewhere,
+- **Targets.** A `block` or `window` target is resolved among the
+  session's own only, so a label, a position or an ID suffix counts within
+  the session, and what it finds must be in it. A target that names a block
+  or window elsewhere,
   or nothing at all, is `permission_denied`, the same either way, so the
   error tells nothing about objects outside the grant. (An `ambiguous`
-  error lists only the session's own blocks.)
+  error lists only the session's own.)
 - **Lists.** `session.list` leaves every other session out.
 - **Frames.** Input and ack frames are checked per frame, against the
   session of the pane's block ([data-plane.md](data-plane.md#panes-and-offsets)).

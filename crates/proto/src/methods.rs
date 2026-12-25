@@ -3,8 +3,8 @@
 //!
 //! So far: the version handshake, the two introspection calls behind
 //! `baud api list` and `baud api describe`, the first object methods in
-//! [`session`] (sessions, windows and blocks, and attaching to a session
-//! so its windows fit the client), streaming a block's output over the
+//! [`session`] (sessions, windows and blocks, their layout, focus and
+//! labels, and attaching to a session so its windows fit the client), streaming a block's output over the
 //! data plane, reading its screen and typing into it ([`block`]), event
 //! subscriptions ([`events`]), the trusted devices ([`devices`]) and host
 //! key rotation ([`server`]). Their shapes are provisional
@@ -128,6 +128,9 @@ pub enum Target {
     /// A pane handle this connection got from `block.subscribe`, which
     /// checked the block when it gave the handle out.
     PaneHandle,
+    /// The window the `window` param names, resolved within the grant's
+    /// session as [`Target::BlockParam`] is.
+    WindowParam,
     /// Every session: the server leaves out of the result whatever the
     /// grant doesn't reach.
     Filtered,
@@ -344,6 +347,7 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<block::Capture>(),
         MethodInfo::of::<block::Scrollback>(),
         MethodInfo::of::<block::SendText>(),
+        MethodInfo::of::<block::SetLabel>(),
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
         MethodInfo::of::<devices::DevicesAdd>(),
@@ -359,6 +363,10 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<session::Detach>(),
         MethodInfo::of::<session::SessionClose>(),
         MethodInfo::of::<session::NewWindow>(),
+        MethodInfo::of::<session::SelectWindow>(),
+        MethodInfo::of::<session::FocusBlock>(),
+        MethodInfo::of::<session::SetLabel>(),
+        MethodInfo::of::<session::SetWindowLabel>(),
         MethodInfo::of::<session::NewSplit>(),
         MethodInfo::of::<session::ResizeBlock>(),
         MethodInfo::of::<session::CloseBlock>(),

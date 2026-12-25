@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetWindowLabelParams",
+  "type": "object",
+  "properties": {
+    "label": {
+      "description": "The new label (same rules as a session's). Left out: clear it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "window": {
+      "description": "Target: the window to label.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "window"
+  ]
+}

@@ -22,6 +22,7 @@ for the rules.
 | `block.capture` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.scrollback` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.send` | send input: the `block` param | yes | yes | no | own session | no |
+| `block.set_label` | start or kill sessions | yes | no | no | no | no |
 | `block.subscribe` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.unsubscribe` | read output: a subscribed pane handle | yes | yes | yes | own session | own session |
 | `devices.add` | pair, revoke or rescope devices | yes | no | no | no | no |
@@ -37,10 +38,14 @@ for the rules.
 | `session.close_block` | start or kill sessions | yes | no | no | no | no |
 | `session.create` | start or kill sessions | yes | no | no | no | no |
 | `session.detach` | read output: the attached session | yes | yes | yes | own session | own session |
+| `session.focus_block` | send input: the `block` param | yes | yes | no | own session | no |
 | `session.list` | read output: every session, filtered | yes | yes | yes | own session | own session |
 | `session.new_split` | start or kill sessions | yes | no | no | no | no |
 | `session.new_window` | start or kill sessions | yes | no | no | no | no |
 | `session.resize_block` | start or kill sessions | yes | no | no | no | no |
+| `session.select_window` | send input: the `window` param | yes | yes | no | own session | no |
+| `session.set_label` | start or kill sessions | yes | no | no | no | no |
+| `session.set_window_label` | start or kill sessions | yes | no | no | no | no |
 | input frame | send input: a subscribed pane handle | yes | yes | no | own session | no |
 | ack frame | read output: a subscribed pane handle | yes | yes | yes | own session | own session |
 | viewport frame | send input: the attached session | yes | yes | no | own session | no |

@@ -54,8 +54,10 @@ Push relay and distro packaging live in separate repos.
   the data plane on the socket (`daemon`; one thread owns the model, others
   send it messages; pane output reaches connections without passing
   through it, `daemon::feed` forwards each event subscription to its
-  connection, and `daemon::admin` runs the `devices.*` calls and host key
-  rotation), the QUIC network listener (off unless enabled; its
+  connection, `daemon::layout_events` finds the layout, focus and label
+  events by comparing the model with what was last published, and
+  `daemon::admin` runs the `devices.*` calls and host key rotation), the
+  QUIC network listener (off unless enabled; its
   config, the authorized_devices table it reloads and edits (a revoked or
   rescoped device's connections close before the call returns), the host
   key and its rotation, each
@@ -89,8 +91,9 @@ Push relay and distro packaging live in separate repos.
   clock-injected, on `baud-osc`'s record types.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the first `session.*` methods, the `block.*` methods to attach, capture
-  and type, `events.*` subscriptions, `devices.*` and
+  the `session.*` methods (create, close, split, focus, label), the
+  `block.*` methods to attach, capture, type and label, `events.*`
+  subscriptions, `devices.*` and
   `server.rotate_host_key`, each declaring the access it needs,
   `Method::ACCESS`), the notifications the server sends
   (`client.set_clipboard`, `client.host_key_rotated`, `events.event`,

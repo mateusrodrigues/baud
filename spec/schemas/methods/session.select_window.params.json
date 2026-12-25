@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SelectWindowParams",
+  "type": "object",
+  "properties": {
+    "window": {
+      "description": "Target: the window to make active.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "window"
+  ]
+}

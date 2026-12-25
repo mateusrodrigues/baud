@@ -17,6 +17,7 @@ use baud_osc::resume::{ResumeRecord, ResumeTable};
 use baud_osc::status::{self as osc7501, ProgressReport, StatusReport, StatusTable};
 use baud_proto::ErrorCode;
 use baud_proto::ErrorObject;
+use baud_proto::methods::block as proto_block;
 use baud_proto::methods::events as proto_events;
 use baud_proto::methods::session as proto;
 use baud_vt::OscTerminator;
@@ -27,13 +28,14 @@ use super::admin::{self, AdminCall};
 use super::clipboard::{self, Recipient};
 use super::conn::Cutoff;
 use super::data::Tap;
+use super::layout_events::Published;
 use super::quic::Admin;
 use super::{DaemonConfig, log};
 use crate::events::{Event, EventBus, ExitInfo, Filter, PaneChange, Subscription};
 use crate::model::{
     BlockId, CellRect, ClientId, DEFAULT_WINDOW_SIZE, Direction, Label, LayoutError, MIN_BLOCK,
-    Model, ModelError, Orientation, Removed, ResolveError, Scope, SessionId, Size, SizeCause,
-    SizePolicy, Window,
+    Model, ModelError, ObjectId, Orientation, Removed, ResolveError, Scope, SessionId, Size,
+    SizeCause, SizePolicy, Window, WindowId,
 };
 use crate::network::Reach;
 use crate::pane::{Pane, PaneConfig, PaneEvent, PaneInput, PaneReader};
@@ -130,6 +132,12 @@ pub(super) enum Call {
     NewSplit(proto::NewSplitParams),
     ResizeBlock(proto::ResizeBlockParams),
     CloseBlock(proto::CloseBlockParams),
+    /// Within `reach`, like `Attach`.
+    SelectWindow(proto::SelectWindowParams, Reach),
+    FocusBlock(proto::FocusBlockParams, Reach),
+    SetSessionLabel(proto::SetLabelParams),
+    SetWindowLabel(proto::SetWindowLabelParams),
+    SetBlockLabel(proto_block::SetLabelParams),
     /// Attaches `client` to the session the target names, within `reach`.
     Attach {
         client: ClientId,
@@ -214,6 +222,8 @@ pub(super) struct Core {
     model: Model<LivePane>,
     store: Store,
     bus: EventBus,
+    /// The layouts, focus and labels subscribers were last told of.
+    published: Published,
     /// For pane event sinks.
     tx: Sender<Msg>,
     command: PtyCommand,
@@ -248,10 +258,14 @@ impl Core {
         resume: Option<Engine>,
         admin: Option<Admin>,
     ) -> Self {
+        // Nobody has to be told of what was there at startup.
+        let mut published = Published::default();
+        published.update(&model);
         let mut core = Self {
             model,
             store,
             bus,
+            published,
             tx,
             command: config.command.clone(),
             pane_config: config.pane,
@@ -527,6 +541,51 @@ impl Core {
                 let removed = self.model.close_block(block).map_err(model_error)?;
                 self.closed(session, removed)
             }
+            Call::SelectWindow(p, reach) => {
+                let window = self.resolve_window_within(&p.window, reach)?;
+                self.model.select_window(window).map_err(model_error)?;
+                self.commit(Vec::new());
+                let session = self.model.window(window).expect("resolved").session();
+                json(&proto::SelectWindowResult {
+                    session: session.to_string(),
+                    window: window.to_string(),
+                })
+            }
+            Call::FocusBlock(p, reach) => {
+                let block = self.resolve_within(&p.block, reach)?;
+                self.model.focus(block).map_err(model_error)?;
+                self.commit(Vec::new());
+                let window = self.model.block(block).expect("resolved").window();
+                json(&proto::FocusBlockResult {
+                    session: self.session_of(block).to_string(),
+                    window: window.to_string(),
+                    block: block.to_string(),
+                })
+            }
+            Call::SetSessionLabel(p) => {
+                let session = self
+                    .model
+                    .resolve_session(&p.session)
+                    .map_err(resolve_error)?;
+                self.set_label(session, p.label)?;
+                json(&proto::SetLabelResult {
+                    session: session.to_string(),
+                })
+            }
+            Call::SetWindowLabel(p) => {
+                let window = self.resolve_window_within(&p.window, Reach::All)?;
+                self.set_label(window, p.label)?;
+                json(&proto::SetWindowLabelResult {
+                    window: window.to_string(),
+                })
+            }
+            Call::SetBlockLabel(p) => {
+                let block = self.resolve_block(&p.block)?;
+                self.set_label(block, p.label)?;
+                json(&proto_block::SetLabelResult {
+                    block: block.to_string(),
+                })
+            }
             Call::Attach {
                 client,
                 session,
@@ -682,6 +741,18 @@ impl Core {
         json(&proto::NewSplitResult {
             block: block.to_string(),
         })
+    }
+
+    /// Sets or clears an object's label.
+    fn set_label(
+        &mut self,
+        object: impl Into<ObjectId>,
+        text: Option<String>,
+    ) -> Result<(), ErrorObject> {
+        let label = label(text)?;
+        self.model.set_label(object, label).map_err(model_error)?;
+        self.commit(Vec::new());
+        Ok(())
     }
 
     fn session_list(&self, reach: Reach) -> proto::SessionListResult {
@@ -961,24 +1032,25 @@ impl Core {
 
     fn commit_resized(&mut self) {
         let resized = self.model.take_resized();
-        if resized.is_empty() {
-            return;
+        if !resized.is_empty() {
+            self.commit_with(Vec::new(), &resized);
         }
-        self.record();
-        for e in Event::windows_resized(&self.model, &resized) {
-            self.bus.publish(e);
-        }
-        self.sync_sizes();
     }
 
-    /// After every change: make it durable, publish its events and any
-    /// window resizes, then give every pane its block's size.
+    /// After every change: make it durable, publish its events, any window
+    /// resizes and what they did to layouts, focus and labels, then give
+    /// every pane its block's size.
     fn commit(&mut self, events: Vec<Event>) {
-        self.record();
         let resized = self.model.take_resized();
+        self.commit_with(events, &resized);
+    }
+
+    fn commit_with(&mut self, events: Vec<Event>, resized: &[WindowId]) {
+        self.record();
         for e in events
             .into_iter()
-            .chain(Event::windows_resized(&self.model, &resized))
+            .chain(Event::windows_resized(&self.model, resized))
+            .chain(self.published.update(&self.model))
         {
             self.bus.publish(e);
         }
@@ -1181,6 +1253,29 @@ impl Core {
         }
     }
 
+    /// Resolves a window target for a call that may reach only `reach`:
+    /// for a per-session grant, among its session's windows only, with the
+    /// same refusals as [`resolve_within`](Self::resolve_within).
+    fn resolve_window_within(&self, target: &str, reach: Reach) -> Result<WindowId, ErrorObject> {
+        let session = match reach {
+            Reach::All => {
+                return self
+                    .model
+                    .resolve_window(target, Scope::Server)
+                    .map_err(resolve_error);
+            }
+            Reach::Session(id) => session_id(id),
+        };
+        match self.model.resolve_window(target, Scope::Session(session)) {
+            Ok(w) if self.model.window(w).is_some_and(|w| w.session() == session) => Ok(w),
+            Err(e @ ResolveError::Ambiguous { .. }) => Err(resolve_error(e)),
+            Ok(_) | Err(ResolveError::NotFound(_)) => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!("{target:?} names no window this device's session grant reaches"),
+            )),
+        }
+    }
+
     /// Resolves a session target for a call that may reach only `reach`:
     /// for a per-session grant, among its own session only, and every
     /// failure is the same `permission_denied` (see
@@ -1314,14 +1409,14 @@ fn label_text(l: Option<&Label>) -> Option<String> {
     l.map(|l| l.as_str().to_owned())
 }
 
-fn cell_size(s: Size) -> proto::CellSize {
+pub(super) fn cell_size(s: Size) -> proto::CellSize {
     proto::CellSize {
         cols: s.cols,
         rows: s.rows,
     }
 }
 
-fn cell_area(a: CellRect) -> proto::CellArea {
+pub(super) fn cell_area(a: CellRect) -> proto::CellArea {
     proto::CellArea {
         col: a.col,
         row: a.row,

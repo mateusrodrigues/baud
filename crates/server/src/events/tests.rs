@@ -115,6 +115,7 @@ fn filters_by_object() {
             session: one.session,
         },
         Event::LabelChanged {
+            session: two.session,
             object: two.session.into(),
             label: Some(Label::new("two").unwrap()),
         },
