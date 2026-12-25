@@ -387,7 +387,7 @@ impl Engine {
         }
         // The size first, so attaching doesn't resize the windows twice.
         if let Some(size) = self.viewport {
-            self.out.push(Frame::Viewport { size, user: false });
+            self.send_viewport(size, false);
         }
         // Then events before the list: nothing falls between them.
         self.send::<events::Subscribe>(&events::SubscribeParams::default(), Pending::Events);
@@ -596,6 +596,14 @@ impl Engine {
         let size = size.filter(|s| s.cols > 0 && s.rows > 0);
         self.viewport = Some(size);
         if self.connection.is_connected() {
+            self.send_viewport(size, user);
+        }
+    }
+
+    /// Only a client that may type has a say in the size of a window: the
+    /// server refuses the frame from any other.
+    fn send_viewport(&mut self, size: Option<CellSize>, user: bool) {
+        if !self.read_only() {
             self.out.push(Frame::Viewport { size, user });
         }
     }
@@ -847,6 +855,9 @@ impl Engine {
                     }
                     Err(e) => {
                         self.events.push(Event::AttachFailed(e));
+                        // The server leaves it where it was, which may be
+                        // the session it was attached to before.
+                        self.send::<Detach>(&NoParams {}, Pending::Ignored);
                         self.set_detached();
                     }
                 }
@@ -941,7 +952,7 @@ impl Engine {
                 let updates = self.status.remove_session(&id);
                 self.status_changed(updates);
                 if self.attached.as_ref() == Some(&id) {
-                    self.set_detached();
+                    self.attached_closed();
                 }
             }
             events::Event::BlockRestarted { block, .. } => {
@@ -997,7 +1008,7 @@ impl Engine {
             if let Some(id) = &self.attached
                 && self.sessions.session(id).is_none()
             {
-                self.set_detached();
+                self.attached_closed();
             }
         }
         // Panes without a program have no stream to say what became of
@@ -1056,6 +1067,18 @@ impl Engine {
         let number = self.number();
         self.attaching = Some(number);
         self.send::<Attach>(&AttachParams { session }, Pending::Attach { number });
+    }
+
+    /// The session it was attached to is gone. An attach to another one may
+    /// be on its way, and still counts.
+    fn attached_closed(&mut self) {
+        let closed = self.attached.as_ref().map(SessionId::as_str);
+        if self.attaching.is_none() || self.target.as_deref() == closed {
+            self.set_detached();
+        } else {
+            self.attached = None;
+            self.events.push(Event::Attached(None));
+        }
     }
 
     fn set_detached(&mut self) {
@@ -1133,6 +1156,11 @@ impl Engine {
                 if !r.snapshot && pane.resume != Some(r.offset) {
                     return Err(ProtocolError(
                         "the server resumed a pane from another offset".into(),
+                    ));
+                }
+                if self.handles.contains_key(&stream.handle()) {
+                    return Err(ProtocolError(
+                        "the server gave two panes the same handle".into(),
                     ));
                 }
                 self.handles.insert(stream.handle(), block.clone());
@@ -1216,12 +1244,17 @@ impl Engine {
         if !self.connection.takes_input() {
             return Err(Refused::Offline);
         }
-        // `read-only` and `session:<uuid>:read-only`. The server checks
-        // whatever this says.
-        match &self.hello {
-            Some(h) if h.scope.ends_with("read-only") => Err(Refused::ReadOnly),
-            _ => Ok(()),
+        if self.read_only() {
+            return Err(Refused::ReadOnly);
         }
+        Ok(())
+    }
+
+    /// Whether this device may only watch: `read-only` and
+    /// `session:<uuid>:read-only`. The server checks whatever this says.
+    fn read_only(&self) -> bool {
+        let scope = self.hello.as_ref().map(|h| h.scope.as_str());
+        scope.is_some_and(|s| s.ends_with("read-only"))
     }
 
     /// Tells the shell if the connection's state changed.

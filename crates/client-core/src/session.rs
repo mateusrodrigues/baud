@@ -169,9 +169,9 @@ impl SessionModel {
             | Event::BlockCreated { .. }
             | Event::BlockClosed { .. }
             | Event::BlockMoved { .. } => Change::Stale,
-            // The program that set them is gone.
+            // The program that set them is gone. The next list shows it.
             Event::BlockRestarted { block, .. } => {
-                self.set_extra(block, |e| *e = Extra::default());
+                self.extra.remove(&BlockId::from(block.as_str()));
                 Change::Stale
             }
             Event::TitleChanged { block, title, .. } => {
@@ -314,6 +314,24 @@ mod tests {
         m.replace(list(&["block:1"]), true);
         m.apply(&title("block:1", "vim"));
         m.forget_programs();
+        assert!(m.replace(list(&["block:1"]), true));
+        assert_eq!(title_of(&m, "block:1"), None);
+    }
+
+    #[test]
+    fn a_restarted_block_has_no_old_title() {
+        let mut m = SessionModel::default();
+        m.replace(list(&["block:1"]), true);
+        m.apply(&title("block:1", "vim"));
+        let restarted = Event::BlockRestarted {
+            session: "session:1".into(),
+            window: "window:1".into(),
+            block: "block:1".into(),
+            reason: None,
+            resumed: false,
+        };
+        assert_eq!(m.apply(&restarted), Change::Stale);
+        // Nothing else changed, but this did.
         assert!(m.replace(list(&["block:1"]), true));
         assert_eq!(title_of(&m, "block:1"), None);
     }

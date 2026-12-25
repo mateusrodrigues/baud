@@ -229,7 +229,9 @@ const PASTE_STRIP: &[u8] = &[
 /// `text` as a paste: control characters a program or the kernel's terminal
 /// driver would act on become spaces, then either the paste goes between
 /// brackets or its line breaks become carriage returns, as Enter sends.
+/// A CRLF, as Windows clipboards have, is one line break.
 pub(crate) fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\n");
     let body = text.bytes().map(|b| match b {
         b if PASTE_STRIP.contains(&b) => b' ',
         b'\n' if !bracketed => b'\r',

@@ -161,7 +161,7 @@ fn mouse_reports<T: Terminal>() {
 
 fn paste_and_focus<T: Terminal>() {
     let t = &mut term::<T>();
-    let paste = "ls\nrm\x1b[201~\x03é\tx";
+    let paste = "ls\r\nrm\x1b[201~\x03é\tx";
     assert_eq!(t.encode_paste(paste), "ls\rrm [201~ é\tx".as_bytes());
     assert_eq!(t.encode_focus(true), b"");
     t.feed(b"\x1b[?2004h\x1b[?1004h");

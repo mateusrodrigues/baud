@@ -258,7 +258,8 @@ impl Shell {
             }
             assert!(Instant::now() < deadline, "the screen stays {screen:?}");
             // Any event may be the one that changed it.
-            let _ = self.events.recv_timeout(Duration::from_millis(200));
+            self.seen
+                .extend(self.events.recv_timeout(Duration::from_millis(200)));
         }
     }
 
@@ -470,12 +471,9 @@ fn a_flood_is_acked_to_the_end() {
     // The connection is the same one, and echo still works.
     shell.type_text(&block, "ok\n");
     shell.wait_screen(&block, |s| s.ends_with("the end\nok\nok"));
-    assert!(
-        !shell
-            .events
-            .try_iter()
-            .any(|e| matches!(e, Event::Connection(_)))
-    );
+    shell.seen.extend(shell.events.try_iter());
+    let reconnected = |e: &Event| matches!(e, Event::Connection(_));
+    assert!(!shell.seen.iter().any(reconnected), "{:?}", shell.seen);
 }
 
 #[test]

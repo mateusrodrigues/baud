@@ -492,6 +492,18 @@ fn a_device_that_may_only_watch_does_not_type() {
     assert_eq!(r.typed(), "");
 }
 
+#[test]
+fn a_device_that_may_only_watch_sizes_no_window() {
+    let mut r = Rig::new();
+    let size = Some(CellSize { cols: 80, rows: 24 });
+    r.engine.set_viewport(size, true);
+    assert!(r.engine.should_dial());
+    r.engine.connected(hello("a", "read-only"));
+    r.engine.set_viewport(None, false);
+    let sent = r.sent();
+    assert!(!sent.iter().any(|f| matches!(f, Frame::Viewport { .. })));
+}
+
 fn click() -> MouseEvent {
     MouseEvent {
         action: MouseAction::Press,
@@ -670,6 +682,66 @@ fn the_end_of_the_attached_session_is_told() {
     r.wait(1000);
     r.connect("a");
     assert!(r.calls().iter().all(|c| c.method != "session.attach"));
+}
+
+/// A session closing while an attach to another one is on its way.
+#[test]
+fn an_attach_outlives_the_session_before_it() {
+    let info =
+        |id: &str| json!({"id": id, "label": null, "active_window": "window:1", "windows": []});
+    for by_event in [true, false] {
+        let mut r = Rig::new();
+        r.engine.attach("one");
+        r.connect("a");
+        let calls = r.calls();
+        let call = |m: &str| calls.iter().find(|c| c.method == m).unwrap().clone();
+        r.answer(
+            &call("session.attach"),
+            json!({"session": info("session:1")}),
+        );
+        assert_eq!(r.engine.attached(), Some(&"session:1".into()));
+        r.engine.attach("two");
+        let two = r.call_to("session.attach");
+        r.engine.take_events();
+        if by_event {
+            r.event(json!({"kind": "session_closed", "session": "session:1"}));
+        } else {
+            r.answer(&call("session.list"), json!({"sessions": []}));
+        }
+        assert!(r.engine.take_events().contains(&Event::Attached(None)));
+        r.answer(&two, json!({"session": info("session:2")}));
+        assert_eq!(r.engine.attached(), Some(&"session:2".into()));
+    }
+}
+
+#[test]
+fn a_failed_attach_leaves_no_session_attached() {
+    let mut r = Rig::new();
+    r.engine.attach("one");
+    r.connect("a");
+    let one = r.call_to("session.attach");
+    let session =
+        json!({"id": "session:1", "label": null, "active_window": "window:1", "windows": []});
+    r.answer(&one, json!({"session": session}));
+    r.engine.attach("two");
+    let two = r.call_to("session.attach");
+    r.refuse(&two, ErrorCode::NotFound);
+    assert_eq!(r.engine.attached(), None);
+    // The server would have left it attached to the first.
+    r.call_to("session.detach");
+}
+
+#[test]
+fn two_panes_with_one_handle_end_the_connection() {
+    let mut r = Rig::live("");
+    r.engine.watch(b(2));
+    let sub = r.call_to("block.subscribe");
+    let answer = json!({
+        "jsonrpc": "2.0",
+        "id": sub.id,
+        "result": {"block": "block:2", "pane": 1, "offset": 0, "snapshot": true},
+    });
+    assert!(r.engine.frame(Frame::Control(answer.to_string())).is_err());
 }
 
 #[test]
