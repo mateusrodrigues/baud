@@ -726,7 +726,7 @@ impl Client {
         link: Box<dyn Any + Send>,
     ) -> Result<Self> {
         let (conn, control, replies) = rt.block_on(async {
-            let conn = tokio::time::timeout(SETUP_TIMEOUT, connector.connect(target)?)
+            let conn = tokio::time::timeout(SETUP_TIMEOUT, connector.connect(target))
                 .await
                 .context("the QUIC handshake timed out")??;
             let (mut control, recv) = conn.open_bi().await?;
