@@ -93,7 +93,9 @@
 //! the default command; each gets an [`Event::BlockRestarted`]. Resume
 //! records then go to the resume journal as they change, fsynced before
 //! their event is published, and a record is marked as tried, durably,
-//! before its program starts.
+//! before its program starts. The journal is sealed under a key from the
+//! OS keystore; while the keystore is locked, restored blocks stay not
+//! running, and get their programs once it gives the key.
 //!
 //! [`Event::BlockRestarted`]: crate::events::Event::BlockRestarted
 //!
@@ -445,7 +447,9 @@ impl Daemon {
             wake,
             _signals,
         } = self;
-        // Restored blocks get their programs back before anyone connects.
+        // Restored blocks get their programs back before anyone connects,
+        // unless the journal key isn't here yet: then a thread waits for it.
+        core.watch_resume_key(&tx)?;
         core.restart_restored();
         let conns = Connections {
             stats,
