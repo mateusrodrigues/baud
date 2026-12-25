@@ -1,5 +1,5 @@
 {
-  "description": "OSC 7577 (program resume, rev 0.5) conformance vectors. Format and rules: spec/osc-7577.md.",
+  "description": "OSC 7577 (program resume, rev 0.6) conformance vectors. Format and rules: spec/osc-7577.md.",
   "token": "dummy-token-replace-me",
   "clock": 1795543200,
   "cases": [
@@ -374,6 +374,54 @@
       "steps": [
         { "body": "pid=74877:time={T}:argv=bnZpbQ==:averyveryverylongunknownkey=1", "mac": "sign", "result": "accepted" },
         { "body": "pid=74877:time={T}:argv=bGF6eWdpdA==: color=red", "mac": "sign", "result": "rejected", "reason": "malformed" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B10",
+      "paths": ["unix", "windows"],
+      "note": "Rev 0.6: a bare command name holds no /, no \\ and no drive letter on every platform, so foo\\bar and C:code are rejected on Unix too.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=Zm9vXGJhcg==", "mac": "sign", "result": "rejected", "reason": "bad_program" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=Qzpjb2Rl", "mac": "sign", "result": "rejected", "reason": "bad_program" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=Qzpudmlt", "mac": "sign", "result": "rejected", "reason": "bad_program" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B11",
+      "paths": ["unix"],
+      "note": "Unix paths: absolute means starting with /, so /C:/Users/me/code is a folder and C:\\Users\\me\\code isn't; C:\\Windows\\notepad.exe is not a program.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=L3Vzci9iaW4vbnZpbQ==:cwd=L0M6L1VzZXJzL21lL2NvZGU=", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=QzpcVXNlcnNcbWVcY29kZQ==", "mac": "sign", "result": "rejected", "reason": "relative_cwd" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=QzpcV2luZG93c1xub3RlcGFkLmV4ZQ==", "mac": "sign", "result": "rejected", "reason": "bad_program" }
+      ],
+      "expect": { "records": {} }
+    },
+    {
+      "id": "B12",
+      "paths": ["windows"],
+      "note": "Windows paths (rev 0.6): a drive letter and a separator, or a network share, is absolute; \\code, /code, C:code and /C:/Users/me/code are not, for cwd and argv[0] alike.",
+      "steps": [
+        { "body": "pid=74877:time={T}:argv=QzpcUHJvZ3JhbSBGaWxlc1xOZW92aW1cYmluXG52aW0uZXhl:cwd=QzpcVXNlcnNcbWVcY29kZQ==", "mac": "sign", "result": "accepted", "expect": { "records": { "74877": { "argv": ["C:\\Program Files\\Neovim\\bin\\nvim.exe"], "cwd": "C:\\Users\\me\\code", "cwd_source": "report" } } } },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=QzovVXNlcnMvbWUvY29kZQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=XFxzZXJ2ZXJcc2hhcmVcdG9vbHNcbnZpbS5leGU=:cwd=XFxzZXJ2ZXJcc2hhcmVcY29kZQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=XGNvZGU=", "mac": "sign", "result": "rejected", "reason": "relative_cwd" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=L2NvZGU=", "mac": "sign", "result": "rejected", "reason": "relative_cwd" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=Qzpjb2Rl", "mac": "sign", "result": "rejected", "reason": "relative_cwd" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==:cwd=L0M6L1VzZXJzL21lL2NvZGU=", "mac": "sign", "result": "rejected", "reason": "relative_cwd" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=L3Vzci9iaW4vbnZpbQ==", "mac": "sign", "result": "rejected", "reason": "bad_program" },
+        { "body": "pid=74877:time={T}:argv=bnZpbQ==", "mac": "sign", "result": "accepted" },
+        { "body": "pid=74877:time={T}:argv=XG52aW0=", "mac": "sign", "result": "rejected", "reason": "bad_program" }
       ],
       "expect": { "records": {} }
     }

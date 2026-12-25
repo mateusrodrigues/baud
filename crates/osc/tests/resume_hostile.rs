@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use baud_osc::Terminator;
 use baud_osc::resume::{
-    Action, Applied, MAX_ARGV, MAX_RECORDS, Owner, OwnerCheck, OwnerInfo, ResumeTable, Token,
-    parse_body, parse_osc,
+    Action, Applied, MAX_ARGV, MAX_RECORDS, Owner, OwnerCheck, OwnerInfo, PathStyle, ResumeTable,
+    Token, parse_body, parse_osc, parse_osc_as,
 };
 use proptest::prelude::*;
 
@@ -33,6 +33,11 @@ fn body() -> impl Strategy<Value = Vec<u8>> {
         Just(b"1".to_vec()),
         Just(b"bnZpbQ==".to_vec()),
         Just(b"L3RtcA==".to_vec()),
+        // C:\code, \\server\share\code, foo\bar, C:code
+        Just(b"QzpcY29kZQ==".to_vec()),
+        Just(b"XFxzZXJ2ZXJcc2hhcmVcY29kZQ==".to_vec()),
+        Just(b"Zm9vXGJhcg==".to_vec()),
+        Just(b"Qzpjb2Rl".to_vec()),
         Just(b":".to_vec()),
         Just(b",".to_vec()),
         Just(b"=".to_vec()),
@@ -46,6 +51,10 @@ fn body() -> impl Strategy<Value = Vec<u8>> {
 
 fn terminator() -> impl Strategy<Value = Terminator> {
     prop_oneof![Just(Terminator::Bel), Just(Terminator::St)]
+}
+
+fn path_style() -> impl Strategy<Value = PathStyle> {
+    prop_oneof![Just(PathStyle::Unix), Just(PathStyle::Windows)]
 }
 
 fn valid_owner(pid: i32) -> OwnerCheck {
@@ -74,12 +83,12 @@ proptest! {
     /// Correctly signed bodies reach the strict parse; whatever it accepts
     /// is within bounds.
     #[test]
-    fn signed_bodies_are_bounded(b in body(), t in terminator()) {
+    fn signed_bodies_are_bounded(b in body(), t in terminator(), paths in path_style()) {
         let mut data = b"7577;".to_vec();
         data.extend_from_slice(&b);
         data.extend_from_slice(b":mac=");
         data.extend_from_slice(token().mac_hex(&b).as_bytes());
-        if let Ok(auth) = parse_osc(&data, t, &token(), NOW) {
+        if let Ok(auth) = parse_osc_as(&data, t, &token(), NOW, paths) {
             prop_assert!(auth.time.abs_diff(NOW) <= 60);
             if let Ok(r) = &auth.report {
                 prop_assert_eq!(auth.pid, Some(r.pid));
@@ -87,10 +96,11 @@ proptest! {
                 if let Action::Set { argv, cwd } = &r.action {
                     prop_assert!(!argv.is_empty() && argv.len() <= MAX_ARGV);
                     prop_assert!(!argv[0].is_empty() && !argv[0].starts_with('-'));
+                    prop_assert!(paths.is_program(&argv[0]));
                     for s in argv.iter().chain(cwd) {
                         prop_assert!(!s.chars().any(char::is_control));
                     }
-                    prop_assert!(cwd.as_ref().is_none_or(|c| c.starts_with('/')));
+                    prop_assert!(cwd.as_ref().is_none_or(|c| paths.is_absolute(c)));
                 }
             }
         }
