@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RotateHostKeyResult",
+  "type": "object",
+  "properties": {
+    "fingerprint": {
+      "description": "Its SHA-256 fingerprint, as `ssh-keygen -lf` prints it.",
+      "type": "string"
+    },
+    "key": {
+      "description": "The new host key in OpenSSH form (`ssh-ed25519 <base64>`).",
+      "type": "string"
+    },
+    "notified": {
+      "description": "How many connections were sent `client.host_key_rotated`.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "previous": {
+      "description": "The key it replaced, in OpenSSH form.",
+      "type": "string"
+    },
+    "previous_fingerprint": {
+      "description": "The replaced key's fingerprint.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "key",
+    "fingerprint",
+    "previous",
+    "previous_fingerprint",
+    "notified"
+  ]
+}

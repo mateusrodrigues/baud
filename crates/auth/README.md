@@ -26,6 +26,9 @@ Ed25519.
   and fingerprint, and the secret can't be read back. Signing is
   deterministic for both algorithms (RFC 8032, and RFC 6979 nonces for
   P-256).
+- `Signature`: the 64 bytes, and their base64 (`to_base64`,
+  `ed25519_from_base64`) for signatures sent outside TLS, such as a host
+  key rotation.
 - `PublicKey::verify`: strict Ed25519 (no small-order keys, no
   non-canonical `S`); P-256 ECDSA over SHA-256 with a fixed 64-byte `r || s`
   signature. DER signatures (TLS, keystores) are for their callers to
@@ -73,6 +76,20 @@ ssh-ed25519 AAAAC3Nz... label="Tablet" scope=session:01938f6e-6b8a-7c4e-9d3a-2f1
 `authorized_devices::parse` takes bytes and returns the valid entries and one
 error per rejected line, with its line number. It never panics and never
 skips a line silently; a line with any error grants nothing.
+
+`authorized_devices::edit` changes a file one device at a time, keeping
+every other line byte for byte (comments, CRLF, rejected lines), for the
+server's `devices.*` methods:
+
+- `add` appends an entry's line, and refuses a key the file mentions on
+  any line, valid or rejected.
+- `remove` takes out every line that mentions the key, rejected ones too,
+  so fixing a forgotten broken line later can't trust a revoked key again.
+- `set_scope` rewrites the key's one valid line with a new scope; a key
+  with no valid line, or on several lines, has nothing to rescope.
+
+They are pure (bytes in, bytes out); writing the file is the caller's job.
+Property tests check that each changes only its own key.
 
 ## ~/.ssh/authorized_keys
 

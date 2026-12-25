@@ -100,6 +100,11 @@ Their shapes may change until protocol version 1.
 | `block.send` | [params](schemas/methods/block.send.params.json) | [result](schemas/methods/block.send.result.json) | type text into a block, as if from its keyboard |
 | `events.subscribe` | [params](schemas/methods/events.subscribe.params.json) | [result](schemas/methods/events.subscribe.result.json) | stream the server's events to this connection, optionally for one session or block |
 | `events.unsubscribe` | [params](schemas/methods/events.unsubscribe.params.json) | [result](schemas/methods/events.unsubscribe.result.json) | end an event subscription |
+| `devices.list` | [params](schemas/methods/devices.list.params.json) | [result](schemas/methods/devices.list.result.json) | the devices the server trusts, with their open connections |
+| `devices.add` | [params](schemas/methods/devices.add.params.json) | [result](schemas/methods/devices.add.result.json) | trust a device key with a label and a scope |
+| `devices.revoke` | [params](schemas/methods/devices.revoke.params.json) | [result](schemas/methods/devices.revoke.result.json) | stop trusting a device and close its connections |
+| `devices.set_scope` | [params](schemas/methods/devices.set_scope.params.json) | [result](schemas/methods/devices.set_scope.result.json) | change a device's scope; its connections reconnect with it |
+| `server.rotate_host_key` | [params](schemas/methods/server.rotate_host_key.params.json) | [result](schemas/methods/server.rotate_host_key.result.json) | replace the host key, signed by the old one, and tell connected clients |
 
 `api.list` and `api.describe` back `baud api list` and `baud api describe`.
 `api.describe` returns the same schemas as the files under `schemas/methods/`.
@@ -285,6 +290,54 @@ block (or to every `process_exited`) before it exits.
 - **TODO**: reading a block's whole status table, for a client that
   attaches or lagged.
 
+### Devices and the host key
+
+The `devices.*` methods manage the server's authorized_devices file, the
+devices it trusts over the network; `baud devices` is their CLI. All of
+them, and `server.rotate_host_key`, need scope `full`. Without the network
+listener the server trusts no device and has no host key, so they fail
+with `method_not_found`.
+
+- **Device targets.** `devices.revoke` and `devices.set_scope` take a
+  `device`: a key fingerprint as `ssh-keygen -lf` prints it (`SHA256:`
+  and 43 base64 characters), or a label. A fingerprint wins over a label
+  with the same text, so any device can be named by its fingerprint. Only
+  trusted devices can be named: a key the file refuses (on a rejected
+  line, or on several lines) is already trusted by no one, and is cleaned
+  up by editing the file. Labels may repeat: a label more
+  than one device has is `ambiguous`, and the error's `data`
+  ([schema](schemas/errors/ambiguous_device.data.json)) lists their
+  fingerprints. No match is `not_found`.
+- **Writing the file.** Each change rewrites only the device's own lines:
+  comments and other lines stay as they were. The new file is written next
+  to the old one and renamed over it, so a crash leaves one or the other.
+  Just before the rename the server checks that nobody changed the file
+  since it read it, and starts again from the new file if someone did, so
+  a hand edit made meanwhile is kept.
+- **Adding.** `devices.add` takes a key in OpenSSH form (`<type>
+  <base64>`, Ed25519 or P-256, optionally followed by a comment as in a
+  `.pub` file), a label and a scope, and dates the line today (UTC). A key
+  the file already mentions, on any line, is `invalid_params`. Pairing
+  (`baud pair`) will be the usual way in; this is for a device that can't
+  scan a code, and for recovery.
+- **Revoking.** `devices.revoke` removes the device's line, then closes
+  its open connections with QUIC close code 2 before it answers. The result counts them (`closed`).
+  What a revoked connection sent that the server hadn't handled yet is
+  dropped, so its input can't reach a pane after the revocation.
+- **Rescoping.** `devices.set_scope` rewrites the device's line with the
+  new scope and closes its connections the same way; it reconnects with
+  the new scope. Its current scope changes nothing and closes nothing.
+- **Recovery.** A user whose only `full` device is lost revokes it and adds
+  a new one from a shell on the server, since the local socket has scope
+  `full`.
+- **Host key rotation.** `server.rotate_host_key` makes a new Ed25519 host
+  key, has the old key sign it, saves it in place of the old one, and from
+  then on presents it to new connections; open connections keep theirs.
+  Every frames connection gets a `client.host_key_rotated` notification
+  with the signature ([protocol.md](protocol.md#host-key-rotation)). A
+  client that wasn't connected sees an unknown key next time and must not
+  trust it: it shows the fingerprint change, and the device pairs again.
+
 ## Notifications from the server
 
 The server sends notifications of its own: JSON-RPC notifications (no
@@ -296,12 +349,14 @@ notification it doesn't know.
 | Notification | Params | What it means |
 |---|---|---|
 | `client.set_clipboard` | [params](schemas/notifications/client.set_clipboard.params.json) | a program wrote the clipboard with OSC 52: put `data` (base64) in the named `selections` |
+| `client.host_key_rotated` | [params](schemas/notifications/client.host_key_rotated.params.json) | the server's host key is now `key`; `previous` signed it ([protocol.md](protocol.md#host-key-rotation)) |
 | `events.event` | [params](schemas/notifications/events.event.params.json) | an event for one of the connection's subscriptions ([Events](#events)) |
 | `events.lagged` | [params](schemas/notifications/events.lagged.params.json) | a subscription fell behind and lost `missed` events: read the state again |
 
 `client.set_clipboard` goes to one connection, the person's active client,
 and only on frames connections. [sequences.md](sequences.md#osc-52-clipboard)
 says who that is and why clients must ignore OSC 52 in pane output.
+`client.host_key_rotated` goes to every frames connection, once.
 
 ## Access scopes
 
@@ -359,7 +414,9 @@ A per-session grant reaches its own session and nothing else:
 The scope is fixed for a connection's life. When a device is revoked or its
 scope changes, the server closes its connections with QUIC close code 2
 ([protocol.md](protocol.md)), and the device reconnects with the new scope
-if it still has one; prompt revocation (`baud devices revoke`) is #56.
+if it still has one. Through `devices.revoke` or `devices.set_scope` the
+connections are closed before the call answers; a hand edit of
+authorized_devices is noticed within 250 ms (the server polls the file).
 
 ## Errors
 

@@ -30,7 +30,9 @@
 //!   [`Authority`](crate::network::Authority) and the access its method
 //!   declares (the [scope checker](crate::network::scopes)), answer the
 //!   handshake and introspection calls themselves, and send everything that
-//!   reads or changes the model to the main loop as a typed call. A
+//!   reads or changes the model to the main loop as a typed call, and the
+//!   calls on the network listener too (`devices.*` and the host key
+//!   rotation, see `admin`), since a rotation tells every connection. A
 //!   connection that asked for frames in the handshake also has a writer
 //!   thread, and carries the data plane (see [below](self#the-data-plane)).
 //! - **Pane threads** report what the main loop needs (title changes from
@@ -139,6 +141,7 @@
 //! [`Event::ProcessExited`]: crate::events::Event::ProcessExited
 //! [`Event::CwdChanged`]: crate::events::Event::CwdChanged
 
+mod admin;
 mod clipboard;
 mod conn;
 mod core;
@@ -374,7 +377,16 @@ impl Daemon {
         let network = config.network.as_ref().map(Network::start).transpose()?;
         let bus = EventBus::new();
         let (tx, rx) = mpsc::channel();
-        let core = Core::new(model, store, bus.clone(), tx.clone(), &config, resume);
+        let admin = network.as_ref().map(Network::admin);
+        let core = Core::new(
+            model,
+            store,
+            bus.clone(),
+            tx.clone(),
+            &config,
+            resume,
+            admin,
+        );
         Ok(Self {
             listener,
             core,
@@ -415,9 +427,10 @@ impl Daemon {
     }
 
     /// The server's host key, which clients pin, if the QUIC listener
-    /// runs.
-    pub fn host_key(&self) -> Option<&PublicKey> {
-        self.network.as_ref().map(Network::host_key)
+    /// runs: the one new connections get (`server.rotate_host_key`
+    /// changes it).
+    pub fn host_key(&self) -> Option<PublicKey> {
+        self.network.as_ref().map(|n| n.admin().host_key())
     }
 
     /// What the QUIC listener has done so far, if it runs.
