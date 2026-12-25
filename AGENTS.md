@@ -133,7 +133,9 @@ Push relay and distro packaging live in separate repos.
   control plane: `run`, `wait`, `capture`, `send`, `events`,
   `api list|describe|call`, the `session` verbs, and `devices` and
   `server rotate-key` (`devices`), with `--json` and the exit status
-  contract (see its README). Its tests run
+  contract (see its README), and `attach`, which shows a session's
+  focused block in the current terminal (raw mode, viewport reports, a
+  text view when the sizes differ). Its tests run
   the binary against a daemon started in the test process.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed), for UDP and

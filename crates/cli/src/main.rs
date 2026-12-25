@@ -10,11 +10,14 @@
 //!
 //! The verbs for scripts and agents (`run`, `wait`, `capture`, `send`,
 //! `events`) are in [`verbs`]; `wait`, `events` and `run --wait` follow
-//! the server's events.
+//! the server's events. `attach`, a terminal client for people, is in
+//! [`attach`].
 //!
 //! `baud devices` and `baud server rotate-key` manage the devices the
 //! server trusts and its host key ([`devices`]).
 
+#[cfg(unix)]
+mod attach;
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
@@ -134,6 +137,8 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Manage the server itself: its host key
         #[command(subcommand)]
         Server(ServerCommand),
+        /// Use a session in this terminal, until the detach key (Ctrl-\)
+        Attach(crate::attach::AttachArgs),
     }
 
     #[derive(Subcommand)]
@@ -378,14 +383,18 @@ With --json, a result is one line of JSON on stdout, shaped as
                 ))
             })?,
         };
+        let socket = local::socket_path(&runtime_dir, &server);
+        // `attach` makes its own connection, with frames.
+        if let Command::Attach(args) = cli.command {
+            return crate::attach::run(&socket, json, args).map(Done::from);
+        }
         // Verbs that follow events need a frames connection.
         let framing = match &cli.command {
             Command::Wait { .. } | Command::Events(_) => Framing::Frames,
             Command::Run(args) if args.wait => Framing::Frames,
             _ => Framing::Lines,
         };
-        let (mut client, _hello) =
-            Client::connect(&local::socket_path(&runtime_dir, &server), framing)?;
+        let (mut client, _hello) = Client::connect(&socket, framing)?;
         let out = Output { json };
 
         let stdout = match cli.command {
@@ -400,6 +409,7 @@ With --json, a result is one line of JSON on stdout, shaped as
             Command::Api(_) | Command::Session(_) | Command::Devices(_) | Command::Server(_) => {
                 commands(&mut client, &out, cli.command, api_params)?
             }
+            Command::Attach(_) => unreachable!("handled above"),
         };
         Ok(stdout.into())
     }

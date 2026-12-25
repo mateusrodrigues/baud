@@ -243,7 +243,7 @@ impl Client {
 /// Refuses a server that runs as another user: whoever owns the socket
 /// would see every call, commands and all. The server makes the same check
 /// on its side.
-fn check_peer(stream: &UnixStream, path: &Path) -> Result<(), Failure> {
+pub(crate) fn check_peer(stream: &UnixStream, path: &Path) -> Result<(), Failure> {
     let uid = rustix::process::geteuid().as_raw();
     let peer = peer_uid(stream).map_err(|e| {
         Failure::Unreachable(format!(
