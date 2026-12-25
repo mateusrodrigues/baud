@@ -6,6 +6,12 @@ fn token() -> Token {
     Token::new("dummy-token-replace-me").unwrap()
 }
 
+/// These tests write Unix paths, so they pin the Unix rules and pass on
+/// any host. Shadows `super::parse_body`, which uses the host's rules.
+fn parse_body(body: &[u8], token: &Token, now: u64) -> Result<Authenticated, Ignored> {
+    parse_body_as(body, token, now, PathStyle::Unix)
+}
+
 fn signed(body: &str) -> Vec<u8> {
     format!("{body}:mac={}", token().mac_hex(body.as_bytes())).into_bytes()
 }
@@ -363,9 +369,10 @@ fn paths_follow_rev_0_6() {
         }
     }
     // The host's rules are the default.
+    let body = signed(&format!("pid=7:{t}:argv=Zm9vXGJhcg=="));
     assert_eq!(
-        invalid(&format!("pid=7:{t}:argv=Zm9vXGJhcg==")),
-        Invalid::BadProgram
+        super::parse_body(&body, &token(), NOW).unwrap().report,
+        Err(Invalid::BadProgram)
     );
     // C:\Users\me\code is a folder on Windows only; /C:/Users/me/code on
     // Unix only.

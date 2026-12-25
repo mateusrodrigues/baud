@@ -1,6 +1,7 @@
 //! What counts as an absolute path and as a bare command name in a report
-//! (rev 0.6). Both depend on the platform the server runs on, so they are
-//! checked under a [`PathStyle`].
+//! (rev 0.6). Absolute paths depend on the platform the server runs on, so
+//! they are checked under a [`PathStyle`]; bare command names are the same
+//! on every platform.
 
 /// The path rules a report's `argv[0]` and `cwd` are checked under: the
 /// server's platform's. [`PathStyle::HOST`] is the one the server uses;
