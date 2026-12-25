@@ -76,7 +76,7 @@ impl StreamShaper {
     }
 
     fn rate(&self) -> Option<f64> {
-        (self.link.bw_mbps > 0.0).then(|| self.link.bw_mbps * 1e6 / 8.0)
+        (self.link.bw_mbps > 0.0).then_some(self.link.bw_mbps * 1e6 / 8.0)
     }
 
     /// How many bytes the bottleneck buffer takes at `now`: at least a
