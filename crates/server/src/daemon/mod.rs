@@ -34,14 +34,17 @@
 //!   connection that asked for frames in the handshake also has a writer
 //!   thread, and carries the data plane (see [below](self#the-data-plane)).
 //! - **Pane threads** report what the main loop needs (title changes from
-//!   OSC 0 and 2, OSC 7501 status reports, new prompts from OSC 133 A, and
-//!   the program's exit) through each pane's event sink, which only sends a
+//!   OSC 0 and 2, OSC 7501 status reports, new prompts from OSC 133 A, OSC
+//!   9;4 progress, OSC 7 working directories when
+//!   [`DaemonConfig::cwd_reports`] is on, OSC 52 clipboard writes, and the
+//!   program's exit) through each pane's event sink, which only sends a
 //!   message and so never blocks the pane. OSC 7501 is parsed there, on the
 //!   pane thread, so only valid reports reach the main loop; the support
 //!   query was already answered by the pane and is dropped. OSC 7577 is
 //!   checked there too (MAC, time, strict parse, a lookup of the reported
-//!   pid), so only authenticated reports reach the main loop. Other OSC
-//!   sequences are dropped.
+//!   pid), so only authenticated reports reach the main loop. OSC 7, 52 and
+//!   9;4 are parsed there as well; OSC 52 reads are dropped, never
+//!   answered. Other OSC sequences are dropped.
 //!   Nothing runs inside the VT engine's callbacks but that parse and send.
 //! - **The main loop** handles one message at a time. A model change is
 //!   recorded with [`Store::record`] (durable before anyone hears of it),
@@ -74,6 +77,13 @@
 //! the pane's session) before the table takes it. Each pane's first process
 //! gets a fresh token, unless the server runs as root (see
 //! [`crate::resume`]).
+//!
+//! OSC 9;4 progress drives the root status record until the block's first
+//! OSC 7501 report. OSC 7 reports, when the config turns them on, are
+//! published as [`Event::CwdChanged`] when the folder changes; a report
+//! naming another machine is ignored. An OSC 52 write goes to one
+//! connection only, the person's active client (see `clipboard`), as a
+//! `client.set_clipboard` notification, and never on the bus.
 //!
 //! Blocks restored from a previous run have no pane: they keep their place
 //! in the layout and list as not running. With program resume on
@@ -125,7 +135,9 @@
 //! [`EventBus`]: crate::events::EventBus
 //! [`Event::pane`]: crate::events::Event::pane
 //! [`Event::ProcessExited`]: crate::events::Event::ProcessExited
+//! [`Event::CwdChanged`]: crate::events::Event::CwdChanged
 
+mod clipboard;
 mod conn;
 mod core;
 mod data;
@@ -188,6 +200,11 @@ pub struct DaemonConfig {
     /// daemon is done. Off by default: a process has one set of signal
     /// handlers, so only the program that owns the process should ask.
     pub stop_on_signals: bool,
+    /// Act on OSC 7 working directory reports: publish each change as
+    /// [`Event::CwdChanged`](crate::events::Event::CwdChanged). Off by
+    /// default; a report that names another machine (a shell over SSH) is
+    /// ignored either way.
+    pub cwd_reports: bool,
     /// The QUIC listener, off (`None`) by default. When set, the daemon
     /// doesn't start unless the listener can: its host key, its
     /// authorized_devices file and its UDP socket.
@@ -211,6 +228,7 @@ impl DaemonConfig {
             size_policy: SizePolicy::default(),
             persist: persist::Options::default(),
             stop_on_signals: false,
+            cwd_reports: false,
             network: None,
             resume: None,
         }

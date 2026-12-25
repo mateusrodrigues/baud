@@ -19,8 +19,10 @@
 //! `msg=a b` rejects it as bad base64. For unknown keys the two readings are
 //! the same.
 
+mod progress;
 mod table;
 
+pub use progress::{PROGRESS_OSC_NUMBER, parse_progress};
 pub use table::{MAX_RECORDS, ProgressReport, StatusChange, StatusRecord, StatusTable, roll_up};
 
 use std::fmt;

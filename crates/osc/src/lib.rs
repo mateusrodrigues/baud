@@ -1,6 +1,10 @@
 //! Parsers and state tables for the OSC sequences programs use to talk to
 //! Baud: OSC 7501 (program status, rev 0.4) in [`status`] and OSC 7577
-//! (program resume, rev 0.5) in [`resume`].
+//! (program resume, rev 0.5) in [`resume`]. Also the other sequences the
+//! server acts on: OSC 9;4 progress ([`status::parse_progress`], which
+//! drives the root status record), OSC 7 working directory reports
+//! ([`cwd`]) and OSC 52 clipboard access ([`clipboard`]). OSC 133 A, a new
+//! prompt, needs no parser of its own.
 //!
 //! Everything here is pure: no I/O, no clocks, no threads. The input is
 //! whatever a program printed, so it is treated as hostile. Nothing panics
@@ -18,6 +22,8 @@
 //! in `spec/osc-7501.md`, `spec/osc-7577.md` and `spec/vectors/`.
 
 mod base64;
+pub mod clipboard;
+pub mod cwd;
 pub mod resume;
 pub mod status;
 mod tokenize;

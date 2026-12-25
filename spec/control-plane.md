@@ -135,9 +135,12 @@ block (input, capture, title).
   `sessions`): closing a window's last block closes the window, and a
   session's last window the session.
 - **Restarts.** Sessions, windows, layouts and labels survive a server
-  restart; programs don't. A restored block lists as `"running": false`
-  until resume (#69) brings programs back. Splitting it, or making a new
-  window, starts programs as usual.
+  restart; programs don't. With program resume on (the default), the
+  server starts a program in each restored block before it serves anyone:
+  the program a resume record names, if it passes the trust rules, else
+  the default command (see [osc-7577.md](osc-7577.md#resume-engine)).
+  With resume off, a restored block lists as `"running": false`.
+  Splitting it, or making a new window, starts programs as usual.
 
 - **TODO**: `session.select_window`, focus, labels, moves and swaps.
 - **TODO**: whether a block whose program exited may stay open (like
@@ -172,6 +175,22 @@ take more than 128 KiB of VT text, though never below one line; `start` is
 clamped to the end),
 and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
 become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
+
+## Notifications from the server
+
+The server sends notifications of its own: JSON-RPC notifications (no
+`id`, no response) that clients don't call and `api.list` doesn't list.
+Their params schemas are under
+[schemas/notifications/](schemas/notifications/). A client ignores a
+notification it doesn't know.
+
+| Notification | Params | What it means |
+|---|---|---|
+| `client.set_clipboard` | [params](schemas/notifications/client.set_clipboard.params.json) | a program wrote the clipboard with OSC 52: put `data` (base64) in the named `selections` |
+
+`client.set_clipboard` goes to one connection, the person's active client,
+and only on frames connections. [sequences.md](sequences.md#osc-52-clipboard)
+says who that is and why clients must ignore OSC 52 in pane output.
 
 ## Access scopes
 

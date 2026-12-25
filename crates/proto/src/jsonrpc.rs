@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::ErrorCode;
-use crate::methods::Method;
+use crate::methods::{Method, ServerNotification};
 use crate::strict;
 
 /// The `"jsonrpc": "2.0"` member every message carries. Any other value is
@@ -172,6 +172,25 @@ impl Notification {
     /// Typed params for method `M`; see [`Request::params`].
     pub fn params<M: Method>(&self) -> Result<M::Params, ErrorObject> {
         parse_params::<M>(&self.params)
+    }
+
+    /// The server's notification `N` with typed params.
+    pub fn server<N: ServerNotification>(params: &N::Params) -> Self {
+        Notification {
+            jsonrpc: V2,
+            method: N::NAME.to_owned(),
+            params: params_value(params),
+        }
+    }
+
+    /// Typed params for the server's notification `N`, as strictly as
+    /// [`params`](Self::params) reads a method's.
+    pub fn server_params<N: ServerNotification>(&self) -> Result<N::Params, ErrorObject> {
+        let v = self
+            .params
+            .clone()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        strict::from_value(v).map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))
     }
 }
 

@@ -72,6 +72,9 @@ Options:
                       others; it is re-read when it changes. The host key
                       clients pin is <server state dir>/host_key, created
                       on first use
+  --osc7              Track each block's working directory from the OSC 7
+                      reports shells send, for the event bus. Off by
+                      default; reports naming another machine are ignored
   --resume-rules FILE The trust rules for program resume (default:
                       $XDG_CONFIG_HOME/baud/resume.toml, else
                       ~/.config/baud/resume.toml). Without the file, only
@@ -93,6 +96,8 @@ Options:
         authorized_devices: Option<PathBuf>,
         resume_rules: Option<PathBuf>,
         no_resume: bool,
+        /// Act on OSC 7 working directory reports.
+        osc7: bool,
     }
 
     /// `ADDR` of `--quic-listen`: an IP address, optionally with a port.
@@ -138,6 +143,7 @@ Options:
             authorized_devices: None,
             resume_rules: None,
             no_resume: false,
+            osc7: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -178,6 +184,7 @@ Options:
                 }
                 "--resume-rules" => out.resume_rules = Some(value("--resume-rules")?),
                 "--no-resume" => out.no_resume = true,
+                "--osc7" => out.osc7 = true,
                 other => return Err(format!("unexpected argument {other:?}")),
             }
         }
@@ -243,6 +250,7 @@ Options:
         }
         let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
+        config.cwd_reports = args.osc7;
         if let Some(bind) = args.quic {
             // A terminal server on the network running as root would hand
             // every paired device a root shell.
