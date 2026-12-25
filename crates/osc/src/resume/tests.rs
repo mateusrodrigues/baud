@@ -6,6 +6,12 @@ fn token() -> Token {
     Token::new("dummy-token-replace-me").unwrap()
 }
 
+/// These tests write Unix paths, so they pin the Unix rules and pass on
+/// any host. Shadows `super::parse_body`, which uses the host's rules.
+fn parse_body(body: &[u8], token: &Token, now: u64) -> Result<Authenticated, Ignored> {
+    parse_body_as(body, token, now, PathStyle::Unix)
+}
+
 fn signed(body: &str) -> Vec<u8> {
     format!("{body}:mac={}", token().mac_hex(body.as_bytes())).into_bytes()
 }
@@ -330,4 +336,69 @@ fn replay_times_are_per_owner_and_bounded() {
         }),
         Some(NOW)
     );
+}
+
+fn invalid_as(body: &str, paths: PathStyle) -> Invalid {
+    match parse_body_as(&signed(body), &token(), NOW, paths) {
+        Ok(Authenticated { report: Err(e), .. }) => e,
+        other => panic!("{body:?} should be invalid under {paths:?}: {other:?}"),
+    }
+}
+
+fn report_as(body: &str, paths: PathStyle) -> ResumeReport {
+    match parse_body_as(&signed(body), &token(), NOW, paths) {
+        Ok(Authenticated { report: Ok(r), .. }) => r,
+        other => panic!("{body:?} under {paths:?}: {other:?}"),
+    }
+}
+
+/// Rev 0.6: a bare name holds no `/`, `\\` or drive letter on every
+/// platform, and absolute paths follow the server's platform.
+#[test]
+fn paths_follow_rev_0_6() {
+    let t = "time=1795543200";
+    let both = [PathStyle::Unix, PathStyle::Windows];
+    // foo\bar, C:code
+    for argv0 in ["Zm9vXGJhcg==", "Qzpjb2Rl"] {
+        for paths in both {
+            assert_eq!(
+                invalid_as(&format!("pid=7:{t}:argv={argv0}"), paths),
+                Invalid::BadProgram,
+                "{argv0} {paths:?}"
+            );
+        }
+    }
+    // The host's rules are the default.
+    let body = signed(&format!("pid=7:{t}:argv=Zm9vXGJhcg=="));
+    assert_eq!(
+        super::parse_body(&body, &token(), NOW).unwrap().report,
+        Err(Invalid::BadProgram)
+    );
+    // C:\Users\me\code is a folder on Windows only; /C:/Users/me/code on
+    // Unix only.
+    let win = format!("pid=7:{t}:argv=bnZpbQ==:cwd=QzpcVXNlcnNcbWVcY29kZQ==");
+    let unix = format!("pid=7:{t}:argv=bnZpbQ==:cwd=L0M6L1VzZXJzL21lL2NvZGU=");
+    assert_eq!(invalid_as(&win, PathStyle::Unix), Invalid::RelativeCwd);
+    assert_eq!(invalid_as(&unix, PathStyle::Windows), Invalid::RelativeCwd);
+    let Action::Set { cwd, .. } = report_as(&win, PathStyle::Windows).action else {
+        panic!("not a set");
+    };
+    assert_eq!(cwd.as_deref(), Some(r"C:\Users\me\code"));
+    assert!(matches!(
+        report_as(&unix, PathStyle::Unix).action,
+        Action::Set { .. }
+    ));
+    // A Windows program path, and \\server\share\tools\nvim.exe.
+    for argv0 in [
+        "QzpcV2luZG93c1xub3RlcGFkLmV4ZQ==",
+        "XFxzZXJ2ZXJcc2hhcmVcdG9vbHNcbnZpbS5leGU=",
+    ] {
+        let body = format!("pid=7:{t}:argv={argv0}");
+        assert_eq!(report_as(&body, PathStyle::Windows).pid, 7);
+        assert_eq!(invalid_as(&body, PathStyle::Unix), Invalid::BadProgram);
+    }
+    // /usr/bin/nvim is a Unix path only.
+    let body = format!("pid=7:{t}:argv=L3Vzci9iaW4vbnZpbQ==");
+    assert_eq!(report_as(&body, PathStyle::Unix).pid, 7);
+    assert_eq!(invalid_as(&body, PathStyle::Windows), Invalid::BadProgram);
 }
