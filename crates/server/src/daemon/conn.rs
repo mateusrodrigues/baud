@@ -335,6 +335,8 @@ enum Out<W> {
 /// A block this connection streams, under its pane handle.
 struct Sub {
     block: BlockId,
+    /// The block's session at subscribe time, which input is checked
+    /// against (see [`PaneAccess::session`]).
     session: SessionId,
     /// Whether the client was told that input to this pane is refused;
     /// it is told once, and later input is dropped quietly.

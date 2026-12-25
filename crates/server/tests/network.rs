@@ -601,7 +601,7 @@ async fn every_method_every_scope() {
     );
     net.set_devices(&devices).await;
 
-    for (scope_text, device) in scopes.iter().zip(&keys) {
+    for (i, (scope_text, device)) in scopes.iter().zip(&keys).enumerate() {
         let scope: baud_auth::Scope = scope_text.parse().unwrap();
         let mut c = Client::connect(&connector(device), &net.target())
             .await
@@ -622,6 +622,14 @@ async fn every_method_every_scope() {
                 pane = Some(r["result"]["pane"].as_u64().unwrap() as u32);
             }
         }
+        // The first subscription's stream, which the unsubscribe finished.
+        let mut first = Incoming::new(
+            timeout(TIMEOUT, c.conn.accept_uni())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        while first.frame().await.unwrap().is_some() {}
         // Unsubscribed by now; subscribe again and type.
         let sub: SubscribeResult = serde_json::from_value(
             c.ok("block.subscribe", json!({"block": granted.block}))
@@ -629,15 +637,25 @@ async fn every_method_every_scope() {
         )
         .unwrap();
         let pane = PaneHandle::new(sub.pane).unwrap();
+        let mut stream = Incoming::new(
+            timeout(TIMEOUT, c.conn.accept_uni())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let marker = format!("typed-by-device-{i}");
         c.send_input(&Frame::Input {
             pane,
             offset: 0,
-            data: b"x".to_vec(),
+            data: format!("{marker}\n").into_bytes(),
         })
         .await;
         let may_type = scopes::decide(scope, baud_proto::methods::INPUT_FRAME_ACCESS).is_some();
         if may_type {
-            // Allowed input brings no error; a call after it still works.
+            // Allowed input reaches the program (its echo comes back on
+            // the pane's stream, so the server has handled the frame) and
+            // brings no error.
+            read_until(&mut stream, &mut c, pane, &marker).await;
             c.ok("session.list", json!({})).await;
             assert!(
                 c.frame_errors.is_empty(),

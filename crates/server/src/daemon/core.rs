@@ -75,8 +75,10 @@ pub(super) enum Call {
 /// input to it and read its terminal, without the main loop.
 pub(super) struct PaneAccess {
     pub(super) block: BlockId,
-    /// The block's session when it was looked up. A block never moves to
-    /// another session.
+    /// The block's session when it was looked up. No call moves a block to
+    /// another session yet (the model can: `move_block`, `swap_blocks`); one
+    /// that does must re-check, or end, subscriptions that per-session
+    /// grants hold on it, since input is checked against this.
     pub(super) session: SessionId,
     pub(super) tap: Arc<Tap>,
     pub(super) input: PaneInput,
