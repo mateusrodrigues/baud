@@ -6,8 +6,8 @@ use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use baud_auth::scope::SessionUuid;
@@ -41,16 +41,26 @@ use crate::resume::gates::Reason;
 use crate::resume::{self, Token};
 
 /// What the main loop is sent.
+/// The client the model last saw act (see `Model::latest_active`), shared
+/// with every connection: one that carries input while this names another
+/// client sends [`Msg::Touch`], and stays quiet otherwise, so not every
+/// keystroke goes through the main loop. The main loop writes it after
+/// applying each action, so it never runs ahead of the model; a connection
+/// that reads it just before it changes sends one touch too many, which
+/// does no harm.
+pub(super) type LatestActive = Arc<Mutex<Option<ClientId>>>;
+
 pub(super) enum Msg {
     /// A control plane call that reads or changes the model.
     Call {
         call: Call,
         reply: SyncSender<CallResult>,
     },
-    /// A connection finished its handshake: register it as a client.
+    /// A connection finished its handshake: register it as a client. The
+    /// reply carries the client's ID and the server's [`LatestActive`].
     Connect {
         label: Option<Label>,
-        reply: SyncSender<ClientId>,
+        reply: SyncSender<(ClientId, LatestActive)>,
     },
     /// A connection that switched to frames, and may be handed clipboard
     /// writes. Comes after the client's `Connect`, from the same thread.
@@ -66,9 +76,9 @@ pub(super) enum Msg {
         size: Option<Size>,
         cause: SizeCause,
     },
-    /// A connection carried the person's input, the first since another
-    /// connection did (see `conn::ActivityEpoch`): it is now the most
-    /// recently active client, for the size policy.
+    /// A connection carried the person's input while [`LatestActive`]
+    /// named another client: it is now the most recently active client, for
+    /// the size policy.
     Touch(ClientId),
     /// A connection asks for a running block's pane, to stream it or read
     /// its terminal. The target is resolved within `reach` (see
@@ -204,6 +214,8 @@ pub(super) struct Core {
     cwd_host: Option<Arc<str>>,
     /// Frames connections that may be handed clipboard writes (OSC 52).
     recipients: HashMap<ClientId, Recipient>,
+    /// The model's latest active client, for connections to read.
+    latest: LatestActive,
 }
 
 impl Core {
@@ -228,6 +240,7 @@ impl Core {
             resume,
             cwd_host: config.cwd_reports.then(|| Arc::from(host_name())),
             recipients: HashMap::new(),
+            latest: LatestActive::default(),
         };
         // A fixed policy may resize restored windows; save that.
         core.model.set_default_size_policy(config.size_policy);
@@ -244,7 +257,7 @@ impl Core {
             Msg::Connect { label, reply } => {
                 let client = self.model.connect_client(label);
                 self.commit(vec![Event::ClientConnected { client }]);
-                let _ = reply.send(client);
+                let _ = reply.send((client, Arc::clone(&self.latest)));
             }
             Msg::Frames { client, recipient } => {
                 self.recipients.insert(client, recipient);
@@ -256,11 +269,13 @@ impl Core {
                 cause,
             } => {
                 if self.model.set_client_size(client, size, cause).is_ok() {
+                    self.publish_latest();
                     self.commit_resized();
                 }
             }
             Msg::Touch(client) => {
                 if self.model.touch_client(client).is_ok() {
+                    self.publish_latest();
                     self.commit_resized();
                 }
             }
@@ -481,6 +496,7 @@ impl Core {
         };
         let old = self.model.client(client).and_then(|c| c.attached());
         self.model.attach(client, session).map_err(model_error)?;
+        self.publish_latest();
         let mut events = Vec::new();
         if old != Some(session) {
             if let Some(old) = old {
@@ -864,6 +880,12 @@ impl Core {
     /// viewport or activity): like [`commit`](Self::commit) if some window
     /// did resize, else nothing, so activity that changes nothing costs no
     /// write.
+    /// Updates [`LatestActive`] after the model's latest active client may
+    /// have changed. Only this thread writes it, in the model's order.
+    fn publish_latest(&self) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = self.model.latest_active();
+    }
+
     fn commit_resized(&mut self) {
         let resized = self.model.take_resized();
         if resized.is_empty() {

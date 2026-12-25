@@ -117,6 +117,14 @@ fn resized_and_viewport_payloads() {
         user: false,
     };
     assert_eq!(f.to_bytes().unwrap(), raw(code::VIEWPORT, 0, 0, 0, &[0; 5]));
+    // A size with a 0 in it isn't one to send (0x0 would read as none).
+    for (cols, rows) in [(0, 0), (0, 24), (80, 0)] {
+        let f = Frame::Viewport {
+            size: Some(CellSize { cols, rows }),
+            user: false,
+        };
+        assert_eq!(f.to_bytes(), Err(FrameError::Size), "{cols}x{rows}");
+    }
 }
 
 #[test]

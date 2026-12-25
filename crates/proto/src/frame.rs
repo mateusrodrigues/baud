@@ -375,6 +375,13 @@ impl Frame {
             })?,
         };
         header.check()?;
+        // 0x0 on the wire means no viewport, so a size of 0x0 can't be
+        // sent as one.
+        if let Frame::Viewport { size: Some(s), .. } = self
+            && (s.cols == 0 || s.rows == 0)
+        {
+            return Err(FrameError::Size);
+        }
         check_payload(ty, &payload)?;
         out.reserve(HEADER_LEN + payload.len());
         out.extend_from_slice(&header.to_bytes());

@@ -483,7 +483,13 @@ none (minimized, or in the background). It sends one when it attaches
 frame's cause says whether the person caused the change (dragging a
 desktop window, a "take over size" action) or the system did (rotation,
 an on-screen keyboard coming up, a window getting focus). A viewport
-reported before attaching takes effect on attach.
+the server has received before the attach call takes effect on attach.
+On one stream (the local socket) a viewport frame sent before the call
+always arrives first. Over QUIC it travels on the input stream and the
+call on the control stream, so it may arrive after the call, and
+`session.attach` can still return the old sizes; the windows then resize
+when it lands. Either way a client follows sizes from its panes' resized
+frames (and `window_resized` events), not from the attach result alone.
 
 A viewport frame needs a scope that may send input
 ([control-plane.md](control-plane.md#access-scopes)): through the policy it
