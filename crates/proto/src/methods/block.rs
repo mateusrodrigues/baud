@@ -10,7 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::Method;
+use super::{Access, Method, Target};
 
 // ---- block.subscribe ----
 
@@ -66,6 +66,7 @@ pub struct SubscribeResult {
 
 impl Method for Subscribe {
     const NAME: &'static str = "block.subscribe";
+    const ACCESS: Access = Access::Read(Target::BlockParam);
     const SUMMARY: &'static str =
         "Attach to a block: a snapshot of its terminal, then its output, as data plane frames";
     type Params = SubscribeParams;
@@ -92,6 +93,7 @@ pub struct UnsubscribeResult {}
 
 impl Method for Unsubscribe {
     const NAME: &'static str = "block.unsubscribe";
+    const ACCESS: Access = Access::Read(Target::PaneHandle);
     const SUMMARY: &'static str = "Stop streaming a block's output to this connection";
     type Params = UnsubscribeParams;
     type Result = UnsubscribeResult;
@@ -158,6 +160,7 @@ pub struct ScrollbackResult {
 
 impl Method for Scrollback {
     const NAME: &'static str = "block.scrollback";
+    const ACCESS: Access = Access::Read(Target::BlockParam);
     const SUMMARY: &'static str = "Read lines of a terminal block's scrollback, as VT text";
     type Params = ScrollbackParams;
     type Result = ScrollbackResult;

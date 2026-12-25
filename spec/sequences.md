@@ -86,10 +86,13 @@ A write goes to one client, the person's **active client**, as a
 - The active client is the connection that most recently sent an input
   frame, for any pane, among those that may receive clipboard writes. A
   write that comes before any such connection has sent input goes nowhere.
-- Who may receive them: the local socket and devices with scope `full`.
-  Narrower scopes may not, for now (the scope checker, #55, decides what
-  each scope may do). A per-session grant must never receive what a
-  program in another session copied.
+- Who may receive them: a connection whose scope may read the block's
+  output ([scopes.md](scopes.md), "Read output"), since what a program
+  copies is something it printed. The local socket and `full`, `input`
+  and `read-only` devices may receive writes from any block; a per-session
+  grant only from blocks in its own session, never what a program in
+  another session copied. A connection that can't send input is never
+  active, so in practice it gets nothing.
 - Only frames connections receive it, in a control frame. A connection
   that hasn't sent the last write yet keeps only the newest one, so a
   program that copies in a loop can't grow a slow client's queue.

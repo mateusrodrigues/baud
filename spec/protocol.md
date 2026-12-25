@@ -227,7 +227,8 @@ The server picks the highest version in both its range and the client's:
 
 ```json
 {"jsonrpc": "2.0", "id": 1,
- "result": {"protocol": 0, "server": {"name": "baud-server", "version": "0.1.0"}}}
+ "result": {"protocol": 0, "server": {"name": "baud-server", "version": "0.1.0"},
+            "scope": "full"}}
 ```
 
 If the ranges don't overlap, the server answers with `unsupported_version`
@@ -262,6 +263,12 @@ Rules:
 - The handshake has to be readable before the peers agree on a version, so
   its framing never changes: on single-stream transports it is one line each
   way, whatever comes after it.
+- The result's `scope` is the connection's access scope (`full`, `input`,
+  `read-only`, `session:<uuid>:read-only` or `session:<uuid>:input`; `full`
+  on the local socket), so a client can hide what it can't do, such as
+  typing on a read-only connection. It is informational: the server checks
+  every call and frame against the scope whatever the client shows
+  ([control-plane.md](control-plane.md#access-scopes)).
 - The optional `framing` param (`"lines"`, the default, or `"frames"`) picks
   how the connection is framed after the handshake
   ([data-plane.md](data-plane.md#single-stream-framing)).
@@ -270,8 +277,6 @@ Open:
 
 - **TODO**: capability flags for optional features, or whether `api.list` is
   enough. (#31)
-- **TODO**: whether the result reports the connection's access scope (full,
-  input-only, read-only) so a client can hide what it can't do. (#31)
 - **TODO**: whether the server may support several versions at once, and for
   how long after a bump. (#31)
 - **TODO**: the method name. `server.hello` is a placeholder. (#31)

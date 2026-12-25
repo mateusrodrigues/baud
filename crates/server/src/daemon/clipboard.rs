@@ -8,11 +8,13 @@
 //! connection gets a `client.set_clipboard` notification in a control frame.
 //! Nobody gets it when no such connection has carried input yet.
 //!
-//! Who may receive it: the local socket and devices with scope `full`. A
-//! narrower scope may not, for now (#55 decides what each scope may do;
-//! until then this fails closed like [`Authority::check`]). A `read-only`
-//! device can't type, so it is never active anyway; a per-session grant
-//! must not see what programs in other sessions copied.
+//! Who may receive it: a connection whose scope lets it read the block's
+//! output (what a program copies is something it printed). So the local
+//! socket and `full`, `input` and `read-only` devices may receive writes
+//! from any block, and a per-session grant only from blocks in its own
+//! session: it never sees what programs in other sessions copied. A
+//! connection that can't send input (`read-only`, or a grant with base
+//! scope `read-only`) is never active, so in practice it gets nothing.
 //!
 //! OSC 52 reads are never relayed or answered: no program reads a client's
 //! clipboard. The write's data never goes on the event bus or into a log.
@@ -25,15 +27,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use baud_auth::Scope;
 use baud_osc::clipboard::{self, Selections};
 use baud_proto::Notification;
 use baud_proto::frame::Frame;
 use baud_proto::methods::client::{Selection, SetClipboard, SetClipboardParams};
+use baud_proto::methods::{Access, Target};
 
 use super::data::Outbox;
 use crate::model::{BlockId, ClientId};
-use crate::network::Authority;
+use crate::network::scopes::decide;
+use crate::network::{Authority, Reach};
 
 /// Orders input across connections: each input frame takes the next tick.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
@@ -60,21 +63,26 @@ impl Activity {
 pub(super) struct Recipient {
     pub(super) outbox: Arc<Outbox>,
     pub(super) activity: Activity,
+    /// Whose blocks' writes it may receive: those whose output it may read.
+    pub(super) reach: Reach,
 }
 
 /// Whether a connection with `authority` may receive clipboard writes.
-pub(super) fn may_receive(authority: &Authority) -> bool {
-    match authority {
-        Authority::Local => true,
-        Authority::Device(d) => d.scope == Scope::Full,
-    }
+/// Whose clipboard writes a connection with `authority` may receive: the
+/// sessions whose output it may read, or `None` for none.
+pub(super) fn reach(authority: &Authority) -> Option<Reach> {
+    decide(authority.scope(), Access::Read(Target::BlockParam))
 }
 
-/// The active client: the recipient that carried input last, if any has.
-pub(super) fn active(recipients: &HashMap<ClientId, Recipient>) -> Option<&Recipient> {
+/// The active client for a write from a block whose session `reaches`
+/// accepts: the recipient allowed it that carried input last, if any has.
+pub(super) fn active(
+    recipients: &HashMap<ClientId, Recipient>,
+    reaches: impl Fn(Reach) -> bool,
+) -> Option<&Recipient> {
     recipients
         .values()
-        .filter(|r| r.activity.last() > 0 && !r.outbox.is_closing())
+        .filter(|r| r.activity.last() > 0 && !r.outbox.is_closing() && reaches(r.reach))
         .max_by_key(|r| r.activity.last())
 }
 
@@ -110,11 +118,12 @@ mod tests {
             let r = Recipient {
                 outbox: Outbox::new(),
                 activity: Activity::default(),
+                reach: Reach::All,
             };
             recipients.insert(id, r);
         }
         let pick = |rs: &HashMap<ClientId, Recipient>| {
-            let r = active(rs)?;
+            let r = active(rs, |_| true)?;
             rs.iter()
                 .find(|(_, x)| Arc::ptr_eq(&x.outbox, &r.outbox))
                 .map(|(&id, _)| id)
@@ -132,6 +141,48 @@ mod tests {
         recipients[&c].activity.touch();
         recipients[&c].outbox.drain();
         assert_eq!(pick(&recipients), Some(a));
+    }
+
+    #[test]
+    fn a_session_grant_only_gets_writes_from_its_own_session() {
+        let own = baud_auth::scope::SessionUuid([7; 16]);
+        let (all, grant) = (ClientId::new(), ClientId::new());
+        let mut recipients = HashMap::new();
+        for (id, reach) in [(all, Reach::All), (grant, Reach::Session(own))] {
+            let r = Recipient {
+                outbox: Outbox::new(),
+                activity: Activity::default(),
+                reach,
+            };
+            r.activity.touch();
+            recipients.insert(id, r);
+        }
+        let is = |r: Option<&Recipient>, id: ClientId| {
+            r.is_some_and(|r| Arc::ptr_eq(&r.outbox, &recipients[&id].outbox))
+        };
+        let in_session = |reach| matches!(reach, Reach::All) || reach == Reach::Session(own);
+        // The grant typed last: it gets writes from its own session only.
+        assert!(is(active(&recipients, in_session), grant));
+        assert!(is(active(&recipients, |r| r == Reach::All), all));
+    }
+
+    #[test]
+    fn scopes_that_read_output_may_receive_writes() {
+        use crate::network::Device;
+        use baud_auth::Scope;
+        assert_eq!(reach(&Authority::Local), Some(Reach::All));
+        let signer = baud_auth::SigningKey::generate(baud_auth::KeyAlgorithm::Ed25519).unwrap();
+        let key = signer.public_key().clone();
+        let device = |scope| {
+            Authority::Device(Device {
+                key: key.clone(),
+                label: "phone".into(),
+                scope,
+            })
+        };
+        for scope in [Scope::Full, Scope::Input, Scope::ReadOnly] {
+            assert_eq!(reach(&device(scope)), Some(Reach::All), "{scope}");
+        }
     }
 
     #[test]

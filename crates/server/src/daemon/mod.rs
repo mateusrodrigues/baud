@@ -26,8 +26,9 @@
 //!
 //! - **Connection threads**, one per client (local or QUIC: a QUIC
 //!   connection's streams are bridged to the same code, see `quic`),
-//!   read requests, check them against the connection's
-//!   [`Authority`](crate::network::Authority), answer the
+//!   read requests, check each against the connection's
+//!   [`Authority`](crate::network::Authority) and the access its method
+//!   declares (the [scope checker](crate::network::scopes)), answer the
 //!   handshake and introspection calls themselves, and send everything that
 //!   reads or changes the model to the main loop as a typed call. A
 //!   connection that asked for frames in the handshake also has a writer
