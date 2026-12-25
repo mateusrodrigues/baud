@@ -22,7 +22,7 @@ use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
 use baud_proto::VersionRange;
 use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::SubscribeResult;
-use baud_proto::methods::session::SessionCreateResult;
+use baud_proto::methods::session::{CellSize, SessionCreateResult};
 use baud_proto::methods::{Framing, HelloParams, Software};
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
@@ -595,6 +595,10 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
         "block.subscribe" => json!({"block": block}),
         "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
         "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
+        // The granted session is the only one, so position 1 for every
+        // scope.
+        "session.attach" => json!({"session": "1"}),
+        "session.detach" => json!({}),
         "block.capture" => json!({"block": block}),
         "block.send" => json!({"block": block, "text": ""}),
         "events.subscribe" => json!({}),
@@ -719,6 +723,35 @@ async fn every_method_every_scope() {
             }
             assert_eq!(
                 c.frame_errors[0]["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "{scope_text}"
+            );
+        }
+        // A viewport frame is checked like input: it can resize what the
+        // session's programs see.
+        let errors = c.frame_errors.len();
+        c.send_input(&Frame::Viewport {
+            size: Some(CellSize {
+                cols: 100,
+                rows: 30,
+            }),
+            user: true,
+        })
+        .await;
+        if scopes::decide(scope, baud_proto::methods::VIEWPORT_FRAME_ACCESS).is_some() {
+            c.ok("session.list", json!({})).await;
+            assert_eq!(c.frame_errors.len(), errors, "{scope_text}");
+        } else {
+            let start = Instant::now();
+            while c.frame_errors.len() == errors {
+                assert!(
+                    start.elapsed() < TIMEOUT,
+                    "{scope_text}: viewport not refused"
+                );
+                c.ok("api.list", json!({})).await;
+            }
+            assert_eq!(
+                c.frame_errors[errors]["code"],
                 json!(ErrorCode::PermissionDenied.code()),
                 "{scope_text}"
             );
@@ -901,6 +934,18 @@ async fn session_grant_stays_in_its_session() {
                 "{method}: {e}"
             );
         }
+        // Attaching resolves the session within the grant too.
+        for target in [other.session.as_str(), "other", "nothing"] {
+            let e = c.err("session.attach", json!({"session": target})).await;
+            assert_eq!(
+                e["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "session.attach {target}: {e}"
+            );
+        }
+        let attached = c.ok("session.attach", json!({"session": "1"})).await;
+        assert_eq!(attached["session"]["id"], json!(mine.session));
+        c.ok("session.detach", json!({})).await;
         // Inside the grant, every form of target works: ID, label-free
         // position, suffix.
         let bare = mine.block.strip_prefix("block:").unwrap();
@@ -1712,6 +1757,10 @@ async fn read_output(c: &Client, from: u64, want: &str) -> Incoming {
             Some(Frame::Output { offset, data, .. }) => {
                 assert_eq!(offset, from + output.len() as u64);
                 output.extend_from_slice(&data);
+            }
+            // A resumed stream starts with the pane's size.
+            Some(Frame::Resized { offset, .. }) => {
+                assert_eq!(offset, from + output.len() as u64);
             }
             other => panic!("expected output, got {other:?}"),
         }

@@ -80,7 +80,11 @@ client that shows it. All of a session's windows share that size.
 
 ## What the protocol will need (#10 / #24)
 
-No messages are added here.
+No messages are added here. #195 added them: `session.attach` and
+`session.detach`, the viewport frame, the resized frame, `effective_size`
+in window listings, and `data` on `no_space` and the new `too_large`. See
+`spec/data-plane.md` ("Pane size") and `spec/control-plane.md` ("Sizes
+and attaching"). The list below is what this proposal asked for.
 
 - **Client to server:** a viewport size report (`cols`, `rows`, or null when
   hidden) with a `user_initiated` flag (`SizeCause`), on the high-priority

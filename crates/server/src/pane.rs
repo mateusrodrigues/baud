@@ -435,6 +435,25 @@ impl Pane {
         self.call(move |s| s.resize(size))?
     }
 
+    /// Like [`resize`](Self::resize), and once the resize is done, runs
+    /// `then` on the pane thread with the output offset the new size
+    /// starts at: the output before it was fed to the terminal at the old
+    /// size, and the output from it on is fed at the new one. Like an
+    /// [`OutputSink`], `then` runs between two chunks of output, so a tap
+    /// can mark the resize in its stream. Not run if the resize fails.
+    pub fn resize_then(
+        &self,
+        size: PtySize,
+        then: impl FnOnce(u64) + Send + 'static,
+    ) -> io::Result<()> {
+        check_size(size)?;
+        self.call(move |s| {
+            s.resize(size)?;
+            then(s.fed);
+            Ok(())
+        })?
+    }
+
     /// The terminal's size in cells.
     pub fn size(&self) -> io::Result<Size> {
         self.call(|s| s.terminal.size())

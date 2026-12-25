@@ -5,8 +5,8 @@ access (baud_proto::Method::ACCESS); don't edit by hand. Regenerate with
 BAUD_UPDATE_SCOPES=1 cargo test -p baud-server --test scopes -->
 
 Which calls each access scope may make. The server checks every request
-against the connection's scope before the method runs, and every input
-and ack frame; the client never does. A local socket connection has
+against the connection's scope before the method runs, and every input,
+ack and viewport frame; the client never does. A local socket connection has
 scope `full`. See [control-plane.md](control-plane.md#access-scopes)
 for the rules.
 
@@ -32,12 +32,15 @@ for the rules.
 | `events.unsubscribe` | read output: an event subscription of this connection | yes | yes | yes | own session | own session |
 | `server.hello` | a connection | yes | yes | yes | yes | yes |
 | `server.rotate_host_key` | server API and config | yes | no | no | no | no |
+| `session.attach` | read output: the `session` param | yes | yes | yes | own session | own session |
 | `session.close` | start or kill sessions | yes | no | no | no | no |
 | `session.close_block` | start or kill sessions | yes | no | no | no | no |
 | `session.create` | start or kill sessions | yes | no | no | no | no |
+| `session.detach` | read output: the attached session | yes | yes | yes | own session | own session |
 | `session.list` | read output: every session, filtered | yes | yes | yes | own session | own session |
 | `session.new_split` | start or kill sessions | yes | no | no | no | no |
 | `session.new_window` | start or kill sessions | yes | no | no | no | no |
 | `session.resize_block` | start or kill sessions | yes | no | no | no | no |
 | input frame | send input: a subscribed pane handle | yes | yes | no | own session | no |
 | ack frame | read output: a subscribed pane handle | yes | yes | yes | own session | own session |
+| viewport frame | send input: the attached session | yes | yes | no | own session | no |

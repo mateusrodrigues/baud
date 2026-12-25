@@ -96,10 +96,11 @@ and on loopback unless given an address.
   or size; besides, the server hands each ticket out once for early data.
 - **Streams**: the client opens one bidirectional stream, the control
   stream: the handshake as a line each way, then control frames both ways
-  (or lines, if the client didn't ask for frames). The client sends input
-  and ack frames on a unidirectional stream it opens (one at a time). The
-  server opens a unidirectional stream per subscribed pane, on the pane's
-  first frame, for its snapshot, output and `closed` frames, and finishes
+  (or lines, if the client didn't ask for frames). The client sends input,
+  ack and viewport frames on a unidirectional stream it opens (one at a
+  time). The server opens a unidirectional stream per subscribed pane, on
+  the pane's first frame, for its snapshot, output, `resized` and `closed`
+  frames, and finishes
   it after the `closed` frame or the `block.unsubscribe` response. A server
   allows the client one bidirectional and one unidirectional stream at a
   time.

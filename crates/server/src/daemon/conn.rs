@@ -26,7 +26,14 @@
 //! doesn't list is `method_not_found` and a refused one `permission_denied`,
 //! both before the method's code is reached. What the authority grants (a
 //! [`Reach`]) goes along to whatever resolves targets or lists sessions.
-//! Input and ack frames are checked the same way, per frame.
+//! Input, ack and viewport frames are checked the same way, per frame.
+//!
+//! A frames connection may attach to a session (`session.attach`) and
+//! report its viewport in viewport frames; the main loop's model applies
+//! the session's size policy. Input counts as activity for that policy: a
+//! connection tells the main loop when it carries input while another
+//! client is the latest active one ([`LatestActive`]), not on every
+//! keystroke.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -49,11 +56,11 @@ use std::sync::Mutex;
 
 use super::admin::AdminCall;
 use super::clipboard::{self, Activity, Recipient};
-use super::core::{Call, CallResult, Msg, NewFeed, PaneAccess, not_running};
+use super::core::{Call, CallResult, LatestActive, Msg, NewFeed, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, feed, log};
 use crate::events::Subscription;
-use crate::model::{BlockId, ClientId, Label, SessionId};
+use crate::model::{BlockId, ClientId, Label, SessionId, Size, SizeCause};
 use crate::network::{Authority, Reach};
 use crate::pane::{PaneInput, PaneReader};
 
@@ -193,6 +200,8 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
         feed_after_reply: None,
         retired: None,
         activity: None,
+        latest: None,
+        viewport_refused: false,
     };
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
         let Out::Lines(writer) = std::mem::replace(&mut conn.out, Out::Frames(Arc::clone(&outbox)))
@@ -413,6 +422,12 @@ struct Conn<'a, W> {
     /// When this connection last carried input, if it may be handed
     /// clipboard writes (see [`clipboard`]).
     activity: Option<Activity>,
+    /// Where this connection stands in the size policy's activity order.
+    /// The server's latest active client, from the handshake.
+    latest: Option<LatestActive>,
+    /// Whether the client was told its viewport frames are refused; it is
+    /// told once.
+    viewport_refused: bool,
 }
 
 impl<W: Write> Conn<'_, W> {
@@ -505,10 +520,11 @@ impl<W: Write> Conn<'_, W> {
         if self.tx.send(Msg::Connect { label, reply }).is_err() {
             return (Err(shutting_down()), Step::Close);
         }
-        let Ok(client) = answer.recv() else {
+        let Ok((client, latest)) = answer.recv() else {
             return (Err(shutting_down()), Step::Close);
         };
         self.client = Some(client);
+        self.latest = Some(latest);
         let result = methods::HelloResult {
             protocol,
             server: methods::Software {
@@ -598,6 +614,23 @@ impl<W: Write> Conn<'_, W> {
             }
             proto::CloseBlock::NAME => {
                 self.call(Call::CloseBlock(req.params::<proto::CloseBlock>()?))
+            }
+            proto::Attach::NAME => {
+                let p = req.params::<proto::Attach>()?;
+                self.outbox(proto::Attach::NAME)?;
+                let client = self.client.expect("after the handshake");
+                let result = self.call(Call::Attach {
+                    client,
+                    session: p.session,
+                    reach,
+                })?;
+                Ok(result)
+            }
+            proto::Detach::NAME => {
+                req.params::<proto::Detach>()?;
+                self.outbox(proto::Detach::NAME)?;
+                let client = self.client.expect("after the handshake");
+                self.call(Call::Detach(client))
             }
             other => Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
@@ -924,11 +957,14 @@ impl<W: Write> Conn<'_, W> {
             Frame::Control(text) => self.message(&text),
             Frame::Input { pane, offset, data } => self.input(pane, offset, data),
             Frame::Ack { pane, acked, seq } => self.ack(pane, acked, seq),
-            Frame::Output { .. } | Frame::Snapshot { .. } | Frame::Closed { .. } => self
-                .protocol_error(
-                    ErrorCode::InvalidRequest,
-                    format!("{} frames come from the server", frame.frame_type()),
-                ),
+            Frame::Viewport { size, user } => self.viewport(size, user),
+            Frame::Output { .. }
+            | Frame::Snapshot { .. }
+            | Frame::Closed { .. }
+            | Frame::Resized { .. } => self.protocol_error(
+                ErrorCode::InvalidRequest,
+                format!("{} frames come from the server", frame.frame_type()),
+            ),
         }
     }
 
@@ -980,6 +1016,15 @@ impl<W: Write> Conn<'_, W> {
         if let Some(activity) = &self.activity {
             activity.touch();
         }
+        if let (Some(client), Some(latest)) = (self.client, &self.latest) {
+            let known = *latest.lock().unwrap_or_else(|e| e.into_inner()) == Some(client);
+            if !known {
+                let _ = self.tx.send(Msg::Touch {
+                    client,
+                    cutoff: self.cutoff.clone(),
+                });
+            }
+        }
         match sub.input.write(data) {
             Ok(()) => {}
             // The program isn't reading its input; the spec lets the server
@@ -993,6 +1038,37 @@ impl<W: Write> Conn<'_, W> {
         if let Out::Frames(outbox) = &self.out {
             outbox.typed(pane);
         }
+        Step::Continue
+    }
+
+    /// A viewport frame: the client's viewport for the size policy. Needs a
+    /// scope that may send input; a refused one is dropped, as refused
+    /// input is, and the client told once.
+    fn viewport(&mut self, size: Option<methods::session::CellSize>, user: bool) -> Step {
+        if let Err(e) = self
+            .authority
+            .permit(methods::VIEWPORT_FRAME_ACCESS, "a viewport frame")
+        {
+            if !std::mem::replace(&mut self.viewport_refused, true) {
+                let _ = self.send(&Response::error(None, e));
+            }
+            return Step::Continue;
+        }
+        let Some(client) = self.client else {
+            return Step::Continue;
+        };
+        let cause = if user {
+            SizeCause::User
+        } else {
+            SizeCause::Automatic
+        };
+        let size = size.map(|s| Size::new(s.cols, s.rows));
+        let _ = self.tx.send(Msg::Viewport {
+            client,
+            size,
+            cause,
+            cutoff: self.cutoff.clone(),
+        });
         Step::Continue
     }
 

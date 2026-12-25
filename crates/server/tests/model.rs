@@ -760,6 +760,7 @@ fn latest_active_client_sets_the_size_of_every_window() {
         .unwrap();
     m.attach(phone, n.session).unwrap();
     assert_eq!(window_size(&m, n.window), small);
+    assert_eq!(m.latest_active(), Some(phone));
     // New windows take the session's size.
     let w3 = m.create_window(n.session, None).unwrap().window;
     assert_eq!(window_size(&m, w3), small);
@@ -771,10 +772,12 @@ fn latest_active_client_sets_the_size_of_every_window() {
     m.set_client_size(phone, Some(Size::new(41, 20)), SizeCause::Automatic)
         .unwrap();
     assert_eq!(window_size(&m, w3), big);
+    assert_eq!(m.latest_active(), Some(desk));
     // Resizing the phone's window by hand does.
     m.set_client_size(phone, Some(Size::new(42, 20)), SizeCause::User)
         .unwrap();
     assert_eq!(window_size(&m, w3), Size::new(42, 20));
+    assert_eq!(m.latest_active(), Some(phone));
     m.set_client_size(phone, Some(Size::new(41, 20)), SizeCause::Automatic)
         .unwrap();
     m.touch_client(desk).unwrap();

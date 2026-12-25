@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DetachResult",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The session this connection was attached to, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

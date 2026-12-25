@@ -1,12 +1,13 @@
 # Data plane
 
 Status: **draft**. Frames, acks, attach, the send window, output
-coalescing and snapshot-on-lag are settled for protocol version 0. See
+coalescing, snapshot-on-lag and pane sizes are settled for protocol
+version 0. See
 [protocol.md](protocol.md) for transports and the handshake.
 
-The data plane carries terminal I/O as binary frames: output from server to
-client, keystrokes and resizes from client to server, and the acks that drive
-flow control. It is built so that a client on a slow or lossy link never
+The data plane carries terminal I/O as binary frames: output and pane
+sizes from server to client, keystrokes and viewport sizes from client to
+server, and the acks that drive flow control. It is built so that a client on a slow or lossy link never
 stalls the server, the PTY or any other client, and so that typing and Ctrl-C
 stay responsive while a pane floods output.
 
@@ -38,16 +39,19 @@ Frame types:
 | `0x10` | output | server | handle | pane output offset of the payload's first byte | PTY output, not empty |
 | `0x11` | snapshot | server | handle | pane output offset the snapshot was taken at | a part of the snapshot ([Snapshots](#snapshots)), not empty |
 | `0x12` | closed | server | handle | pane output offset the stream ended at | empty |
+| `0x13` | resized | server | handle | pane output offset the new size starts at | 4 bytes: `cols`, `rows` (u16 each, not 0) |
 | `0x20` | input | client | handle | input offset of the payload's first byte | keystrokes or pasted text, not empty |
-| `0x21` | resize | — | | | reserved (#30) |
+| `0x21` | viewport | client | 0 | 0 | 5 bytes: `cols`, `rows` (u16 each; both 0 for none), then the cause (1 the user, 0 not) |
 | `0x22` | ack | client | handle | the acked frame's `seq` | 1 byte: the acked frame's type code |
 
-A receiver MUST reject a frame that breaks any of these rules: an unknown or
-reserved type, a `flags` bit the type doesn't define, a `pane` of 0 where the table names a handle
-or nonzero where it says 0, a nonzero `seq` on a control frame, a `len` over
+A receiver MUST reject a frame that breaks any of these rules: an unknown
+type, a `flags` bit the type doesn't define, a `pane` of 0 where the table names a handle
+or nonzero where it says 0, a nonzero `seq` where the table says 0, a `len` over
 1 MiB or outside what the type allows, a control payload that isn't UTF-8 or
 holds a newline, an ack whose payload names a type that isn't acked (only
-output and snapshot), or a frame from the wrong side. A stream can't be
+output and snapshot), a resized frame with a 0 in its size, a viewport frame
+with one of `cols` and `rows` 0 but not both or a cause other than 0 or 1, or a
+frame from the wrong side. A stream can't be
 resynchronized after a bad frame, so the receiver closes the connection; a
 server first sends a control frame with a JSON-RPC error response (`null`
 id): `parse_error` for bytes that aren't a valid frame, `invalid_request` for
@@ -56,7 +60,10 @@ input offset out of step, a handle never given out).
 
 Because decoding is strict, every valid frame has exactly one encoding.
 
-- **TODO**: whether resize is a frame or a control plane call. (#30)
+Sizes travel as frames rather than control plane calls: a viewport report
+goes with input, on the high-priority path (its own stream on QUIC), and a
+pane's new size is marked in its output stream at the byte it applies from
+([Pane size](#pane-size)).
 
 ### Panes and offsets
 
@@ -87,7 +94,9 @@ then output frames starting at the result's `offset` ([Attach](#attach));
 none comes before the response. If the client falls behind, a
 [snapshot-on-lag](#snapshot-on-lag) can come at any point after that, even
 before the first output frame: after a resume, in place of the rest of the
-replay. After `block.unsubscribe` answers, none follows. When the block
+replay. Resized frames come between output frames, at the offsets where
+the pane's size changed ([Pane size](#pane-size)); a stream that resumes
+without a snapshot starts with one. After `block.unsubscribe` answers, none follows. When the block
 closes (its program exited, or a client closed it), the server sends the rest
 of its output, then a `closed` frame, and retires the handle.
 
@@ -456,8 +465,79 @@ once a block's program can be restarted) is left to #69.
 
 ## Pane size
 
-Tracked in #30. A pane has one size. By default the most recently active
-client sets it; other clients letterbox or scale. The policy is configurable.
+Tracked in #30 and #195. A pane has one size, so a window has one size in
+cells, shared by every client that shows it; all windows of a session
+share it too. The session's *size policy* picks it from the viewports of
+the clients attached to the session; a client whose viewport is another
+size letterboxes or scales the window.
 
-- **TODO**: what counts as "active", and how a client learns the size it
-  should render at. (#30)
+### Attaching and viewports
+
+A client shows a session by attaching to it (`session.attach`, see
+[control-plane.md](control-plane.md#sizes-and-attaching)), on a
+connection that asked for frames. A connection is attached to one session
+at a time. It reports its *viewport*, the cells it has to show a window
+in, with a viewport frame: `cols` and `rows`, or both 0 while it shows
+none (minimized, or in the background). It sends one when it attaches
+(before or after the call), and again whenever the viewport changes. The
+frame's cause says whether the person caused the change (dragging a
+desktop window, a "take over size" action) or the system did (rotation,
+an on-screen keyboard coming up, a window getting focus). A viewport
+the server has received before the attach call takes effect on attach.
+On one stream (the local socket) a viewport frame sent before the call
+always arrives first. Over QUIC it travels on the input stream and the
+call on the control stream, so it may arrive after the call, and
+`session.attach` can still return the old sizes; the windows then resize
+when it lands. Either way a client follows sizes from its panes' resized
+frames (and `window_resized` events), not from the attach result alone.
+
+A viewport frame needs a scope that may send input
+([control-plane.md](control-plane.md#access-scopes)): through the policy it
+can change the size of the session's programs, which a viewer may not. The
+server drops a refused one, and the first time answers with a
+`permission_denied` error response (`null` id); the connection stays open.
+
+### The policy
+
+- **Latest active** (the default): the attached client that acted most
+  recently sets the size. Acting is attaching, sending input (an input
+  frame for any pane: keys, pastes, mouse), and a viewport change the user
+  caused. A change the system caused is recorded but isn't activity, so a
+  phone's keyboard coming up doesn't take the size from the desktop being
+  typed on. Focus alone isn't activity either.
+- **Smallest**: each dimension's minimum across attached clients'
+  viewports, so every client shows the whole window.
+- **Fixed**: always one size, whoever is attached.
+
+Clients with no viewport don't count. When no attached client has one
+(under latest active or smallest), the windows keep the size they have;
+a new session starts at 80x24 (or the fixed size), and a new window takes
+its session's size. The server's default policy comes from its config; a
+per-session override is saved with the session (no call sets it yet).
+
+### What a client renders at
+
+- **Panes.** A pane's size is in its snapshot's header, and every change
+  after that comes as a resized frame in the pane's stream, at the output
+  offset the new size starts at: output before it was produced for the old
+  size, output from it on for the new one. The client resizes its terminal
+  for the pane between the two, so nothing is drawn at a size it wasn't
+  written for. Resized frames aren't acked and don't wait for the window,
+  but never overtake the pane's earlier output. A client waiting for a
+  snapshot-on-lag gets no resized frames until it: the snapshot's header
+  carries the size. A stream that resumes without a snapshot starts with a
+  resized frame giving the pane's size at the resume offset, then any
+  resizes since.
+- **Windows.** `session.list` and `session.attach` give each window's
+  `size`, its `effective_size` (the size, grown where its layout needs more
+  to give every block 2x1 cells) and each block's cell rect within it.
+  Clients draw these rects rather than round the layout themselves.
+  Window sizes change for every attached client at once; a client that
+  needs to follow them without a pane stream watches the `window_resized`
+  event (#36).
+- **Who sets it.** A client sets the size when the window's size is its
+  viewport. Otherwise it letterboxes a smaller window (draws it at its
+  real size, centered, on the theme background) or scales a larger one
+  (the font down to a readable floor, about 70%, then pans to follow the
+  cursor). A text client in another terminal can't scale: it shows the
+  part that fits, or a frame around the part it has.

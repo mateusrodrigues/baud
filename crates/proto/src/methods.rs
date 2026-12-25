@@ -3,10 +3,11 @@
 //!
 //! So far: the version handshake, the two introspection calls behind
 //! `baud api list` and `baud api describe`, the first object methods in
-//! [`session`] (sessions, windows and blocks), streaming a block's output
-//! over the data plane, reading its screen and typing into it ([`block`]),
-//! event subscriptions ([`events`]), the trusted devices ([`devices`]) and
-//! host key rotation ([`server`]). Their shapes are provisional
+//! [`session`] (sessions, windows and blocks, and attaching to a session
+//! so its windows fit the client), streaming a block's output over the
+//! data plane, reading its screen and typing into it ([`block`]), event
+//! subscriptions ([`events`]), the trusted devices ([`devices`]) and host
+//! key rotation ([`server`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! The server also sends notifications of its own ([`ServerNotification`]):
@@ -130,6 +131,12 @@ pub enum Target {
     /// Every session: the server leaves out of the result whatever the
     /// grant doesn't reach.
     Filtered,
+    /// The session the `session` param names, resolved within the grant's
+    /// session as [`Target::BlockParam`] is.
+    SessionParam,
+    /// The session this connection attached to with `session.attach`,
+    /// which checked it then.
+    Attached,
     /// An event subscription this connection got from `events.subscribe`,
     /// which filtered it by the grant when it was made.
     Subscription,
@@ -139,6 +146,10 @@ pub enum Target {
 pub const INPUT_FRAME_ACCESS: Access = Access::Input(Target::PaneHandle);
 /// What an ack frame needs: it only paces the pane's output.
 pub const ACK_FRAME_ACCESS: Access = Access::Read(Target::PaneHandle);
+/// What a viewport frame needs: under the size policy, the client's
+/// viewport can set the size of the attached session's windows, and so
+/// what its programs see, which a viewer may not change.
+pub const VIEWPORT_FRAME_ACCESS: Access = Access::Input(Target::Attached);
 
 /// The data plane frames a client sends, by the name `spec/scopes.md`
 /// gives them, with what each needs. Output, snapshot and closed frames
@@ -146,6 +157,7 @@ pub const ACK_FRAME_ACCESS: Access = Access::Read(Target::PaneHandle);
 pub const DATA_PLANE: &[(&str, Access)] = &[
     ("input frame", INPUT_FRAME_ACCESS),
     ("ack frame", ACK_FRAME_ACCESS),
+    ("viewport frame", VIEWPORT_FRAME_ACCESS),
 ];
 
 /// Params for a method that takes none. Sent as `{}` or left out.
@@ -343,6 +355,8 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<server::RotateHostKey>(),
         MethodInfo::of::<session::SessionCreate>(),
         MethodInfo::of::<session::SessionList>(),
+        MethodInfo::of::<session::Attach>(),
+        MethodInfo::of::<session::Detach>(),
         MethodInfo::of::<session::SessionClose>(),
         MethodInfo::of::<session::NewWindow>(),
         MethodInfo::of::<session::NewSplit>(),
