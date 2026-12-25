@@ -121,6 +121,12 @@ impl SessionModel {
         changed
     }
 
+    /// The server started again, and its programs with it: what the old
+    /// ones reported no longer holds. The next list shows it.
+    pub fn forget_programs(&mut self) {
+        self.extra.clear();
+    }
+
     fn session_from(&self, s: SessionInfo) -> Session {
         let windows = s.windows.into_iter().map(|w| Window {
             id: w.id.into(),
@@ -300,6 +306,16 @@ mod tests {
         assert_eq!(m.apply(&title("block:2", "vim")), Change::None);
         assert_eq!(m.apply(&title("block:2", "")), Change::Updated);
         assert_eq!(title_of(&m, "block:2"), None);
+    }
+
+    #[test]
+    fn a_restarted_server_has_no_old_titles() {
+        let mut m = SessionModel::default();
+        m.replace(list(&["block:1"]), true);
+        m.apply(&title("block:1", "vim"));
+        m.forget_programs();
+        assert!(m.replace(list(&["block:1"]), true));
+        assert_eq!(title_of(&m, "block:1"), None);
     }
 
     #[test]

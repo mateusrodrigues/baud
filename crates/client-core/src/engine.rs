@@ -375,6 +375,7 @@ impl Engine {
         let restarted = self.hello.as_ref().is_some_and(|old| !same_run(old));
         self.hello = Some(hello);
         if restarted {
+            self.sessions.forget_programs();
             let blocks: Vec<BlockId> = self.panes.keys().cloned().collect();
             for block in blocks {
                 self.discard_held(&block);
