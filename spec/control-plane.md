@@ -173,6 +173,22 @@ clamped to the end),
 and `vt`: the lines as VT bytes in a JSON string. Bytes that aren't UTF-8
 become U+FFFD. See [data-plane.md](data-plane.md#scrollback-on-demand).
 
+## Notifications from the server
+
+The server sends notifications of its own: JSON-RPC notifications (no
+`id`, no response) that clients don't call and `api.list` doesn't list.
+Their params schemas are under
+[schemas/notifications/](schemas/notifications/). A client ignores a
+notification it doesn't know.
+
+| Notification | Params | What it means |
+|---|---|---|
+| `client.set_clipboard` | [params](schemas/notifications/client.set_clipboard.params.json) | a program wrote the clipboard with OSC 52: put `data` (base64) in the named `selections` |
+
+`client.set_clipboard` goes to one connection, the person's active client,
+and only on frames connections. [sequences.md](sequences.md#osc-52-clipboard)
+says who that is and why clients must ignore OSC 52 in pane output.
+
 ## Access scopes
 
 Every connection has an access scope, and the server checks every request

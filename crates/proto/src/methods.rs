@@ -7,6 +7,10 @@
 //! over the data plane ([`block`]). Their shapes are provisional
 //! until protocol version 1; the spec tracks the open questions.
 //!
+//! The server also sends notifications of its own ([`ServerNotification`]):
+//! so far `client.set_clipboard` ([`client`]). They get no response and
+//! aren't in `api.list`, which lists what clients may call.
+//!
 //! Naming: `family.verb`, lowercase, words in snake_case (`session.new_split`).
 //!
 //! Every method declares what it needs from the caller's access scope
@@ -22,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::version::{ProtocolVersion, VersionRange};
 
 pub mod block;
+pub mod client;
 pub mod session;
 
 /// A control plane method.
@@ -34,6 +39,42 @@ pub trait Method {
     const ACCESS: Access;
     type Params: Serialize + DeserializeOwned + JsonSchema;
     type Result: Serialize + DeserializeOwned + JsonSchema;
+}
+
+/// A notification the server sends to a client: no `id` and no response.
+/// Its schema is generated like a method's params, under
+/// `spec/schemas/notifications/`.
+pub trait ServerNotification {
+    /// The wire name, such as `client.set_clipboard`.
+    const NAME: &'static str;
+    /// One line for the spec.
+    const SUMMARY: &'static str;
+    type Params: Serialize + DeserializeOwned + JsonSchema;
+}
+
+/// A server notification's name, summary and params schema.
+#[derive(Clone, Copy)]
+pub struct NotificationInfo {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params_schema: fn() -> Schema,
+}
+
+impl NotificationInfo {
+    pub fn of<N: ServerNotification>() -> Self {
+        NotificationInfo {
+            name: N::NAME,
+            summary: N::SUMMARY,
+            params_schema: || schema_for!(N::Params),
+        }
+    }
+}
+
+/// Every notification the server sends, sorted by name.
+pub fn notifications() -> Vec<NotificationInfo> {
+    let mut v = vec![NotificationInfo::of::<client::SetClipboard>()];
+    v.sort_by_key(|n| n.name);
+    v
 }
 
 /// What a call needs from the caller's access scope: one of the columns of

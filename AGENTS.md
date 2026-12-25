@@ -62,9 +62,12 @@ Push relay and distro packaging live in separate repos.
   code, and before the handshake completes lets 0-RTT data through only as
   far as a resync request), and OSC 7577 in the server (`resume`: each
   PTY's token, none as root, and checking a report's owner; it keeps
-  records and resumes nothing yet). The `baud-server` binary
-  (`src/main.rs`) starts it and stops on SIGTERM or SIGINT (`--quic` turns
-  the listener on). Feature `ghostty` switches it to libghostty-vt.
+  records and resumes nothing yet). It also acts on OSC 133 A, OSC 9;4,
+  OSC 7 (opt-in) and OSC 52, whose writes `daemon::clipboard` relays to
+  the active client (spec in `spec/sequences.md`). The `baud-server`
+  binary (`src/main.rs`) starts it and stops on SIGTERM or SIGINT
+  (`--quic` turns the listener on, `--osc7` the working directory
+  reports). Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
   shell. So far program status (`status`): the view model clients build
   from the server's status events (per-block records, the block, window
@@ -75,7 +78,8 @@ Push relay and distro packaging live in separate repos.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the first `session.*` methods and the `block.*` attach methods, each
-  declaring the access it needs, `Method::ACCESS`), versions,
+  declaring the access it needs, `Method::ACCESS`), the notifications the
+  server sends (`client.set_clipboard`), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
   local socket's path and the per-machine state directory (`local`: the
   `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
@@ -85,10 +89,12 @@ Push relay and distro packaging live in separate repos.
 - `crates/osc` (`baud-osc`): OSC 7501 (program status): the parser and
   the per-block `StatusTable` with roll-up; and OSC 7577 (program resume,
   `resume`): the token, the MAC check, the strict parser and the per-block
-  `ResumeTable` of records. Pure, no I/O, hostile input never panics. The
-  server parses both on each pane thread and publishes the tables' changes
-  as `StatusChanged` and `ResumeChanged` events. Spec and vectors in
-  `spec/osc-7501.md`, `spec/osc-7577.md` and `spec/vectors/`.
+  `ResumeTable` of records. Also the parsers for OSC 9;4 progress
+  (`status::parse_progress`), OSC 7 (`cwd`) and OSC 52 (`clipboard`).
+  Pure, no I/O, hostile input never panics. The server parses them on
+  each pane thread and publishes the tables' changes as `StatusChanged`
+  and `ResumeChanged` events. Spec and vectors in `spec/osc-7501.md`,
+  `spec/osc-7577.md`, `spec/sequences.md` and `spec/vectors/`.
 - `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
   far the key and scope types, the authorized_devices parser
   (`authorized_devices`), the opt-in `~/.ssh/authorized_keys` parser

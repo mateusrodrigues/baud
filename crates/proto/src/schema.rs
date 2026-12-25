@@ -48,5 +48,11 @@ pub fn generate() -> BTreeMap<String, String> {
             (m.result_schema)(),
         );
     }
+    for n in methods::notifications() {
+        put(
+            format!("notifications/{}.params.json", n.name),
+            (n.params_schema)(),
+        );
+    }
     files
 }

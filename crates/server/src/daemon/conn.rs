@@ -43,6 +43,7 @@ use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 use std::sync::Mutex;
 
+use super::clipboard::{self, Activity, Recipient};
 use super::core::{Call, CallResult, Msg, PaneAccess, not_running};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, log};
@@ -157,12 +158,14 @@ pub(super) fn serve_on<'a, R: BufRead, W: Write>(
         next_handle: 1,
         start_after_reply: None,
         retired: None,
+        activity: None,
     };
     if let Step::Frames = serve_lines(&mut conn, &mut reader) {
         let Out::Lines(writer) = std::mem::replace(&mut conn.out, Out::Frames(Arc::clone(&outbox)))
         else {
             unreachable!("lines come before frames")
         };
+        conn.offer_clipboard(&outbox);
         match frames(reader, writer) {
             Ok(io) => serve_frames(&mut conn, io, outbox),
             Err(e) => log(format_args!("cannot switch a connection to frames: {e}")),
@@ -364,6 +367,9 @@ struct Conn<'a, W> {
     start_after_reply: Option<PaneHandle>,
     /// See [`FramesIo::retired`].
     retired: Option<Arc<Mutex<Vec<PaneHandle>>>>,
+    /// When this connection last carried input, if it may be handed
+    /// clipboard writes (see [`clipboard`]).
+    activity: Option<Activity>,
 }
 
 impl<W: Write> Conn<'_, W> {
@@ -526,6 +532,26 @@ impl<W: Write> Conn<'_, W> {
     }
 
     // ---- The data plane ----
+
+    /// Tells the main loop this frames connection may be handed clipboard
+    /// writes, if its authority allows that.
+    fn offer_clipboard(&mut self, outbox: &Arc<Outbox>) {
+        let Some(client) = self.client else {
+            return;
+        };
+        let Some(reach) = clipboard::reach(&self.authority) else {
+            return;
+        };
+        let activity = Activity::default();
+        let recipient = Recipient {
+            outbox: Arc::clone(outbox),
+            activity: activity.clone(),
+            reach,
+        };
+        if self.tx.send(Msg::Frames { client, recipient }).is_ok() {
+            self.activity = Some(activity);
+        }
+    }
 
     fn outbox(&self, method: &str) -> Result<Arc<Outbox>, ErrorObject> {
         match &self.out {
@@ -756,6 +782,9 @@ impl<W: Write> Conn<'_, W> {
             );
         }
         sub.input_offset += data.len() as u64;
+        if let Some(activity) = &self.activity {
+            activity.touch();
+        }
         match sub.input.write(data) {
             Ok(()) => {}
             // The program isn't reading its input; the spec lets the server
