@@ -166,7 +166,6 @@ impl SessionModel {
             | Event::SessionClosed { .. }
             | Event::WindowCreated { .. }
             | Event::WindowClosed { .. }
-            | Event::WindowResized { .. }
             | Event::BlockCreated { .. }
             | Event::BlockClosed { .. }
             | Event::BlockMoved { .. } => Change::Stale,
@@ -206,7 +205,9 @@ impl SessionModel {
                     _ => Change::Stale,
                 }
             }
-            Event::StatusChanged { .. }
+            // The window's layout follows, with its size.
+            Event::WindowResized { .. }
+            | Event::StatusChanged { .. }
             | Event::ResumeChanged { .. }
             | Event::ProcessExited { .. }
             | Event::ClientConnected { .. }

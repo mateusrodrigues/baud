@@ -692,6 +692,26 @@ fn a_focus_change_shows_at_once_and_outlives_an_older_list() {
 }
 
 #[test]
+fn a_resize_asks_for_nothing() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let list = r.call_to("session.list");
+    r.answer(&list, sessions(&[("block:1", true)]));
+    let size = json!({"cols": 100, "rows": 30});
+    r.event(json!({"kind": "window_resized", "session": "session:1",
+                   "window": "window:1", "size": size}));
+    r.event(json!({"kind": "layout_changed", "session": "session:1",
+                   "window": "window:1", "size": size, "effective_size": size,
+                   "blocks": [{"block": "block:1",
+                               "area": {"col": 0, "row": 0, "cols": 100, "rows": 30}}]}));
+    assert!(r.calls().is_empty());
+    let w = &r.engine.sessions().sessions()[0].windows[0];
+    assert_eq!((w.size.cols, w.size.rows), (100, 30));
+    let area = w.blocks[0].area;
+    assert_eq!((area.cols, area.rows), (100, 30));
+}
+
+#[test]
 fn the_end_of_the_attached_session_is_told() {
     let mut r = Rig::new();
     r.engine.attach("work");
