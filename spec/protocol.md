@@ -255,7 +255,8 @@ The server picks the highest version in both its range and the client's:
 ```json
 {"jsonrpc": "2.0", "id": 1,
  "result": {"protocol": 0, "server": {"name": "baud-server", "version": "0.1.0"},
-            "scope": "full"}}
+            "scope": "full",
+            "instance": "7f0c6a52-6a0f-4f0e-9d3c-2f1b8f0f7a11"}}
 ```
 
 If the ranges don't overlap, the server answers with `unsupported_version`
@@ -296,6 +297,12 @@ Rules:
   typing on a read-only connection. It is informational: the server checks
   every call and frame against the scope whatever the client shows
   ([control-plane.md](control-plane.md#access-scopes)).
+- The result's `instance` names this run of the server: an opaque string,
+  made when it starts and never used again. A client that reconnects compares it with
+  the one it had: only if they are equal may it resume panes from the
+  offsets it has, or send input it held back while disconnected
+  ([data-plane.md](data-plane.md#resuming)). It is optional; a missing one
+  counts as different.
 - The optional `framing` param (`"lines"`, the default, or `"frames"`) picks
   how the connection is framed after the handshake
   ([data-plane.md](data-plane.md#single-stream-framing)).

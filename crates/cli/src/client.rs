@@ -8,20 +8,20 @@
 //! CLI subscribes to no pane, so no other frame comes.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use baud_client_core::link::local::{self, ConnectError};
 use baud_proto::frame::{self, Frame, ReadError};
-use baud_proto::methods::{Framing, Hello, HelloParams, HelloResult, Method, Software};
-use baud_proto::version::SUPPORTED;
+use baud_proto::methods::{Framing, HelloResult, Method, Software};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
 use serde_json::Value;
 
 use crate::failure::Failure;
 
 /// The name the CLI gives in the handshake.
-pub const CLIENT_NAME: &str = "baud";
+const CLIENT_NAME: &str = "baud";
 
 pub struct Client {
     reader: BufReader<UnixStream>,
@@ -40,54 +40,19 @@ impl Client {
     /// `unsupported_version` (it shares no protocol version with this
     /// build).
     pub fn connect(path: &Path, framing: Framing) -> Result<(Self, HelloResult), Failure> {
-        let unreachable = |e: io::Error| {
-            Failure::Unreachable(match e.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => format!(
-                    "no server is listening on {} (is baud-server running?)",
-                    path.display()
-                ),
-                _ => format!("cannot connect to {}: {e}", path.display()),
-            })
-        };
-        let stream = UnixStream::connect(path).map_err(unreachable)?;
-        check_peer(&stream, path)?;
-        let mut client = Client {
-            reader: BufReader::new(stream.try_clone().map_err(unreachable)?),
-            writer: stream,
+        let (reader, hello) = connect(path, framing)?;
+        let writer = reader
+            .get_ref()
+            .try_clone()
+            .map_err(|e| Failure::Unreachable(format!("cannot use {}: {e}", path.display())))?;
+        let client = Client {
+            reader,
+            writer,
             next_id: 1,
-            frames: false,
+            // Both sides switch right after the handshake's response line.
+            frames: framing == Framing::Frames,
             notes: VecDeque::new(),
         };
-        let params = HelloParams {
-            protocol: SUPPORTED,
-            client: Software {
-                name: CLIENT_NAME.to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-            },
-            framing,
-        };
-        let hello = match client.call::<Hello>(&params) {
-            Ok(r) => r,
-            // The server is there and works, but can't be used by this
-            // build: restarting it won't help, so this isn't "unreachable".
-            Err(
-                e @ Failure::Rpc(ErrorObject {
-                    code: ErrorCode::UnsupportedVersion,
-                    ..
-                }),
-            ) => return Err(e),
-            // Anything else (a broken connection, a server shutting down
-            // and answering internal_error, a peer that doesn't speak the
-            // handshake) means no usable server.
-            Err(e) => {
-                return Err(Failure::Unreachable(format!(
-                    "{}: handshake failed: {e}",
-                    path.display()
-                )));
-            }
-        };
-        // Both sides switch right after the handshake's response line.
-        client.frames = framing == Framing::Frames;
         Ok((client, hello))
     }
 
@@ -240,41 +205,21 @@ impl Client {
     }
 }
 
-/// Refuses a server that runs as another user: whoever owns the socket
-/// would see every call, commands and all. The server makes the same check
-/// on its side.
-pub(crate) fn check_peer(stream: &UnixStream, path: &Path) -> Result<(), Failure> {
-    let uid = rustix::process::geteuid().as_raw();
-    let peer = peer_uid(stream).map_err(|e| {
-        Failure::Unreachable(format!(
-            "cannot tell who runs the server on {}: {e}",
-            path.display()
-        ))
-    })?;
-    if peer != uid {
-        return Err(Failure::Unreachable(format!(
-            "the server on {} runs as uid {peer}, not as this user (uid {uid}); not talking to it",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    Ok(rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    use std::os::fd::AsRawFd;
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: the descriptor is valid while `stream` is borrowed, and
-    // `uid`/`gid` are valid out-pointers.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(uid)
+/// Connects to the server on the socket at `path` as this CLI, once it is
+/// known to run as this user, and does the handshake.
+pub(crate) fn connect(
+    path: &Path,
+    framing: Framing,
+) -> Result<(BufReader<UnixStream>, HelloResult), Failure> {
+    let me = Software {
+        name: CLIENT_NAME.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    local::connect(path, me, framing, None).map_err(|e| match e {
+        // The server is there and works, but can't be used by this build:
+        // restarting it won't help, so this isn't "unreachable".
+        ConnectError::Unsupported(e) => Failure::Rpc(e),
+        // Anything else means no usable server.
+        e => Failure::Unreachable(e.to_string()),
+    })
 }

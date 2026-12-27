@@ -56,7 +56,9 @@ use std::sync::Mutex;
 
 use super::admin::AdminCall;
 use super::clipboard::{self, Activity, Recipient};
-use super::core::{Call, CallResult, LatestActive, Msg, NewFeed, PaneAccess, not_running};
+use super::core::{
+    Call, CallResult, Connected, LatestActive, Msg, NewFeed, PaneAccess, not_running,
+};
 use super::data::{AttachError, Attached, DataStats, Outbox, Snapshotter, Tap};
 use super::{SERVER_NAME, feed, log};
 use crate::events::Subscription;
@@ -520,7 +522,12 @@ impl<W: Write> Conn<'_, W> {
         if self.tx.send(Msg::Connect { label, reply }).is_err() {
             return (Err(shutting_down()), Step::Close);
         }
-        let Ok((client, latest)) = answer.recv() else {
+        let Ok(Connected {
+            client,
+            latest,
+            instance,
+        }) = answer.recv()
+        else {
             return (Err(shutting_down()), Step::Close);
         };
         self.client = Some(client);
@@ -532,6 +539,7 @@ impl<W: Write> Conn<'_, W> {
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             scope: self.authority.scope().to_string(),
+            instance: Some(instance.to_string()),
         };
         let step = match params.framing {
             Framing::Lines => Step::Continue,

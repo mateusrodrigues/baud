@@ -22,7 +22,7 @@ mod tty;
 mod view;
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -30,18 +30,18 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
-use baud_proto::methods::block::{Subscribe, SubscribeParams, SubscribeResult};
+use baud_client_core::pane::{Applied, PaneStream, Update};
+use baud_proto::frame::{self, Frame};
+use baud_proto::methods::block::{Subscribe, SubscribeParams};
 use baud_proto::methods::client::SetClipboardParams;
 use baud_proto::methods::session::{
     Attach, AttachParams, CellSize, SessionInfo, SessionList, SessionListResult,
 };
-use baud_proto::methods::{Framing, Hello, HelloParams, Method, NoParams, Software};
-use baud_proto::version::SUPPORTED;
+use baud_proto::methods::{Framing, Method, NoParams};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Outcome, Request, Response};
 use serde::Serialize;
 
-use crate::client::{CLIENT_NAME, check_peer};
+use crate::client::connect;
 use crate::failure::Failure;
 
 use view::Event;
@@ -142,8 +142,7 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
         scrollback: None,
         resume: None,
     })?;
-    let pane = PaneHandle::new(sub.pane)
-        .ok_or_else(|| Failure::Failed("the server gave pane handle 0".into()))?;
+    let pane = PaneStream::new(&sub).map_err(|e| Failure::Failed(e.to_string()))?;
 
     let failed = |what: &str, e: io::Error| Failure::Failed(format!("{what}: {e}"));
     let signals = tty::Signals::install(&[
@@ -161,7 +160,6 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
     let shared = Arc::new(Shared {
         link: Mutex::new(Link {
             pane: Some(pane),
-            input: 0,
             block: sub.block.clone(),
         }),
         end: Mutex::new(None),
@@ -187,8 +185,6 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
                 render: render_tx,
                 shared: shared.clone(),
                 session: session_id,
-                pane: Some(pane),
-                snapshot: Vec::new(),
                 waiting: None,
             }
             .run();
@@ -305,14 +301,9 @@ fn input_loop(
             if !keys.is_empty() {
                 let mut link = lock(&shared.link);
                 // Between blocks, keys have nowhere to go.
-                if let Some(pane) = link.pane {
-                    let frame = Frame::Input {
-                        pane,
-                        offset: link.input,
-                        data: keys.to_vec(),
-                    };
-                    link.input += keys.len() as u64;
-                    drop(link);
+                let frames = link.pane.as_mut().map(|p| p.input(keys));
+                drop(link);
+                for frame in frames.into_iter().flatten() {
                     if let Err(f) = send(writer, &frame) {
                         return End::Failed(f);
                     }
@@ -345,11 +336,10 @@ impl Shared {
     }
 }
 
-/// The pane keys go to.
+/// The pane subscribed to, if any: the reader takes its frames, and keys
+/// go to it.
 struct Link {
-    pane: Option<PaneHandle>,
-    /// Input bytes sent to `pane` so far: the next input frame's offset.
-    input: u64,
+    pane: Option<PaneStream>,
     /// The block shown (or shown last).
     block: String,
 }
@@ -360,10 +350,6 @@ struct Reader {
     render: SyncSender<Event>,
     shared: Arc<Shared>,
     session: String,
-    /// The pane subscribed to, if any.
-    pane: Option<PaneHandle>,
-    /// A snapshot's parts so far.
-    snapshot: Vec<u8>,
     /// A call made from this thread, waiting for its response.
     waiting: Option<(i64, Waiting)>,
 }
@@ -395,51 +381,36 @@ impl Reader {
     }
 
     fn frame(&mut self, frame: Frame) -> Result<(), End> {
-        match frame {
-            Frame::Control(text) => return self.message(&text),
-            Frame::Snapshot {
-                pane,
-                offset,
-                more,
-                data,
-            } if Some(pane) == self.pane => {
-                self.snapshot.extend_from_slice(&data);
-                if !more {
-                    let data = std::mem::take(&mut self.snapshot);
-                    let (header, vt) = match SnapshotHeader::parse(&data) {
-                        Ok(h) => h,
-                        Err(e) => return Err(lost(format!("a bad snapshot: {e:?}"))),
-                    };
-                    let size = CellSize {
-                        cols: header.cols,
-                        rows: header.rows,
-                    };
-                    self.render(Event::Snapshot {
-                        size,
-                        vt: vt.to_vec(),
-                    })?;
-                    return self.ack(pane, FrameType::Snapshot, offset);
-                }
+        if let Frame::Control(text) = frame {
+            return self.message(&text);
+        }
+        let applied = {
+            let mut link = lock(&self.shared.link);
+            match &mut link.pane {
+                Some(pane) if frame.pane() == Some(pane.handle()) => pane.apply(frame),
+                // Frames for a pane this client no longer follows.
+                _ => return Ok(()),
             }
-            Frame::Output { pane, offset, data } if Some(pane) == self.pane => {
-                self.render(Event::Output(data))?;
-                return self.ack(pane, FrameType::Output, offset);
+        };
+        let Applied { update, ack } = applied.map_err(|e| lost(e.to_string()))?;
+        match update {
+            None => {}
+            Some(Update::Snapshot { size, vt, .. }) => {
+                self.render(Event::Snapshot { size, vt })?;
             }
-            Frame::Resized { pane, size, .. } if Some(pane) == self.pane => {
-                self.render(Event::Resized(size))?;
-            }
-            Frame::Closed { pane, .. } if Some(pane) == self.pane => {
-                self.pane = None;
-                self.snapshot.clear();
+            Some(Update::Output { data, .. }) => self.render(Event::Output(data))?,
+            Some(Update::Resized(size)) => self.render(Event::Resized(size))?,
+            Some(Update::Closed) => {
                 lock(&self.shared.link).pane = None;
                 self.render(Event::Closed)?;
                 // Follow the session's focused block, if it still has one.
                 return self.request::<SessionList>(&NoParams {}, Waiting::List);
             }
-            // Frames for a pane this client no longer follows.
-            _ => {}
         }
-        Ok(())
+        match ack {
+            Some(ack) => self.ack(&ack),
+            None => Ok(()),
+        }
     }
 
     fn message(&mut self, text: &str) -> Result<(), End> {
@@ -514,14 +485,11 @@ impl Reader {
                 }
             }
             Waiting::Subscribe => match r.into_result::<Subscribe>() {
-                Ok(SubscribeResult { block, pane, .. }) => {
-                    let pane = PaneHandle::new(pane)
-                        .ok_or_else(|| lost("the server gave pane handle 0".into()))?;
-                    self.pane = Some(pane);
+                Ok(sub) => {
+                    let pane = PaneStream::new(&sub).map_err(|e| lost(e.to_string()))?;
                     let mut link = lock(&self.shared.link);
                     link.pane = Some(pane);
-                    link.input = 0;
-                    link.block = block;
+                    link.block = sub.block;
                     Ok(())
                 }
                 // The block closed before we got to it: look again.
@@ -550,8 +518,8 @@ impl Reader {
             .map_err(|_| lost("cannot write to the terminal".into()))
     }
 
-    fn ack(&mut self, pane: PaneHandle, acked: FrameType, seq: u64) -> Result<(), End> {
-        match self.conn.send(&Frame::Ack { pane, acked, seq }) {
+    fn ack(&mut self, ack: &Frame) -> Result<(), End> {
+        match self.conn.send(ack) {
             Ok(()) => Ok(()),
             Err(_) if self.shared.ended() => Ok(()),
             Err(f) => Err(End::Failed(f)),
@@ -643,69 +611,12 @@ struct Conn {
 }
 
 impl Conn {
-    /// Connects, checks who runs the server, and does the handshake asking
-    /// for frames; as [`crate::client::Client::connect`] does for lines.
     fn connect(path: &Path) -> Result<Self, Failure> {
-        let unreachable = |e: io::Error| {
-            Failure::Unreachable(match e.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => format!(
-                    "no server is listening on {} (is baud-server running?)",
-                    path.display()
-                ),
-                _ => format!("cannot connect to {}: {e}", path.display()),
-            })
-        };
-        let stream = UnixStream::connect(path).map_err(unreachable)?;
-        check_peer(&stream, path)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(unreachable)?);
-        let mut writer = stream;
-        // The handshake is one line each way; both sides switch to frames
-        // right after it.
-        let hello = Request {
-            jsonrpc: Default::default(),
-            id: Id::Number(0),
-            method: Hello::NAME.to_owned(),
-            params: Some(
-                serde_json::to_value(HelloParams {
-                    protocol: SUPPORTED,
-                    client: Software {
-                        name: CLIENT_NAME.to_owned(),
-                        version: env!("CARGO_PKG_VERSION").to_owned(),
-                    },
-                    framing: Framing::Frames,
-                })
-                .expect("params serialize to JSON"),
-            ),
-        };
-        let mut line = serde_json::to_string(&hello).expect("a request serializes to JSON");
-        line.push('\n');
-        let handshake =
-            |e: String| Failure::Unreachable(format!("{}: handshake failed: {e}", path.display()));
-        writer
-            .write_all(line.as_bytes())
-            .map_err(|e| handshake(e.to_string()))?;
-        let mut answer = String::new();
-        match reader.read_line(&mut answer) {
-            Ok(0) => return Err(handshake("the server closed the connection".into())),
-            Ok(_) => {}
-            Err(e) => return Err(handshake(e.to_string())),
-        }
-        match Message::parse(&answer) {
-            Ok(Message::Response(Response {
-                outcome: Outcome::Result(_),
-                ..
-            })) => {}
-            Ok(Message::Response(Response {
-                outcome: Outcome::Error(e),
-                ..
-            })) if e.code == ErrorCode::UnsupportedVersion => return Err(Failure::Rpc(e)),
-            Ok(Message::Response(Response {
-                outcome: Outcome::Error(e),
-                ..
-            })) => return Err(handshake(e.message)),
-            Ok(_) => return Err(handshake("an answer that isn't a response".into())),
-            Err((_, e)) => return Err(handshake(e.message)),
-        }
+        let (reader, _) = connect(path, Framing::Frames)?;
+        let writer = reader
+            .get_ref()
+            .try_clone()
+            .map_err(|e| Failure::Unreachable(format!("cannot use {}: {e}", path.display())))?;
         Ok(Self {
             reader,
             writer: Arc::new(Mutex::new(writer)),

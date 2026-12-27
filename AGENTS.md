@@ -81,12 +81,22 @@ Push relay and distro packaging live in separate repos.
   `--resume-key-file` the journal key in a file rather than the keystore).
   Feature `ghostty` switches it to libghostty-vt.
 - `crates/client-core` (`baud-client-core`): client logic shared by every
-  shell. So far program status (`status`): the view model clients build
-  from the server's status events (per-block records, the block, window
-  and session roll-ups behind badges, blocked prompts), the blocked
-  notification policy and rate limiter (`Notifier`), when a pane counts as
-  viewed (`ViewTracker`) and sanitizing program text; pure and
-  clock-injected, on `baud-osc`'s record types.
+  shell. `engine` is a client's whole state for one server, with no I/O and
+  the clock passed in: a `baud-vt` terminal per watched pane, the sessions
+  (`session`), program status, calls, input (encoded for the pane's modes,
+  held while the connection is being made again), and what survives a lost
+  connection. `client` runs it on threads, `connection` decides when to
+  dial and back off, `link` is a connection past its handshake (the local
+  socket in `link::local`, which the CLI connects with too; other
+  transports plug in as a `Dial`), and `pane` is one pane's stream:
+  snapshots, offsets, acks, input frames (`baud attach` runs on it too).
+  `status` is program status: the view model clients build from the
+  server's status events (per-block records, the block, window and session
+  roll-ups behind badges, blocked prompts), the blocked notification policy
+  and rate limiter (`Notifier`), when a pane counts as viewed
+  (`ViewTracker`) and sanitizing program text. Its tests run a client
+  against a daemon started in the test process. Feature `ghostty` switches
+  it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the first `session.*` methods, the `block.*` methods to attach, capture
@@ -144,7 +154,8 @@ Push relay and distro packaging live in separate repos.
   the real server over simulated links. See its README.
 - `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
   libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
-  fallback (default). See its README.
+  fallback (default). It also encodes a client's input (keys, mouse,
+  pastes, focus) for the terminal's modes. See its README.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
@@ -202,18 +213,21 @@ cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
 cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
 cargo test -p baud-server --features ghostty
+cargo clippy -p baud-client-core --features ghostty --all-targets -- -D warnings
+cargo test -p baud-client-core --features ghostty
 ```
 
 CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
-`cargo xtask ci <target>`), `vt-ghostty` (the four ghostty commands above,
-on `crates/vt/**`, `crates/server/**`, `crates/proto/**`, `crates/osc/**`,
-`crates/auth/**` and `crates/transport/**`), `xtask` (clippy and tests for
+`cargo xtask ci <target>`), `vt-ghostty` (the six ghostty commands above,
+on `crates/vt/**`, `crates/server/**`, `crates/client-core/**`,
+`crates/proto/**`, `crates/osc/**`, `crates/auth/**` and
+`crates/transport/**`), `xtask` (clippy and tests for
 xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
 10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
 ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
-four ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
+six ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,

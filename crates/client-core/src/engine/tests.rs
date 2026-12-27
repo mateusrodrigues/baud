@@ -1,0 +1,962 @@
+//! The engine against a scripted server: each test plays the server's side
+//! by hand, so what goes out, and when, is checked frame by frame.
+
+use super::*;
+use baud_proto::frame::{FrameType, SnapshotHeader};
+use baud_proto::methods::Software;
+use baud_vt::KeyAction;
+use proptest::prelude::*;
+use serde_json::json;
+
+struct Rig {
+    engine: Engine,
+    now: Duration,
+}
+
+fn hello(instance: &str, scope: &str) -> HelloResult {
+    HelloResult {
+        protocol: 0,
+        server: Software {
+            name: "baud-server".into(),
+            version: "0".into(),
+        },
+        scope: scope.into(),
+        instance: (!instance.is_empty()).then(|| instance.into()),
+    }
+}
+
+fn key(c: char) -> Input {
+    Input::Key(KeyEvent::text(c.to_string()))
+}
+
+fn b(n: u32) -> BlockId {
+    BlockId::new(format!("block:{n}"))
+}
+
+fn pane(n: u32) -> PaneHandle {
+    PaneHandle::new(n).unwrap()
+}
+
+/// A call the engine made.
+#[derive(Clone, Debug)]
+struct Call {
+    id: Id,
+    method: String,
+    params: Value,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            engine: Engine::new(EngineConfig::default()),
+            now: Duration::ZERO,
+        }
+    }
+
+    /// One that watches block 1, live with `text` on screen, on a server
+    /// run named "a".
+    fn live(text: &str) -> Self {
+        let mut r = Self::new();
+        r.engine.watch(b(1));
+        r.connect("a");
+        let sub = r.call_to("block.subscribe");
+        r.answer_subscribe(&sub, 1, 0, true);
+        r.snapshot(1, 100, text);
+        r.engine.take_frames();
+        r.engine.take_events();
+        r
+    }
+
+    fn wait(&mut self, ms: u64) {
+        self.now += Duration::from_millis(ms);
+        self.engine.advance(self.now);
+    }
+
+    fn connect(&mut self, instance: &str) {
+        if let Some(at) = self.engine.deadline() {
+            self.now = self.now.max(at);
+        }
+        self.wait(0);
+        assert!(self.engine.should_dial(), "it wants to dial");
+        self.engine.connected(hello(instance, "full"));
+    }
+
+    /// Everything sent since the last look.
+    fn sent(&mut self) -> Vec<Frame> {
+        self.engine.take_frames()
+    }
+
+    fn calls(&mut self) -> Vec<Call> {
+        self.sent().iter().filter_map(as_call).collect()
+    }
+
+    /// The one call to `method` among the frames sent.
+    #[track_caller]
+    fn call_to(&mut self, method: &str) -> Call {
+        let calls = self.calls();
+        let mut to = calls.iter().filter(|c| c.method == method);
+        let call = to.next().unwrap_or_else(|| panic!("{method} in {calls:?}"));
+        assert!(to.next().is_none(), "one {method}");
+        call.clone()
+    }
+
+    fn answer(&mut self, call: &Call, result: Value) {
+        self.control(&json!({"jsonrpc": "2.0", "id": call.id, "result": result}));
+    }
+
+    fn refuse(&mut self, call: &Call, code: ErrorCode) {
+        let e = json!({"code": code.code(), "message": "no"});
+        self.control(&json!({"jsonrpc": "2.0", "id": call.id, "error": e}));
+    }
+
+    fn control(&mut self, v: &Value) {
+        self.frame(Frame::Control(v.to_string()));
+    }
+
+    fn event(&mut self, event: Value) {
+        self.control(&json!({
+            "jsonrpc": "2.0",
+            "method": "events.event",
+            "params": {"subscription": 1, "seq": 1, "event": event},
+        }));
+    }
+
+    fn frame(&mut self, f: Frame) {
+        self.engine.frame(f).unwrap();
+    }
+
+    fn answer_subscribe(&mut self, call: &Call, handle: u32, offset: u64, snapshot: bool) {
+        let block = call.params["block"].clone();
+        self.answer(
+            call,
+            json!({"block": block, "pane": handle, "offset": offset, "snapshot": snapshot}),
+        );
+    }
+
+    fn snapshot(&mut self, handle: u32, offset: u64, vt: &str) {
+        self.frame(Frame::Snapshot {
+            pane: pane(handle),
+            offset,
+            more: false,
+            data: snapshot_bytes(vt),
+        });
+    }
+
+    fn output(&mut self, handle: u32, offset: u64, data: &str) {
+        self.frame(Frame::Output {
+            pane: pane(handle),
+            offset,
+            data: data.into(),
+        });
+    }
+
+    fn screen(&mut self, block: &BlockId) -> String {
+        let view = self.engine.pane(block).unwrap();
+        view.terminal.unwrap().snapshot().rows[0].text()
+    }
+
+    fn state(&mut self, block: &BlockId) -> PaneState {
+        self.engine.pane(block).unwrap().state.clone()
+    }
+
+    /// The input sent, joined, after checking its offsets run on.
+    fn typed(&mut self) -> String {
+        let mut bytes = Vec::new();
+        let mut next = None;
+        for f in self.sent() {
+            if let Frame::Input { offset, data, .. } = f {
+                assert!(next.is_none_or(|n| n == offset));
+                next = Some(offset + data.len() as u64);
+                bytes.extend(data);
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+}
+
+fn as_call(f: &Frame) -> Option<Call> {
+    let Frame::Control(text) = f else {
+        return None;
+    };
+    let Ok(Message::Request(r)) = Message::parse(text) else {
+        return None;
+    };
+    Some(Call {
+        id: r.id,
+        method: r.method,
+        params: r.params.unwrap_or_default(),
+    })
+}
+
+fn snapshot_bytes(vt: &str) -> Vec<u8> {
+    let mut data = SnapshotHeader {
+        cols: 80,
+        rows: 24,
+        lines: 0,
+        scrollback: 7,
+    }
+    .to_bytes()
+    .to_vec();
+    data.extend_from_slice(vt.as_bytes());
+    data
+}
+
+fn sessions(blocks: &[(&str, bool)]) -> Value {
+    let size = json!({"cols": 80, "rows": 24});
+    let blocks: Vec<Value> = blocks
+        .iter()
+        .map(|(id, running)| {
+            json!({"id": id, "running": running,
+                   "area": {"col": 0, "row": 0, "cols": 80, "rows": 24}})
+        })
+        .collect();
+    json!({"sessions": [{
+        "id": "session:1", "label": "work", "active_window": "window:1",
+        "windows": [{"id": "window:1", "size": size, "effective_size": size,
+                     "focused": "block:1", "blocks": blocks}],
+    }]})
+}
+
+#[test]
+fn a_connection_starts_with_everything_the_shell_asked_for() {
+    let mut r = Rig::new();
+    let size = CellSize { cols: 90, rows: 30 };
+    r.engine.set_viewport(Some(size), true);
+    r.engine.attach("work");
+    r.engine.watch(b(1));
+    assert_eq!(r.sent(), []);
+    r.connect("a");
+    let sent = r.sent();
+    // Only the person dragging the window counts as activity.
+    assert_eq!(
+        sent[0],
+        Frame::Viewport {
+            size: Some(size),
+            user: false
+        }
+    );
+    let calls: Vec<Call> = sent.iter().filter_map(as_call).collect();
+    let methods: Vec<&str> = calls.iter().map(|c| c.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "events.subscribe",
+            "session.list",
+            "session.attach",
+            "block.subscribe"
+        ]
+    );
+    assert_eq!(calls[3].params, json!({"block": "block:1"}));
+
+    let session = sessions(&[("block:1", true)])["sessions"][0].clone();
+    r.answer(&calls[1], sessions(&[("block:1", true)]));
+    r.answer(&calls[2], json!({"session": session}));
+    let id = SessionId::from("session:1");
+    assert_eq!(r.engine.attached(), Some(&id));
+    let events = r.engine.take_events();
+    assert!(events.contains(&Event::Attached(Some(id))), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Sessions(s) if s.len() == 1))
+    );
+}
+
+#[test]
+fn frames_reach_the_terminal_and_are_acked() {
+    let mut r = Rig::new();
+    r.engine.watch(b(1));
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 3, 100, true);
+    assert_eq!(r.state(&b(1)), PaneState::Opening);
+    r.snapshot(3, 100, "hello");
+    r.output(3, 100, " world");
+    assert_eq!(r.screen(&b(1)), "hello world");
+    let ack = |acked, seq| Frame::Ack {
+        pane: pane(3),
+        acked,
+        seq,
+    };
+    assert_eq!(
+        r.sent(),
+        [ack(FrameType::Snapshot, 100), ack(FrameType::Output, 100)]
+    );
+    assert_eq!(r.engine.pane(&b(1)).unwrap().older_lines, 7);
+
+    // One announcement until the shell looks.
+    r.engine.take_events();
+    r.output(3, 106, "!");
+    r.output(3, 107, "!");
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+    r.engine.pane(&b(1));
+    r.frame(Frame::Resized {
+        pane: pane(3),
+        offset: 108,
+        size: CellSize { cols: 40, rows: 10 },
+    });
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+    let size = r.engine.pane(&b(1)).unwrap().terminal.unwrap().size();
+    assert_eq!(size, Size::new(40, 10));
+
+    r.frame(Frame::Closed {
+        pane: pane(3),
+        offset: 108,
+    });
+    assert_eq!(r.state(&b(1)), PaneState::Closed);
+    assert_eq!(r.screen(&b(1)), "hello world!!");
+    assert_eq!(r.engine.input(&b(1), key('x')), Err(Refused::NoProgram));
+}
+
+#[test]
+fn a_long_snapshot_on_lag_shows_as_catching_up() {
+    let mut r = Rig::live("old");
+    r.wait(1000);
+    let bytes = snapshot_bytes("new");
+    let part = |more, data: &[u8]| Frame::Snapshot {
+        pane: pane(1),
+        offset: 9000,
+        more,
+        data: data.to_vec(),
+    };
+    r.frame(part(true, &bytes[..10]));
+    let since = r.now;
+    assert_eq!(r.state(&b(1)), PaneState::CatchingUp { since });
+    assert_eq!(r.screen(&b(1)), "old");
+    // The program still takes keys.
+    r.engine.input(&b(1), key('x')).unwrap();
+    assert_eq!(r.typed(), "x");
+    r.frame(part(false, &bytes[10..]));
+    assert_eq!(r.state(&b(1)), PaneState::Live);
+    assert_eq!(r.screen(&b(1)), "new");
+}
+
+#[test]
+fn a_lost_connection_resumes_and_sends_what_was_held() {
+    let mut r = Rig::live("$ ");
+    r.output(1, 100, "ab");
+    r.engine.input(&b(1), key('1')).unwrap();
+    assert_eq!(r.typed(), "1");
+    r.engine.disconnected("gone".into());
+    let since = r.now;
+    assert_eq!(r.state(&b(1)), PaneState::CatchingUp { since });
+    assert!(matches!(
+        r.engine.connection(),
+        ConnectionState::Reconnecting { .. }
+    ));
+    for c in ['2', '3'] {
+        r.engine.input(&b(1), key(c)).unwrap();
+    }
+    assert_eq!(r.sent(), []);
+
+    r.wait(1000);
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    assert_eq!(sub.params, json!({"block": "block:1", "resume": 102}));
+    r.answer_subscribe(&sub, 9, 102, false);
+    assert_eq!(r.state(&b(1)), PaneState::Live);
+    // From offset 0 on this connection.
+    assert_eq!(
+        r.sent(),
+        [
+            Frame::Input {
+                pane: pane(9),
+                offset: 0,
+                data: b"2".to_vec()
+            },
+            Frame::Input {
+                pane: pane(9),
+                offset: 1,
+                data: b"3".to_vec()
+            },
+        ]
+    );
+    r.output(9, 102, "cd");
+    assert_eq!(r.screen(&b(1)), "$ abcd");
+}
+
+#[test]
+fn a_client_too_far_behind_types_after_the_snapshot() {
+    let mut r = Rig::live("");
+    r.engine.disconnected("gone".into());
+    r.engine
+        .input(&b(1), Input::Key(KeyEvent::press(Key::ArrowUp, Mods::NONE)))
+        .unwrap();
+    r.wait(1000);
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 1, 90_000, true);
+    assert_eq!(r.typed(), "");
+    // Encoded for the mode the program is in by now.
+    r.snapshot(1, 90_000, "\x1b[?1h");
+    assert_eq!(r.typed(), "\x1bOA");
+}
+
+#[test]
+fn a_restarted_server_gets_neither_offsets_nor_held_input() {
+    // Also a server that doesn't say which run it is.
+    for instance in ["b", ""] {
+        let mut r = Rig::live("$ ");
+        r.engine.disconnected("gone".into());
+        r.engine.input(&b(1), key('y')).unwrap();
+        r.engine.input(&b(1), key('y')).unwrap();
+        r.engine.take_events();
+        r.wait(1000);
+        r.connect(instance);
+        let discarded = Event::InputDiscarded {
+            block: b(1),
+            count: 2,
+        };
+        assert!(r.engine.take_events().contains(&discarded));
+        let sub = r.call_to("block.subscribe");
+        assert_eq!(sub.params, json!({"block": "block:1"}));
+        r.answer_subscribe(&sub, 1, 0, true);
+        r.snapshot(1, 0, "");
+        assert_eq!(r.typed(), "");
+    }
+}
+
+#[test]
+fn input_typed_before_the_first_connection_is_kept() {
+    let mut r = Rig::new();
+    r.engine.watch(b(1));
+    r.engine.input(&b(1), key('l')).unwrap();
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 1, 0, true);
+    r.engine.input(&b(1), key('s')).unwrap();
+    r.snapshot(1, 0, "");
+    assert_eq!(r.typed(), "ls");
+}
+
+#[test]
+fn offline_refuses_input_and_drops_what_was_held() {
+    let mut r = Rig::live("");
+    r.engine.disconnected("gone".into());
+    r.engine.input(&b(1), key('x')).unwrap();
+    r.engine.take_events();
+    r.wait(29_999);
+    assert_eq!(r.engine.take_events(), []);
+    r.wait(1);
+    let events = r.engine.take_events();
+    assert!(
+        matches!(&events[0], Event::Connection(ConnectionState::Offline { reason, .. }) if reason == "gone")
+    );
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert_eq!(events[1], discarded);
+    assert_eq!(r.engine.input(&b(1), key('x')), Err(Refused::Offline));
+    // It still comes back, with its screen where it was.
+    r.connect("a");
+    assert_eq!(r.call_to("block.subscribe").params["resume"], 100);
+}
+
+#[test]
+fn held_input_has_a_limit() {
+    let mut r = Rig::live("");
+    r.engine.disconnected("gone".into());
+    let paste = |n| Input::Paste("x".repeat(n));
+    assert_eq!(
+        r.engine.input(&b(1), paste(MAX_HELD_INPUT + 1)),
+        Err(Refused::Full)
+    );
+    r.engine.input(&b(1), paste(MAX_HELD_INPUT)).unwrap();
+    assert_eq!(r.engine.input(&b(1), key('x')), Err(Refused::Full));
+}
+
+#[test]
+fn a_device_that_may_only_watch_does_not_type() {
+    let mut r = Rig::new();
+    r.engine.watch(b(1));
+    // The client can't know yet.
+    r.engine.input(&b(1), key('x')).unwrap();
+    r.engine.focus(&b(1), true);
+    assert!(r.engine.should_dial());
+    r.engine.connected(hello("a", "session:1:read-only"));
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 1, 0, true);
+    r.snapshot(1, 0, "\x1b[?1004h\x1b[?1000h");
+    assert_eq!(r.typed(), "");
+    let events = r.engine.take_events();
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert!(events.contains(&discarded));
+    assert_eq!(r.engine.input(&b(1), key('x')), Err(Refused::ReadOnly));
+    r.engine.focus(&b(1), false);
+    let click = click();
+    assert!(!r.engine.mouse(&b(1), &click));
+    assert_eq!(r.typed(), "");
+}
+
+#[test]
+fn a_device_that_may_only_watch_sizes_no_window() {
+    let mut r = Rig::new();
+    let size = Some(CellSize { cols: 80, rows: 24 });
+    r.engine.set_viewport(size, true);
+    assert!(r.engine.should_dial());
+    r.engine.connected(hello("a", "read-only"));
+    r.engine.set_viewport(None, false);
+    let sent = r.sent();
+    assert!(!sent.iter().any(|f| matches!(f, Frame::Viewport { .. })));
+}
+
+fn click() -> MouseEvent {
+    MouseEvent {
+        action: MouseAction::Press,
+        button: Some(MouseButton::Left),
+        mods: Mods::NONE,
+        x: 15.0,
+        y: 5.0,
+        cell: (10, 20),
+    }
+}
+
+#[test]
+fn the_mouse_goes_to_programs_that_take_it() {
+    let mut r = Rig::live("");
+    let wheel = MouseEvent {
+        button: Some(MouseButton::WheelUp),
+        ..click()
+    };
+    assert!(!r.engine.mouse(&b(1), &click()));
+    assert!(!r.engine.mouse(&b(1), &wheel));
+    // On the alternate screen the wheel is arrow keys.
+    r.output(1, 100, "\x1b[?1049h");
+    assert!(!r.engine.mouse(&b(1), &click()));
+    assert!(r.engine.mouse(&b(1), &wheel));
+    assert_eq!(r.typed(), "\x1b[A");
+    r.output(1, 108, "\x1b[?1000h\x1b[?1006h");
+    assert!(r.engine.mouse(&b(1), &click()));
+    assert!(r.engine.mouse(&b(1), &wheel));
+    assert_eq!(r.typed(), "\x1b[<0;2;1M\x1b[<64;2;1M");
+}
+
+#[test]
+fn focus_is_told_once_and_again_after_a_change() {
+    let mut r = Rig::live("\x1b[?1004h");
+    r.engine.focus(&b(1), true);
+    r.engine.focus(&b(1), true);
+    assert_eq!(r.typed(), "\x1b[I");
+    r.engine.disconnected("gone".into());
+    r.engine.focus(&b(1), false);
+    r.wait(100);
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 1, 100, false);
+    assert_eq!(r.typed(), "\x1b[O");
+}
+
+#[test]
+fn a_block_without_a_program_goes_live_when_it_gets_one() {
+    let mut r = Rig::live("$ ");
+    r.engine.disconnected("gone".into());
+    r.connect("b");
+    let calls = r.calls();
+    let to = |m: &str| calls.iter().find(|c| c.method == m).unwrap().clone();
+    r.refuse(&to("block.subscribe"), ErrorCode::InvalidParams);
+    assert_eq!(r.state(&b(1)), PaneState::NotRunning);
+    assert_eq!(r.screen(&b(1)), "$");
+    r.answer(&to("session.list"), sessions(&[("block:1", false)]));
+    assert!(r.calls().is_empty());
+
+    r.event(json!({"kind": "block_restarted", "session": "session:1",
+                   "window": "window:1", "block": "block:1", "resumed": true}));
+    let calls = r.calls();
+    let sub = calls.iter().find(|c| c.method == "block.subscribe");
+    r.answer_subscribe(sub.unwrap(), 1, 0, true);
+    r.snapshot(1, 0, "back");
+    assert_eq!(r.state(&b(1)), PaneState::Live);
+    assert_eq!(r.screen(&b(1)), "back");
+}
+
+#[test]
+fn a_program_that_starts_during_the_subscribe_is_not_missed() {
+    let mut r = Rig::new();
+    r.engine.watch(b(1));
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.event(json!({"kind": "block_restarted", "session": "session:1",
+                   "window": "window:1", "block": "block:1", "resumed": false}));
+    r.refuse(&sub, ErrorCode::InvalidParams);
+    let again = r.call_to("block.subscribe");
+    r.refuse(&again, ErrorCode::InvalidParams);
+    assert!(r.calls().is_empty(), "only once");
+    assert_eq!(r.state(&b(1)), PaneState::NotRunning);
+}
+
+#[test]
+fn a_refused_resume_takes_a_snapshot() {
+    let mut r = Rig::live("");
+    r.engine.disconnected("gone".into());
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    r.refuse(&sub, ErrorCode::InvalidParams);
+    let again = r.call_to("block.subscribe");
+    assert_eq!(again.params, json!({"block": "block:1"}));
+    // Other refusals are the pane's state.
+    r.refuse(&again, ErrorCode::PermissionDenied);
+    assert_eq!(r.state(&b(1)), PaneState::Failed("no".into()));
+}
+
+#[test]
+fn a_hole_in_the_output_is_not_resumed_from() {
+    let mut r = Rig::live("");
+    r.output(1, 150, "after a hole");
+    r.output(1, 162, "x");
+    r.engine.disconnected("gone".into());
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    assert_eq!(sub.params, json!({"block": "block:1"}));
+}
+
+#[test]
+fn unwatching_ends_the_stream_even_while_it_starts() {
+    let mut r = Rig::live("");
+    r.engine.unwatch(&b(1));
+    assert_eq!(r.call_to("block.unsubscribe").params, json!({"pane": 1}));
+    // What was on its way is dropped.
+    r.output(1, 100, "x");
+    assert_eq!(r.sent(), []);
+    assert!(r.engine.pane(&b(1)).is_none());
+
+    r.engine.watch(b(2));
+    let first = r.call_to("block.subscribe");
+    r.engine.unwatch(&b(2));
+    r.engine.watch(b(2));
+    let second = r.call_to("block.subscribe");
+    r.answer_subscribe(&first, 5, 0, true);
+    assert_eq!(r.call_to("block.unsubscribe").params, json!({"pane": 5}));
+    r.answer_subscribe(&second, 6, 0, true);
+    r.snapshot(5, 0, "old watch");
+    assert_eq!(r.state(&b(2)), PaneState::Opening);
+    r.snapshot(6, 0, "new watch");
+    assert_eq!(r.screen(&b(2)), "new watch");
+}
+
+#[test]
+fn layout_events_list_the_sessions_again_once() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let list = r.call_to("session.list");
+    let created = json!({"kind": "block_created", "session": "session:1",
+                         "window": "window:1", "block": "block:2"});
+    r.event(created.clone());
+    r.event(created);
+    assert!(r.calls().is_empty(), "one at a time");
+    r.answer(&list, sessions(&[("block:1", true)]));
+    let list = r.call_to("session.list");
+    let both = sessions(&[("block:1", true), ("block:2", true)]);
+    r.answer(&list, both);
+    assert!(r.calls().is_empty());
+    assert_eq!(r.engine.sessions().blocks().count(), 2);
+    r.control(&json!({"jsonrpc": "2.0", "method": "events.lagged",
+                      "params": {"subscription": 1, "missed": 3}}));
+    r.call_to("session.list");
+}
+
+#[test]
+fn the_end_of_the_attached_session_is_told() {
+    let mut r = Rig::new();
+    r.engine.attach("work");
+    r.connect("a");
+    let calls = r.calls();
+    let session = sessions(&[("block:1", true)])["sessions"][0].clone();
+    r.answer(&calls[1], sessions(&[("block:1", true)]));
+    r.answer(&calls[2], json!({"session": session}));
+    // By ID from now on: a label may move to another session.
+    r.engine.disconnected("gone".into());
+    r.connect("a");
+    let attach = r.call_to("session.attach");
+    assert_eq!(attach.params, json!({"session": "session:1"}));
+    r.engine.take_events();
+    r.refuse(&attach, ErrorCode::NotFound);
+    let events = r.engine.take_events();
+    assert!(matches!(events[0], Event::AttachFailed(_)), "{events:?}");
+    assert_eq!(events[1], Event::Attached(None));
+    // And it isn't tried again.
+    r.engine.disconnected("gone".into());
+    r.wait(1000);
+    r.connect("a");
+    assert!(r.calls().iter().all(|c| c.method != "session.attach"));
+}
+
+/// A session closing while an attach to another one is on its way.
+#[test]
+fn an_attach_outlives_the_session_before_it() {
+    let info =
+        |id: &str| json!({"id": id, "label": null, "active_window": "window:1", "windows": []});
+    for by_event in [true, false] {
+        let mut r = Rig::new();
+        r.engine.attach("one");
+        r.connect("a");
+        let calls = r.calls();
+        let call = |m: &str| calls.iter().find(|c| c.method == m).unwrap().clone();
+        r.answer(
+            &call("session.attach"),
+            json!({"session": info("session:1")}),
+        );
+        assert_eq!(r.engine.attached(), Some(&"session:1".into()));
+        r.engine.attach("two");
+        let two = r.call_to("session.attach");
+        r.engine.take_events();
+        if by_event {
+            r.event(json!({"kind": "session_closed", "session": "session:1"}));
+        } else {
+            r.answer(&call("session.list"), json!({"sessions": []}));
+        }
+        assert!(r.engine.take_events().contains(&Event::Attached(None)));
+        r.answer(&two, json!({"session": info("session:2")}));
+        assert_eq!(r.engine.attached(), Some(&"session:2".into()));
+    }
+}
+
+#[test]
+fn a_failed_attach_leaves_no_session_attached() {
+    let mut r = Rig::new();
+    r.engine.attach("one");
+    r.connect("a");
+    let one = r.call_to("session.attach");
+    let session =
+        json!({"id": "session:1", "label": null, "active_window": "window:1", "windows": []});
+    r.answer(&one, json!({"session": session}));
+    r.engine.attach("two");
+    let two = r.call_to("session.attach");
+    r.refuse(&two, ErrorCode::NotFound);
+    assert_eq!(r.engine.attached(), None);
+    // The server would have left it attached to the first.
+    r.call_to("session.detach");
+}
+
+#[test]
+fn two_panes_with_one_handle_end_the_connection() {
+    let mut r = Rig::live("");
+    r.engine.watch(b(2));
+    let sub = r.call_to("block.subscribe");
+    let answer = json!({
+        "jsonrpc": "2.0",
+        "id": sub.id,
+        "result": {"block": "block:2", "pane": 1, "offset": 0, "snapshot": true},
+    });
+    assert!(r.engine.frame(Frame::Control(answer.to_string())).is_err());
+}
+
+#[test]
+fn only_the_last_attach_counts() {
+    let mut r = Rig::new();
+    r.connect("a");
+    r.sent();
+    r.engine.attach("one");
+    let one = r.call_to("session.attach");
+    r.engine.attach("two");
+    let two = r.call_to("session.attach");
+    r.refuse(&one, ErrorCode::NotFound);
+    assert!(
+        !r.engine
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::AttachFailed(_)))
+    );
+    r.engine.detach();
+    r.call_to("session.detach");
+    r.answer(
+        &two,
+        json!({"session": sessions(&[("block:1", true)])["sessions"][0]}),
+    );
+    assert_eq!(r.engine.attached(), None);
+}
+
+#[test]
+fn status_is_kept_while_connected() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let list = r.call_to("session.list");
+    r.answer(&list, sessions(&[("block:1", true), ("block:2", true)]));
+    r.engine.take_events();
+    let status = |block: &str, id: &str| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+               "block": block, "state": "blocked",
+               "changes": [{"id": id, "record": {"state": "blocked", "kind": "question",
+                                                "app": "agent", "msg": "ok?"}}]})
+    };
+    r.event(status("block:1", "a/b"));
+    // An id that isn't one changes nothing.
+    r.event(status("block:2", "no spaces allowed"));
+    let events = r.engine.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let model = r.engine.status();
+    assert_eq!(model.block_state(&b(1)), Some(StatusState::Blocked));
+    assert_eq!(model.blocked_sessions(), 1);
+    let origin = |r: &Rig| r.engine.status().blocked_prompts()[0].origin.clone();
+    assert!(origin(&r).contains("work"), "{}", origin(&r));
+
+    // A block that a list no longer has takes its status along, even if
+    // the event that said so was lost.
+    r.control(&json!({"jsonrpc": "2.0", "method": "events.lagged",
+                      "params": {"subscription": 1, "missed": 3}}));
+    let list = r.call_to("session.list");
+    r.answer(&list, sessions(&[("block:2", true)]));
+    assert_eq!(r.engine.status().block_state(&b(1)), None);
+
+    r.event(status("block:2", ""));
+    r.engine.take_events();
+    r.engine.disconnected("gone".into());
+    assert_eq!(r.engine.status().blocked_sessions(), 0);
+    assert!(
+        r.engine
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::Status(u) if u.after.is_none()))
+    );
+    // Sessions that come back the same still name what is reported next.
+    r.connect("a");
+    let list = r.call_to("session.list");
+    r.answer(&list, sessions(&[("block:2", true)]));
+    r.event(status("block:2", ""));
+    assert!(origin(&r).contains("work"), "{}", origin(&r));
+}
+
+#[test]
+fn what_the_server_says_out_of_turn() {
+    let mut r = Rig::live("");
+    r.control(&json!({"jsonrpc": "2.0", "id": null,
+                      "error": {"code": ErrorCode::PermissionDenied.code(), "message": "no"}}));
+    assert!(matches!(
+        r.engine.take_events()[..],
+        [Event::ServerError(_)]
+    ));
+    // Newer kinds of event, notifications and calls are no reason to stop.
+    r.event(json!({"kind": "from_the_future", "x": 1}));
+    r.control(&json!({"jsonrpc": "2.0", "method": "client.dance", "params": {}}));
+    assert_eq!(r.sent(), []);
+    r.control(&json!({"jsonrpc": "2.0", "id": 5, "method": "client.dance"}));
+    let sent = r.sent();
+    assert!(matches!(&sent[..], [Frame::Control(t)] if t.contains("-32601")));
+
+    r.control(&json!({"jsonrpc": "2.0", "method": "client.set_clipboard",
+                      "params": {"block": "block:1", "selections": ["clipboard"],
+                                 "data": "aGk="}}));
+    assert!(matches!(
+        &r.engine.take_events()[..],
+        [Event::SetClipboard(p)] if p.data == "aGk="
+    ));
+
+    // These are.
+    for bad in ["{", r#"{"jsonrpc": "2.0", "id": 999, "result": {}}"#] {
+        assert!(r.engine.frame(Frame::Control(bad.into())).is_err());
+    }
+    let ours = Frame::Viewport {
+        size: None,
+        user: false,
+    };
+    assert!(r.engine.frame(ours).is_err());
+}
+
+#[test]
+fn calls_get_one_answer_whatever_happens() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let ask = |r: &mut Rig| {
+        let log = Rc::clone(&log);
+        r.engine
+            .call::<SessionList>(&NoParams {}, move |a| log.borrow_mut().push(a));
+    };
+    let mut r = Rig::new();
+    ask(&mut r);
+    assert_eq!(log.take(), [Err(CallError::Disconnected)]);
+    r.connect("a");
+    r.sent();
+    ask(&mut r);
+    let call = r.call_to("session.list");
+    r.answer(&call, json!({"sessions": []}));
+    assert!(matches!(log.take()[..], [Ok(_)]));
+    ask(&mut r);
+    let call = r.call_to("session.list");
+    r.answer(&call, json!({"sessions": 3}));
+    assert!(matches!(log.take()[..], [Err(CallError::BadAnswer(_))]));
+    ask(&mut r);
+    let call = r.call_to("session.list");
+    r.refuse(&call, ErrorCode::InternalError);
+    assert!(matches!(log.take()[..], [Err(CallError::Server(_))]));
+    ask(&mut r);
+    r.engine.disconnected("gone".into());
+    assert_eq!(log.take(), [Err(CallError::Disconnected)]);
+}
+
+fn any_frame() -> impl Strategy<Value = Frame> {
+    let handle = (1..4u32).prop_map(pane);
+    let offset = prop_oneof![Just(100), 0..200u64, Just(u64::MAX)];
+    let bytes = prop_oneof![
+        proptest::collection::vec(any::<u8>(), 1..40),
+        "[a-z\x1b\\[?;0-9hl]{1,40}".prop_map(|s| s.into_bytes()),
+        Just(snapshot_bytes("x")),
+    ];
+    let text = prop_oneof![
+        "\\PC{1,40}",
+        (0..12i64).prop_map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()),
+        (0..12i64, 0..4u32).prop_map(|(id, pane)| json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": {"block": "block:1", "pane": pane, "offset": 100, "snapshot": pane == 2},
+        })
+        .to_string()),
+    ];
+    (
+        0..6,
+        handle,
+        offset,
+        any::<bool>(),
+        bytes,
+        text,
+        0..3u16,
+        0..3u16,
+    )
+        .prop_map(
+            |(kind, pane, offset, more, data, text, cols, rows)| match kind {
+                0 => Frame::Control(text),
+                1 => Frame::Output { pane, offset, data },
+                2 => Frame::Snapshot {
+                    pane,
+                    offset,
+                    more,
+                    data,
+                },
+                3 => Frame::Closed { pane, offset },
+                4 => Frame::Resized {
+                    pane,
+                    offset,
+                    size: CellSize { cols, rows },
+                },
+                _ => Frame::Ack {
+                    pane,
+                    acked: FrameType::Output,
+                    seq: offset,
+                },
+            },
+        )
+}
+
+proptest! {
+    /// Whatever a server sends, the engine goes on or asks for the
+    /// connection to end; it never panics.
+    #[test]
+    fn no_frames_make_it_panic(frames in proptest::collection::vec(any_frame(), 0..40)) {
+        let mut r = Rig::live("");
+        let released = KeyEvent {
+            action: KeyAction::Release,
+            ..KeyEvent::press(Key::A, Mods::CTRL)
+        };
+        for f in frames {
+            if r.engine.frame(f).is_err() {
+                r.engine.disconnected("broken".into());
+                r.wait(60_000);
+                r.connect("a");
+            }
+            let _ = r.engine.input(&b(1), Input::Key(released.clone()));
+            r.engine.mouse(&b(1), &click());
+        }
+    }
+}
