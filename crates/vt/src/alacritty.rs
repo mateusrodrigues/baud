@@ -14,9 +14,10 @@ use alacritty_terminal::term::cell::{Cell as GridCell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Timeout};
 
+use crate::input::{self, MouseFormat, MouseTracking};
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
-    WIDE_WRAP, clamp_range, clamp_size,
+    Cell, Config, Cursor, InputModes, KeyEvent, MouseEvent, OscHandler, OscTap, PtyWriter, Replay,
+    Row, Size, Snapshot, Terminal, WIDE_WRAP, clamp_range, clamp_size,
 };
 
 /// Turns off synchronized updates (mode 2026) in the parser. With them on,
@@ -72,6 +73,8 @@ pub struct AlacrittyTerminal {
     osc_handler: Option<OscHandler>,
     pty_writer: Option<PtyWriter>,
     size: Size,
+    /// The cell of the last mouse event encoded.
+    mouse_cell: Option<(u16, u16)>,
 }
 
 impl AlacrittyTerminal {
@@ -291,6 +294,7 @@ impl Terminal for AlacrittyTerminal {
             osc_handler: None,
             pty_writer: None,
             size,
+            mouse_cell: None,
         }
     }
 
@@ -398,6 +402,55 @@ impl Terminal for AlacrittyTerminal {
 
     fn set_pty_writer(&mut self, writer: PtyWriter) {
         self.pty_writer = Some(writer);
+    }
+
+    fn input_modes(&self) -> InputModes {
+        let mode = self.term.mode();
+        let mouse = mode.intersects(TermMode::MOUSE_MODE);
+        InputModes {
+            mouse,
+            alternate_scroll: !mouse
+                && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        }
+    }
+
+    fn encode_key(&mut self, event: &KeyEvent) -> Vec<u8> {
+        input::encode_key(event, self.term.mode().contains(TermMode::APP_CURSOR))
+    }
+
+    fn encode_mouse(&mut self, event: &MouseEvent) -> Vec<u8> {
+        let mode = self.term.mode();
+        let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseTracking::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseTracking::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseTracking::Buttons
+        } else {
+            self.mouse_cell = None;
+            return Vec::new();
+        };
+        let format = if mode.contains(TermMode::SGR_MOUSE) {
+            MouseFormat::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            MouseFormat::Utf8
+        } else {
+            MouseFormat::X10
+        };
+        input::encode_mouse(event, tracking, format, self.size, &mut self.mouse_cell)
+    }
+
+    fn encode_paste(&self, text: &str) -> Vec<u8> {
+        input::encode_paste(text, self.input_modes().bracketed_paste)
+    }
+
+    fn encode_focus(&self, focused: bool) -> Vec<u8> {
+        if self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            input::encode_focus(focused)
+        } else {
+            Vec::new()
+        }
     }
 }
 

@@ -460,8 +460,12 @@ request is the only thing early data may carry
 
 An offset only means something for one run of the block's program: a
 client resumes only from an offset it got from this server since that
-program started. How a client tells runs apart (after a server restart, or
-once a block's program can be restarted) is left to #69.
+program started. A server restart starts every program again, and gives
+`server.hello` another `instance` ([protocol.md](protocol.md#version-handshake)):
+a client that finds another one there subscribes without `resume`, and
+throws away input it was holding for the old programs, telling the person,
+rather than type it into the new ones. How a client tells runs apart once a
+block's program can be restarted while the server runs is left to #69.
 
 ## Pane size
 

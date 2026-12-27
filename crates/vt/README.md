@@ -25,7 +25,9 @@ every packaging target have Zig.
   terminal: the screen, the newest scrollback lines, styles, hyperlinks,
   cursor, modes and the parser's pending bytes; the server's attach
   snapshot), `scrollback_vt` (scrollback lines as VT bytes),
-  `set_osc_handler`, `set_pty_writer`. Not `Send`, because
+  `set_osc_handler`, `set_pty_writer`, and for a client's terminal
+  `encode_key`, `encode_mouse`, `encode_paste`, `encode_focus` and
+  `input_modes` (see [Input](#input)). Not `Send`, because
   libghostty-vt isn't thread-safe: keep each terminal on one thread.
   libghostty-vt trims scrollback a whole page at a time (a few hundred lines
   at 80 columns), so it holds from about a page fewer than the configured
@@ -63,6 +65,19 @@ cargo test -p baud-vt                       # fallback only, no Zig
 cargo test -p baud-vt --features ghostty    # both backends, needs Zig 0.17
 cargo run --release -p baud-vt --features ghostty --example throughput
 ```
+
+## Input
+
+What a key, click or paste sends depends on modes the engine tracks, so
+encoding is part of the trait. The ghostty backend uses libghostty-vt's own
+encoders, with the Kitty keyboard protocol and `modifyOtherKeys`.
+`alacritty_terminal` has none, so `src/input.rs` has a port of the legacy
+encoding for it, without those two: they are off in that backend, and a
+program that asks for them gets legacy keys. `tests/input.rs` runs one suite
+on every enabled backend, and with both on compares them over every key,
+modifier and mouse mode the fallback has. Pastes and focus reports are the
+same code on both. libghostty-vt aborts on a pointer position far outside
+the pane; its backend brings such a position to just outside it first.
 
 ## Pinned versions
 

@@ -7,10 +7,29 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# libghostty-vt for the client's terminals, as apps ship it (needs Zig, see
+# crates/vt/README.md). Without it they run on the pure-Rust fallback.
+ghostty = ["baud-vt/ghostty"]
+
 [dependencies]
 # Status records, states and the roll-up order (OSC 7501), as the server
 # publishes them. Clients never parse the sequence itself.
 baud-osc = { path = "../osc" }
+baud-proto = { path = "../proto" }
+# Each pane's terminal, and what input sends to its program.
+baud-vt = { path = "../vt" }
+serde_json = "1.0.154"
+
+# Checking that the server on the other end of the local socket runs as this
+# user: SO_PEERCRED on Linux, getpeereid on macOS and the BSDs.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["net", "process"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
+
+# The end-to-end tests run a client against a daemon in the test process.
+[target.'cfg(unix)'.dev-dependencies]
+baud-server = { path = "../server" }

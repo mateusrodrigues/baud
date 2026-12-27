@@ -1,11 +1,33 @@
 //! Client logic shared by every Baud shell.
 //!
-//! This crate will hold the connection manager, the client side of the sync
-//! protocol, the session model, per-pane terminal state, input encoding and the
-//! renderer. A native shell owns windows, menus and settings; this crate owns
-//! everything inside a pane.
+//! A native shell owns windows, menus and settings; this crate owns what
+//! happens between the server and a pane. A shell starts a
+//! [`Client`](client::Client) with a [`Dial`](link::Dial) for its server,
+//! and gets [`Event`](engine::Event)s back.
 //!
-//! So far it has [`status`]: program status (OSC 7501) as clients show it,
-//! with the roll-ups behind badges and the policy for blocked notifications.
+//! - [`engine`]: everything a client knows and decides, with no I/O and no
+//!   clock: each watched pane's terminal, the sessions, program status,
+//!   calls, input, and what survives a lost connection.
+//! - [`client`]: the threads that run an engine on a real connection.
+//! - [`connection`]: when to dial, back off and give up.
+//! - [`link`]: a connection past its handshake, whatever transport it is
+//!   on; the local socket so far.
+//! - [`pane`]: one pane's stream: snapshots, offsets, acks, input frames.
+//! - [`session`]: the sessions, windows and blocks.
+//! - [`status`]: program status (OSC 7501) as clients show it, with the
+//!   roll-ups behind badges and the policy for blocked notifications.
+//!
+//! The terminals and the encoding of keys, mouse and pastes are
+//! [`baud_vt`]'s, re-exported as [`vt`].
 
+pub mod client;
+pub mod connection;
+pub mod engine;
+mod ids;
+pub mod link;
+pub mod pane;
+pub mod session;
 pub mod status;
+
+pub use baud_vt as vt;
+pub use ids::{BlockId, SessionId, WindowId};

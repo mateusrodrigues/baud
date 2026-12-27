@@ -18,13 +18,17 @@ use std::ops::Range;
 use libghostty_vt::effect::{self, OnPtyWrite};
 use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::screen::CellWide;
+use libghostty_vt::screen::{CellWide, Screen};
 use libghostty_vt::selection::Selection;
+use libghostty_vt::{key, mouse};
 
+use crate::input;
 use crate::{
-    Cell, Config, Cursor, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal,
-    WIDE_WRAP, clamp_range, clamp_size,
+    Cell, Config, Cursor, InputModes, KeyAction, KeyEvent, Mods, MouseAction, MouseButton,
+    MouseEvent, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal, WIDE_WRAP,
+    clamp_range, clamp_size,
 };
 
 type Engine = libghostty_vt::Terminal<'static>;
@@ -55,6 +59,61 @@ pub struct GhosttyTerminal {
     /// from about a page fewer to a page more; only the newest this many
     /// are shown, so neither backend shows more than the limit.
     scrollback_max: usize,
+    /// libghostty-vt's input encoders, made on first use: a server's
+    /// terminals never need them.
+    keys: Option<Keys>,
+    mouse: Option<Mouse>,
+}
+
+struct Keys {
+    encoder: key::Encoder<'static>,
+    event: key::Event<'static>,
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self {
+            encoder: key::Encoder::new().expect("libghostty-vt: key encoder"),
+            event: key::Event::new().expect("libghostty-vt: key event"),
+        }
+    }
+}
+
+struct Mouse {
+    encoder: mouse::Encoder<'static>,
+    event: mouse::Event<'static>,
+}
+
+impl Mouse {
+    fn new() -> Self {
+        let mut encoder = mouse::Encoder::new().expect("libghostty-vt: mouse encoder");
+        encoder.set_track_last_cell(true);
+        Self {
+            encoder,
+            event: mouse::Event::new().expect("libghostty-vt: mouse event"),
+        }
+    }
+}
+
+/// A pointer coordinate no further than a pixel outside a pane of `size`
+/// pixels, which says as much: libghostty-vt aborts on one whose cell
+/// doesn't fit its integer type.
+fn near(at: f32, size: u32) -> f32 {
+    if at.is_nan() {
+        return 0.0;
+    }
+    at.clamp(-1.0, size as f32 + 1.0)
+}
+
+fn mods(m: Mods) -> key::Mods {
+    let mut out = key::Mods::empty();
+    out.set(key::Mods::SHIFT, m.shift);
+    out.set(key::Mods::ALT, m.alt);
+    out.set(key::Mods::CTRL, m.ctrl);
+    out.set(key::Mods::SUPER, m.logo);
+    out.set(key::Mods::CAPS_LOCK, m.caps_lock);
+    out.set(key::Mods::NUM_LOCK, m.num_lock);
+    out
 }
 
 impl GhosttyTerminal {
@@ -251,6 +310,8 @@ impl Terminal for GhosttyTerminal {
             tap: OscTap::default(),
             osc_handler: None,
             scrollback_max: config.scrollback_lines,
+            keys: None,
+            mouse: None,
         }
     }
 
@@ -382,6 +443,102 @@ impl Terminal for GhosttyTerminal {
     fn set_pty_writer(&mut self, writer: PtyWriter) {
         if let Ok(e) = self.term.effect_handler_mut::<Effects>() {
             e.pty_writer = Some(writer);
+        }
+    }
+
+    fn input_modes(&self) -> InputModes {
+        let on = |m| self.term.mode(m).unwrap_or(false);
+        let mouse = self.term.is_mouse_tracking().unwrap_or(false);
+        InputModes {
+            mouse,
+            alternate_scroll: !mouse
+                && on(Mode::ALT_SCROLL)
+                && matches!(self.term.active_screen(), Ok(Screen::Alternate)),
+            bracketed_paste: on(Mode::BRACKETED_PASTE),
+        }
+    }
+
+    fn encode_key(&mut self, e: &KeyEvent) -> Vec<u8> {
+        let Keys { encoder, event } = self.keys.get_or_insert_with(Keys::new);
+        encoder
+            .set_options_from_terminal(&self.term)
+            // Whether Option is Alt is the shell's call: it sets `alt` only
+            // when it is.
+            .set_macos_option_as_alt(key::OptionAsAlt::True);
+        event
+            .set_action(match e.action {
+                KeyAction::Press => key::Action::Press,
+                KeyAction::Repeat => key::Action::Repeat,
+                KeyAction::Release => key::Action::Release,
+            })
+            .set_key(e.key.into())
+            .set_mods(mods(e.mods))
+            .set_consumed_mods(mods(e.consumed))
+            .set_composing(e.composing)
+            .set_utf8((!e.text.is_empty()).then(|| e.text.clone()))
+            // 0 is "none" to it.
+            .set_unshifted_codepoint(e.unshifted.unwrap_or('\0'));
+        let mut out = Vec::new();
+        match encoder.encode_to_vec(event, &mut out) {
+            Ok(()) => out,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn encode_mouse(&mut self, e: &MouseEvent) -> Vec<u8> {
+        let size = self.size();
+        let Mouse { encoder, event } = self.mouse.get_or_insert_with(Mouse::new);
+        encoder.set_options_from_terminal(&self.term);
+        let geometry = mouse::EncoderSize {
+            screen_width: e.cell.0.saturating_mul(size.cols.into()),
+            screen_height: e.cell.1.saturating_mul(size.rows.into()),
+            cell_width: e.cell.0,
+            cell_height: e.cell.1,
+            ..Default::default()
+        };
+        if encoder.set_size(geometry).is_err() {
+            // A cell with no size.
+            return Vec::new();
+        }
+        encoder.set_any_button_pressed(e.button.is_some());
+        event
+            .set_action(match e.action {
+                MouseAction::Press => mouse::Action::Press,
+                MouseAction::Release => mouse::Action::Release,
+                MouseAction::Motion => mouse::Action::Motion,
+            })
+            .set_button(e.button.map(|b| match b {
+                MouseButton::Left => mouse::Button::Left,
+                MouseButton::Middle => mouse::Button::Middle,
+                MouseButton::Right => mouse::Button::Right,
+                MouseButton::WheelUp => mouse::Button::Four,
+                MouseButton::WheelDown => mouse::Button::Five,
+                MouseButton::WheelLeft => mouse::Button::Six,
+                MouseButton::WheelRight => mouse::Button::Seven,
+                MouseButton::Back => mouse::Button::Eight,
+                MouseButton::Forward => mouse::Button::Nine,
+            }))
+            .set_mods(mods(e.mods))
+            .set_position(mouse::Position {
+                x: near(e.x, geometry.screen_width),
+                y: near(e.y, geometry.screen_height),
+            });
+        let mut out = Vec::new();
+        match encoder.encode_to_vec(event, &mut out) {
+            Ok(()) => out,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn encode_paste(&self, text: &str) -> Vec<u8> {
+        input::encode_paste(text, self.input_modes().bracketed_paste)
+    }
+
+    fn encode_focus(&self, focused: bool) -> Vec<u8> {
+        if self.term.mode(Mode::FOCUS_EVENT).unwrap_or(false) {
+            input::encode_focus(focused)
+        } else {
+            Vec::new()
         }
     }
 }

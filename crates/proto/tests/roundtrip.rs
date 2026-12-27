@@ -93,6 +93,7 @@ fn response_roundtrip() {
                 version: "0.1.0".into(),
             },
             scope: "full".into(),
+            instance: Some("0193a1c2".into()),
         },
     );
     let v = roundtrip(&ok);
