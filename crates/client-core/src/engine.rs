@@ -24,9 +24,13 @@
 //! now. The same happens to held input once the client is offline: by
 //! then the person has moved on, and a late "y" can do harm.
 //!
-//! Input sent just before the loss may not have reached the server. The
-//! protocol doesn't ack input, so nobody can tell; it isn't sent again,
-//! since typing something twice is worse than losing it.
+//! Input sent just before the loss may not have reached the server. Each
+//! watch names an input stream when it subscribes, so the server says how
+//! much of it it had dealt with, and the engine sends again only the rest,
+//! ahead of what it held; the server's input acks let it forget the rest
+//! meanwhile. If the server forgot the stream, nothing goes again
+//! ([`Event::InputDiscarded`]): typing something twice is worse than
+//! losing it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -51,7 +55,7 @@ use serde_json::Value;
 
 use crate::connection::{Connection, ConnectionState, DialError, RetryPolicy};
 use crate::ids::{BlockId, SessionId, WindowId};
-use crate::pane::{Applied, PaneStream, Update};
+use crate::pane::{Applied, PaneStream, Unacked, Update};
 use crate::session::{Change, Session, SessionModel};
 use crate::status::{
     App, IdPath, Kind, StatusChange, StatusModel, StatusRecord, StatusState, StatusUpdate,
@@ -268,6 +272,11 @@ struct Pane {
     ready: bool,
     held: VecDeque<Input>,
     held_size: usize,
+    /// Names the input of this watch to the server, so input sent on a
+    /// connection that dropped goes again only where it didn't arrive.
+    input_stream: String,
+    /// Input the last subscription sent that the server hadn't acked.
+    unacked: Unacked,
     /// Whether the pane has focus, and what the program was told.
     focus: Option<bool>,
     focus_sent: Option<bool>,
@@ -299,6 +308,9 @@ pub struct Engine {
     /// The `seq` of the last status event applied to each block on this
     /// connection: a list from before it doesn't undo it.
     status_seq: HashMap<BlockId, u64>,
+    /// What this engine's input stream names start with: random, so they
+    /// don't meet another client's.
+    input_prefix: String,
     /// The newest list's `event_seq` on this connection: events at or below
     /// it are in it already.
     listed_seq: u64,
@@ -334,6 +346,7 @@ impl Engine {
             stale: false,
             status: StatusModel::new(),
             status_seq: HashMap::new(),
+            input_prefix: random_name(),
             listed_seq: 0,
             panes: HashMap::new(),
             handles: HashMap::new(),
@@ -424,7 +437,10 @@ impl Engine {
             let Some(p) = self.panes.get_mut(&block) else {
                 continue;
             };
-            p.stream = None;
+            // Sent again on the next connection, where it didn't arrive.
+            if let Some(mut stream) = p.stream.take() {
+                p.unacked = stream.take_unacked();
+            }
             p.subscribing = false;
             p.restarted = false;
             p.ready = false;
@@ -463,6 +479,11 @@ impl Engine {
         let Some(stream) = pane.stream.as_mut() else {
             return Ok(());
         };
+        if let Frame::InputAck { offset, .. } = frame {
+            return stream
+                .input_acked(offset)
+                .map_err(|e| ProtocolError(e.to_string()));
+        }
         let Applied { update, ack } = stream
             .apply(frame)
             .map_err(|e| ProtocolError(e.to_string()))?;
@@ -634,6 +655,8 @@ impl Engine {
                 ready: false,
                 held: VecDeque::new(),
                 held_size: 0,
+                input_stream: format!("{}-{number}", self.input_prefix),
+                unacked: Unacked::default(),
                 focus: None,
                 focus_sent: None,
                 announced: false,
@@ -1179,12 +1202,14 @@ impl Engine {
         }
         pane.subscribing = true;
         let (number, resume) = (pane.number, pane.resume);
+        let input_stream = pane.input_stream.clone();
         let scrollback = self.config.snapshot_scrollback;
         self.send::<block::Subscribe>(
             &block::SubscribeParams {
                 block: block.to_string(),
                 scrollback: (scrollback > 0).then_some(scrollback),
                 resume,
+                input_stream: Some(input_stream),
             },
             Pending::Subscribe {
                 block: block.clone(),
@@ -1233,7 +1258,17 @@ impl Engine {
                     ));
                 }
                 self.handles.insert(stream.handle(), block.clone());
+                let mut stream = stream;
+                // Ahead of input held meanwhile, which goes once live.
+                let (frames, lost) = stream.resend(std::mem::take(&mut pane.unacked));
+                self.out.extend(frames);
                 pane.stream = Some(stream);
+                if lost {
+                    self.events.push(Event::InputDiscarded {
+                        block: block.clone(),
+                        count: 1,
+                    });
+                }
                 if !r.snapshot {
                     self.go_live(&block);
                 }
@@ -1345,8 +1380,12 @@ impl Engine {
         let Some(pane) = self.panes.get_mut(block) else {
             return;
         };
-        let count = std::mem::take(&mut pane.held).len();
+        let mut count = std::mem::take(&mut pane.held).len();
         pane.held_size = 0;
+        // Sent, but maybe not arrived: it won't go again either.
+        if !std::mem::take(&mut pane.unacked).is_empty() {
+            count += 1;
+        }
         if count > 0 {
             self.events.push(Event::InputDiscarded {
                 block: block.clone(),
@@ -1382,6 +1421,18 @@ fn tell_focus(pane: &mut Pane, out: &mut Vec<Frame>) {
         pane.focus_sent = Some(focus);
         out.extend(stream.input(&terminal.encode_focus(focus)));
     }
+}
+
+/// 32 hex digits no other client is likely to pick: from the hash keys the
+/// standard library seeds from the system's random source.
+fn random_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(std::process::id().into());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
 }
 
 /// A status change as the server sent it, or `None` if its id is no good.

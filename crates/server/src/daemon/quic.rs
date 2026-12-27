@@ -990,7 +990,8 @@ impl FrameSink for QuicSink {
             .first_chunk::<HEADER_LEN>()
             .and_then(|h| Header::parse(h).ok())
             .ok_or_else(|| io::Error::other("the server built a bad frame"))?;
-        let sent = match header.pane {
+        // Input acks go on the control stream, ahead of any pane's output.
+        let sent = match header.pane.filter(|_| header.ty != FrameType::InputAck) {
             None => self
                 .handle
                 .block_on(self.control.send.write_all(frame))

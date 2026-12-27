@@ -54,6 +54,8 @@ pub mod code {
     pub const CLOSED: u8 = 0x12;
     /// Server to client: the pane's size changed.
     pub const RESIZED: u8 = 0x13;
+    /// Server to client: input up to an offset was taken (or not).
+    pub const INPUT_ACK: u8 = 0x14;
     /// Client to server: keystrokes or pasted text.
     pub const INPUT: u8 = 0x20;
     /// Client to server: the client's viewport size.
@@ -104,18 +106,20 @@ pub enum FrameType {
     Snapshot,
     Closed,
     Resized,
+    InputAck,
     Input,
     Viewport,
     Ack,
 }
 
 impl FrameType {
-    pub const ALL: [FrameType; 8] = [
+    pub const ALL: [FrameType; 9] = [
         FrameType::Control,
         FrameType::Output,
         FrameType::Snapshot,
         FrameType::Closed,
         FrameType::Resized,
+        FrameType::InputAck,
         FrameType::Input,
         FrameType::Viewport,
         FrameType::Ack,
@@ -128,6 +132,7 @@ impl FrameType {
             FrameType::Snapshot => code::SNAPSHOT,
             FrameType::Closed => code::CLOSED,
             FrameType::Resized => code::RESIZED,
+            FrameType::InputAck => code::INPUT_ACK,
             FrameType::Input => code::INPUT,
             FrameType::Viewport => code::VIEWPORT,
             FrameType::Ack => code::ACK,
@@ -142,6 +147,7 @@ impl FrameType {
             code::SNAPSHOT => FrameType::Snapshot,
             code::CLOSED => FrameType::Closed,
             code::RESIZED => FrameType::Resized,
+            code::INPUT_ACK => FrameType::InputAck,
             code::INPUT => FrameType::Input,
             code::VIEWPORT => FrameType::Viewport,
             code::ACK => FrameType::Ack,
@@ -154,9 +160,11 @@ impl FrameType {
     pub const fn sender(self) -> Sender {
         match self {
             FrameType::Control => Sender::Both,
-            FrameType::Output | FrameType::Snapshot | FrameType::Closed | FrameType::Resized => {
-                Sender::Server
-            }
+            FrameType::Output
+            | FrameType::Snapshot
+            | FrameType::Closed
+            | FrameType::Resized
+            | FrameType::InputAck => Sender::Server,
             FrameType::Input | FrameType::Viewport | FrameType::Ack => Sender::Client,
         }
     }
@@ -194,7 +202,7 @@ impl FrameType {
             FrameType::Closed => (0, 0),
             FrameType::Resized => (RESIZED_LEN, RESIZED_LEN),
             FrameType::Viewport => (VIEWPORT_LEN, VIEWPORT_LEN),
-            FrameType::Ack => (1, 1),
+            FrameType::Ack | FrameType::InputAck => (1, 1),
         }
     }
 }
@@ -207,6 +215,7 @@ impl fmt::Display for FrameType {
             FrameType::Snapshot => "snapshot",
             FrameType::Closed => "closed",
             FrameType::Resized => "resized",
+            FrameType::InputAck => "input_ack",
             FrameType::Input => "input",
             FrameType::Viewport => "viewport",
             FrameType::Ack => "ack",
@@ -255,9 +264,18 @@ pub enum Frame {
         offset: u64,
         size: CellSize,
     },
-    /// Client to server: input for the pane. `offset` counts the input bytes
-    /// this connection sent to this pane before this frame, so each input
-    /// frame starts where the previous one ended. Not empty.
+    /// Server to client: the server has dealt with the pane's input up to
+    /// input offset `offset` (the end of an input frame), and what became of
+    /// it. Not acked; never waits for the pane's send window.
+    InputAck {
+        pane: PaneHandle,
+        offset: u64,
+        outcome: InputOutcome,
+    },
+    /// Client to server: input for the pane. `offset` is the frame's input
+    /// offset: the input bytes sent to this pane before it, on this
+    /// connection, or in its input stream if `block.subscribe` named one.
+    /// Each input frame starts where the previous one ended. Not empty.
     Input {
         pane: PaneHandle,
         offset: u64,
@@ -281,6 +299,31 @@ pub enum Frame {
     Viewport { size: Option<CellSize>, user: bool },
 }
 
+/// What became of the input an [`Frame::InputAck`] acks: the one byte of its
+/// payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputOutcome {
+    /// Queued for the program: it reaches it unless the program exits
+    /// first. Also input of a stream the server had taken before.
+    Taken = 0,
+    /// Dropped: the program isn't reading its input and its queue is full,
+    /// or its block is closing.
+    Dropped = 1,
+    /// Refused: the connection's scope doesn't let it type into the pane.
+    Refused = 2,
+}
+
+impl InputOutcome {
+    fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => InputOutcome::Taken,
+            1 => InputOutcome::Dropped,
+            2 => InputOutcome::Refused,
+            _ => return None,
+        })
+    }
+}
+
 /// A [`Frame::Resized`] payload's length: `cols` and `rows`, u16 each.
 pub const RESIZED_LEN: usize = 4;
 
@@ -297,6 +340,7 @@ impl Frame {
             Frame::Snapshot { .. } => FrameType::Snapshot,
             Frame::Closed { .. } => FrameType::Closed,
             Frame::Resized { .. } => FrameType::Resized,
+            Frame::InputAck { .. } => FrameType::InputAck,
             Frame::Input { .. } => FrameType::Input,
             Frame::Viewport { .. } => FrameType::Viewport,
             Frame::Ack { .. } => FrameType::Ack,
@@ -311,6 +355,7 @@ impl Frame {
             | Frame::Snapshot { pane, .. }
             | Frame::Closed { pane, .. }
             | Frame::Resized { pane, .. }
+            | Frame::InputAck { pane, .. }
             | Frame::Input { pane, .. }
             | Frame::Ack { pane, .. } => Some(*pane),
         }
@@ -323,6 +368,7 @@ impl Frame {
             | Frame::Snapshot { offset, .. }
             | Frame::Closed { offset, .. }
             | Frame::Resized { offset, .. }
+            | Frame::InputAck { offset, .. }
             | Frame::Input { offset, .. } => *offset,
             Frame::Ack { seq, .. } => *seq,
         }
@@ -350,6 +396,7 @@ impl Frame {
                 Cow::Owned(b)
             }
             Frame::Ack { acked, .. } => Cow::Owned(vec![acked.code()]),
+            Frame::InputAck { outcome, .. } => Cow::Owned(vec![*outcome as u8]),
         }
     }
 
@@ -583,6 +630,11 @@ impl Header {
                 acked: FrameType::from_code(payload[0]).expect("checked"),
                 seq: self.seq,
             },
+            FrameType::InputAck => Frame::InputAck {
+                pane: pane(),
+                offset: self.seq,
+                outcome: InputOutcome::from_byte(payload[0]).expect("checked"),
+            },
         })
     }
 }
@@ -626,6 +678,11 @@ fn check_payload(ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
             let (cols, rows) = cells(payload);
             if cols == 0 || rows == 0 {
                 return Err(FrameError::Size);
+            }
+        }
+        FrameType::InputAck => {
+            if InputOutcome::from_byte(payload[0]).is_none() {
+                return Err(FrameError::Outcome(payload[0]));
             }
         }
         FrameType::Viewport => {
@@ -736,6 +793,8 @@ pub enum FrameError {
     Newline,
     /// An ack names a type code that isn't acked.
     Acked(u8),
+    /// An input ack's outcome byte isn't one this version knows.
+    Outcome(u8),
     /// A snapshot doesn't start with a valid [`SnapshotHeader`].
     SnapshotHeader,
     /// A resized frame's size has a 0 in it, or a viewport frame's has one
@@ -768,6 +827,7 @@ impl fmt::Display for FrameError {
             FrameError::NotUtf8 => f.write_str("control frame payload isn't UTF-8"),
             FrameError::Newline => f.write_str("control frame payload has a newline"),
             FrameError::Acked(c) => write!(f, "ack of frame type 0x{c:02x}, which isn't acked"),
+            FrameError::Outcome(b) => write!(f, "input ack with unknown outcome {b}"),
             FrameError::SnapshotHeader => f.write_str("snapshot without a valid header"),
             FrameError::Size => f.write_str("resized or viewport frame with an invalid size"),
         }

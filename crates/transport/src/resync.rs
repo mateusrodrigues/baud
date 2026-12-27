@@ -127,6 +127,7 @@ impl Resync {
                 block: pane.block.clone(),
                 scrollback: pane.scrollback,
                 resume: Some(pane.resume),
+                input_stream: None,
             };
             let request = Request::call::<Subscribe>(Self::subscribe_id(i), &params);
             Frame::Control(json(&request))
@@ -265,7 +266,7 @@ impl Scanner {
             Ok(Some((Frame::Control(text), n))) if n <= room => {
                 let ok = request(&text, Subscribe::NAME)
                     .and_then(|r| r.params::<Subscribe>().ok())
-                    .is_some_and(|p| p.resume.is_some());
+                    .is_some_and(|p| p.resume.is_some() && p.input_stream.is_none());
                 if ok {
                     self.subscribes += 1;
                     Scan::Release(n)
@@ -437,6 +438,7 @@ mod tests {
             ("a subscribe without resume", [h.clone(), sub(json!({"block": "b"}))].concat(), h.len()),
             ("a subscribe with null resume", [h.clone(), sub(json!({"block": "b", "resume": null}))].concat(), h.len()),
             ("a subscribe with another param", [h.clone(), sub(json!({"block": "b", "resume": 1, "x": 1}))].concat(), h.len()),
+            ("a subscribe naming an input stream", [h.clone(), sub(json!({"block": "b", "resume": 1, "input_stream": "s"}))].concat(), h.len()),
             ("session.create", [h.clone(), control(json!({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {}}))].concat(), h.len()),
             ("block.unsubscribe", [h.clone(), control(json!({"jsonrpc": "2.0", "id": 1, "method": "block.unsubscribe", "params": {"pane": 1}}))].concat(), h.len()),
             ("input", [h.clone(), Frame::Input { pane: frame::PaneHandle::new(1).unwrap(), offset: 0, data: b"x".to_vec() }.to_bytes().unwrap()].concat(), h.len()),

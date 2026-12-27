@@ -130,10 +130,23 @@ impl Rig {
     }
 
     fn answer_subscribe(&mut self, call: &Call, handle: u32, offset: u64, snapshot: bool) {
+        self.answer_subscribe_input(call, handle, offset, snapshot, 0);
+    }
+
+    /// With the input offset the server has for the watch's input stream.
+    fn answer_subscribe_input(
+        &mut self,
+        call: &Call,
+        handle: u32,
+        offset: u64,
+        snapshot: bool,
+        input: u64,
+    ) {
         let block = call.params["block"].clone();
         self.answer(
             call,
-            json!({"block": block, "pane": handle, "offset": offset, "snapshot": snapshot}),
+            json!({"block": block, "pane": handle, "offset": offset, "snapshot": snapshot,
+                   "input_offset": input}),
         );
     }
 
@@ -185,10 +198,23 @@ fn as_call(f: &Frame) -> Option<Call> {
     let Ok(Message::Request(r)) = Message::parse(text) else {
         return None;
     };
+    let mut params = r.params.unwrap_or_default();
+    // Every subscribe names the watch's input stream, which is random:
+    // checked here, and left out of what tests compare.
+    if r.method == "block.subscribe" {
+        let stream = params
+            .as_object_mut()
+            .and_then(|p| p.remove("input_stream"));
+        let stream = stream.as_ref().and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            baud_proto::methods::block::input_stream_ok(stream),
+            "{stream:?}"
+        );
+    }
     Some(Call {
         id: r.id,
         method: r.method,
-        params: r.params.unwrap_or_default(),
+        params,
     })
 }
 
@@ -357,20 +383,21 @@ fn a_lost_connection_resumes_and_sends_what_was_held() {
     r.connect("a");
     let sub = r.call_to("block.subscribe");
     assert_eq!(sub.params, json!({"block": "block:1", "resume": 102}));
-    r.answer_subscribe(&sub, 9, 102, false);
+    // The server had the "1", though it never acked it: the input held
+    // goes on from there.
+    r.answer_subscribe_input(&sub, 9, 102, false, 1);
     assert_eq!(r.state(&b(1)), PaneState::Live);
-    // From offset 0 on this connection.
     assert_eq!(
         r.sent(),
         [
             Frame::Input {
                 pane: pane(9),
-                offset: 0,
+                offset: 1,
                 data: b"2".to_vec()
             },
             Frame::Input {
                 pane: pane(9),
-                offset: 1,
+                offset: 2,
                 data: b"3".to_vec()
             },
         ]
@@ -550,8 +577,38 @@ fn focus_is_told_once_and_again_after_a_change() {
     r.wait(100);
     r.connect("a");
     let sub = r.call_to("block.subscribe");
+    // The server never got the "focus in": it goes again first.
     r.answer_subscribe(&sub, 1, 100, false);
-    assert_eq!(r.typed(), "\x1b[O");
+    assert_eq!(r.typed(), "\x1b[I\x1b[O");
+}
+
+#[test]
+fn acked_input_is_not_sent_again() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    r.engine.input(&b(1), key('b')).unwrap();
+    assert_eq!(r.typed(), "ab");
+    r.frame(Frame::InputAck {
+        pane: pane(1),
+        offset: 1,
+        outcome: baud_proto::frame::InputOutcome::Taken,
+    });
+    // An ack changes nothing on screen.
+    assert_eq!(r.state(&b(1)), PaneState::Live);
+    r.engine.disconnected("gone".into());
+    r.wait(100);
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    // A server that forgot the stream gets nothing twice, and the shell
+    // hears that the "b" may be lost.
+    r.answer_subscribe_input(&sub, 2, 100, false, 0);
+    assert_eq!(r.typed(), "");
+    assert!(
+        r.engine
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::InputDiscarded { count: 1, .. }))
+    );
 }
 
 #[test]

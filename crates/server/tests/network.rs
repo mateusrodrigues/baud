@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
 use baud_proto::VersionRange;
-use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
+use baud_proto::frame::{self, Frame, FrameType, InputOutcome, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::SubscribeResult;
 use baud_proto::methods::session::{CellSize, SessionCreateResult};
 use baud_proto::methods::{Framing, HelloParams, Software};
@@ -326,6 +326,9 @@ struct Client {
     frame_errors: Vec<Value>,
     /// Notifications that came while waiting for a reply.
     notes: Vec<Value>,
+    /// Input acks that came while waiting for a reply: on QUIC they share
+    /// the control stream.
+    acks: Vec<(PaneHandle, u64, InputOutcome)>,
     /// The scope the hello reported (empty for a client made from a
     /// resync's replies).
     scope: String,
@@ -361,6 +364,7 @@ impl Client {
             next_id: 1,
             frame_errors: Vec::new(),
             notes: Vec::new(),
+            acks: Vec::new(),
             scope,
         })
     }
@@ -388,6 +392,11 @@ impl Client {
                         self.frame_errors.push(v["error"].clone());
                     }
                 }
+                Some(Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                }) => self.acks.push((pane, offset, outcome)),
                 Some(other) => return Err(format!("{other:?} on the control stream")),
                 None => return Err("the control stream ended".into()),
             }
@@ -1039,6 +1048,8 @@ async fn session_grant_stays_in_its_session() {
         v.frame_errors[0]["code"],
         json!(ErrorCode::PermissionDenied.code())
     );
+    // Acked as refused, on the control stream, ahead of the error.
+    assert_eq!(v.acks, [(vpane, 12, InputOutcome::Refused)]);
 
     let tsub: SubscribeResult =
         serde_json::from_value(t.ok("block.subscribe", json!({"block": mine.block})).await)
@@ -1783,6 +1794,7 @@ async fn resync_replies(r: Resynced) -> (Client, SubscribeResult) {
         next_id: 100,
         frame_errors: Vec::new(),
         notes: Vec::new(),
+        acks: Vec::new(),
         scope: String::new(),
     };
     (client, sub)
@@ -1964,6 +1976,7 @@ async fn zero_rtt_resync_is_scope_checked() {
         next_id: 100,
         frame_errors: Vec::new(),
         notes: Vec::new(),
+        acks: Vec::new(),
         scope: String::new(),
     };
     wait_for(|| net.get(|s| &s.handshakes) == handshakes + 1).await;
@@ -2084,6 +2097,7 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         next_id: 100,
         frame_errors: Vec::new(),
         notes: Vec::new(),
+        acks: Vec::new(),
         scope: String::new(),
     };
     read_output(&c, 0, "early-input\r\nearly-input").await;
@@ -2234,7 +2248,8 @@ async fn replayed_zero_rtt_resync_changes_nothing() {
     }
     assert_eq!(net.get(|s| &s.early_resyncs), 2);
     assert_eq!(answers[0], answers[1]);
-    assert_eq!(lists[0], lists[1]);
+    // The same sessions; only the events since (connections) differ.
+    assert_eq!(lists[0]["sessions"], lists[1]["sessions"]);
     assert!(!answers[0].snapshot && answers[0].offset == end);
 
     // Replay the last flight's ClientHello and 0-RTT packets (those under
@@ -2272,7 +2287,10 @@ async fn replayed_zero_rtt_resync_changes_nothing() {
     let r = connector.resync(&target, &request).await.unwrap();
     let (mut c, sub) = resync_replies(r).await;
     assert_eq!(sub, answers[0]);
-    assert_eq!(c.ok("session.list", json!({})).await, lists[0]);
+    assert_eq!(
+        c.ok("session.list", json!({})).await["sessions"],
+        lists[0]["sessions"]
+    );
     c.conn.close(0u32.into(), b"");
     net.stop();
 }

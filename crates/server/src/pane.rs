@@ -68,7 +68,7 @@
 //! [`Pty::spawn`], it runs what it is given.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -611,7 +611,53 @@ impl PaneInput {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
         self.0.push(bytes.into(), INPUT_QUEUE_LIMIT)
     }
+
+    /// How many bytes of input stream `stream` the pane has dealt with
+    /// (queued, dropped or refused): where a client that names it resumes.
+    /// 0 for a stream it hasn't seen, or has forgotten (it keeps the
+    /// [`MAX_INPUT_STREAMS`] used last).
+    pub fn stream_offset(&self, stream: &str) -> u64 {
+        let mut state = self.0.lock();
+        state.stream(stream).done
+    }
+
+    /// Writes the bytes at input offset `offset` of `stream` that the pane
+    /// hasn't dealt with yet, like [`write`](Self::write), and counts them
+    /// dealt with whatever becomes of them. Bytes it has dealt with are
+    /// skipped, so input sent again after a lost connection, on another
+    /// connection, isn't typed twice. Succeeds if nothing was left to write.
+    pub fn write_stream(&self, stream: &str, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let end = offset + bytes.len() as u64;
+        let mut state = self.0.lock();
+        let entry = state.stream(stream);
+        let skip = entry.done.saturating_sub(offset);
+        entry.done = entry.done.max(end);
+        if skip >= bytes.len() as u64 {
+            return Ok(());
+        }
+        let mut bytes = bytes;
+        bytes.drain(..skip as usize);
+        let pushed = push_locked(&mut state, bytes, INPUT_QUEUE_LIMIT);
+        drop(state);
+        if pushed.is_ok() {
+            self.0.ready.notify_one();
+        }
+        pushed
+    }
+
+    /// Counts input of `stream` up to `end` dealt with without writing it:
+    /// input the connection may not send.
+    pub fn skip_stream(&self, stream: &str, end: u64) {
+        let mut state = self.0.lock();
+        let entry = state.stream(stream);
+        entry.done = entry.done.max(end);
+    }
 }
+
+/// How many input streams a pane keeps track of: past this, the one used
+/// least recently is forgotten, and a client that names it again starts
+/// from 0. A client keeps one per pane, so few are ever in use.
+pub const MAX_INPUT_STREAMS: usize = 64;
 
 impl fmt::Debug for PaneInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -679,6 +725,61 @@ struct InputState {
     /// Bytes in `chunks`.
     bytes: usize,
     closed: bool,
+    /// Input streams by name ([`PaneInput::write_stream`]).
+    streams: HashMap<String, InputStream>,
+    /// Counts stream uses, to forget the one used least recently.
+    uses: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InputStream {
+    /// Bytes of the stream dealt with.
+    done: u64,
+    /// When it was last used, from [`InputState::uses`].
+    used: u64,
+}
+
+impl InputState {
+    /// The stream named `name`, made if it is new.
+    fn stream(&mut self, name: &str) -> &mut InputStream {
+        self.uses += 1;
+        let used = self.uses;
+        if !self.streams.contains_key(name) && self.streams.len() >= MAX_INPUT_STREAMS {
+            let oldest = self
+                .streams
+                .iter()
+                .min_by_key(|(_, s)| s.used)
+                .map(|(n, _)| n.clone());
+            if let Some(oldest) = oldest {
+                self.streams.remove(&oldest);
+            }
+        }
+        let entry = self.streams.entry(name.to_owned()).or_default();
+        entry.used = used;
+        entry
+    }
+}
+
+/// [`InputQueue::push`] with the lock held; the caller wakes the reader.
+fn push_locked(state: &mut InputState, bytes: Vec<u8>, limit: usize) -> io::Result<()> {
+    if state.closed {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "the pane's input is closed",
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if state.bytes > 0 && state.bytes + bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the pane's input queue is full",
+        ));
+    }
+    state.bytes += bytes.len();
+    state.chunks.push_back(bytes);
+    Ok(())
 }
 
 impl InputQueue {
@@ -698,23 +799,7 @@ impl InputQueue {
     /// A push into an empty queue always fits.
     fn push(&self, bytes: Vec<u8>, limit: usize) -> io::Result<()> {
         let mut state = self.lock();
-        if state.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the pane's input is closed",
-            ));
-        }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        if state.bytes > 0 && state.bytes + bytes.len() > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "the pane's input queue is full",
-            ));
-        }
-        state.bytes += bytes.len();
-        state.chunks.push_back(bytes);
+        push_locked(&mut state, bytes, limit)?;
         drop(state);
         self.ready.notify_one();
         Ok(())

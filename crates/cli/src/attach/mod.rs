@@ -141,6 +141,7 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
         block,
         scrollback: None,
         resume: None,
+        input_stream: None,
     })?;
     let pane = PaneStream::new(&sub).map_err(|e| Failure::Failed(e.to_string()))?;
 
@@ -479,6 +480,7 @@ impl Reader {
                             block,
                             scrollback: None,
                             resume: None,
+                            input_stream: None,
                         },
                         Waiting::Subscribe,
                     ),

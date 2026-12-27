@@ -7,6 +7,14 @@
       "description": "The block's ID.",
       "type": "string"
     },
+    "input_offset": {
+      "description": "The input offset this subscription's first input frame starts at:\nwith `input_stream`, the bytes of that stream the server has dealt\nwith (taken, dropped or refused; see the `input_ack` frame), else 0.",
+      "type": "integer",
+      "format": "uint64",
+      "default": 0,
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
     "offset": {
       "description": "The output offset the stream starts at: the snapshot's `seq`, and\nthe first output frame's (unless the server had to drop output\nsince). When resuming, the offset asked for.",
       "type": "integer",

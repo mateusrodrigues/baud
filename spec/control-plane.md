@@ -216,15 +216,21 @@ keep what events above it set even if they came before the answer.
 frames in the handshake; on a line-framed connection they fail with
 `method_not_found`. `block.subscribe` takes a block target, and optionally
 `scrollback` (the most lines of scrollback the snapshot carries, default
-0: the screen only) and `resume` (an output offset the client's terminal is already at).
+0: the screen only), `resume` (an output offset the client's terminal is
+already at) and `input_stream` (names the client's input to the block, so
+input offsets carry across connections).
 It answers with the block's ID, a pane handle for data plane frames, the
-output offset the stream starts at, and `snapshot`: whether a snapshot
-comes first (it does unless the server could resume from `resume`). A
+output offset the stream starts at, `snapshot`: whether a snapshot comes
+first (it does unless the server could resume from `resume`), and
+`input_offset`: where its input starts, how much of the named input stream
+the server has dealt with, or 0
+([data-plane.md](data-plane.md#input-acks)). A
 client that falls behind later gets a snapshot-on-lag, which can also cut a
 resume's replay short ([data-plane.md](data-plane.md#snapshot-on-lag)).
 Subscribing twice to one block on one connection is `invalid_params`, as is
-a block with no running program (restored, not yet resumed) and a `resume`
-past the pane's current offset. Unsubscribing a handle that is retired,
+a block with no running program (restored, not yet resumed), a `resume`
+past the pane's current offset, and an `input_stream` that isn't 1 to 64
+ASCII letters, digits, `-` and `_`. Unsubscribing a handle that is retired,
 because it was already unsubscribed or its block closed, is
 `invalid_params`; a block that closed still gets its `closed` frame. See
 [data-plane.md](data-plane.md#attach) for what follows on the data plane.
