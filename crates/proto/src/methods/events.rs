@@ -1,6 +1,7 @@
 //! `events.*`: event subscriptions. A client subscribes to the server's
-//! state changes (sessions, windows and blocks made and closed, titles,
-//! program status, exits, clients) and the server pushes each as an
+//! state changes (sessions, windows and blocks made and closed, layouts,
+//! focus, labels, titles, program status, exits, clients) and the server
+//! pushes each as an
 //! `events.event` notification on the same connection.
 //!
 //! `events.subscribe` and `events.unsubscribe` need a connection that
@@ -27,7 +28,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::session::CellSize;
+use super::session::{CellArea, CellSize};
 use super::{Access, Method, ServerNotification, Target};
 
 /// The most event subscriptions one connection may hold at once.
@@ -47,6 +48,9 @@ pub enum EventKind {
     WindowCreated,
     WindowClosed,
     WindowResized,
+    LayoutChanged,
+    FocusChanged,
+    ActiveWindowChanged,
     BlockCreated,
     BlockClosed,
     BlockMoved,
@@ -65,12 +69,15 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every kind, in the order the enum lists them.
-    pub const ALL: [EventKind; 19] = [
+    pub const ALL: [EventKind; 22] = [
         Self::SessionCreated,
         Self::SessionClosed,
         Self::WindowCreated,
         Self::WindowClosed,
         Self::WindowResized,
+        Self::LayoutChanged,
+        Self::FocusChanged,
+        Self::ActiveWindowChanged,
         Self::BlockCreated,
         Self::BlockClosed,
         Self::BlockMoved,
@@ -95,6 +102,9 @@ impl EventKind {
             Self::WindowCreated => "window_created",
             Self::WindowClosed => "window_closed",
             Self::WindowResized => "window_resized",
+            Self::LayoutChanged => "layout_changed",
+            Self::FocusChanged => "focus_changed",
+            Self::ActiveWindowChanged => "active_window_changed",
             Self::BlockCreated => "block_created",
             Self::BlockClosed => "block_closed",
             Self::BlockMoved => "block_moved",
@@ -137,10 +147,37 @@ pub enum Event {
     /// A window was closed.
     WindowClosed { session: String, window: String },
     /// A window's size in cells changed. Every window of a session gets one.
+    /// A `layout_changed` with the new cell rects follows.
     WindowResized {
         session: String,
         window: String,
         size: CellSize,
+    },
+    /// Where a window's blocks sit changed: a block was split off, closed or
+    /// moved, a divider moved, or the window was resized. Also sent for a
+    /// new window. It has the whole layout, as `session.list` gives it, so
+    /// it replaces whatever the client had.
+    LayoutChanged {
+        session: String,
+        window: String,
+        size: CellSize,
+        /// The size the blocks are laid out at (see `session.list`).
+        effective_size: CellSize,
+        /// Every block of the window, in reading order.
+        blocks: Vec<BlockArea>,
+    },
+    /// A window's focused block changed. Also sent for a new window.
+    FocusChanged {
+        session: String,
+        window: String,
+        /// The block that has the focus now.
+        block: String,
+    },
+    /// A session's active window changed. Also sent for a new session.
+    ActiveWindowChanged {
+        session: String,
+        /// The window that is active now.
+        window: String,
     },
     /// A block (pane) was created.
     BlockCreated {
@@ -175,8 +212,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// An object's label was set, or cleared (`label` left out).
+    /// A session's, window's or block's label was set, or cleared (`label`
+    /// left out). Also sent for a new object made with a label.
     LabelChanged {
+        /// The session the object is, or is in.
+        session: String,
+        /// The object's ID, whose `<kind>:` prefix says what it is.
         object: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
@@ -249,6 +290,9 @@ impl Event {
             Self::WindowCreated { .. } => EventKind::WindowCreated,
             Self::WindowClosed { .. } => EventKind::WindowClosed,
             Self::WindowResized { .. } => EventKind::WindowResized,
+            Self::LayoutChanged { .. } => EventKind::LayoutChanged,
+            Self::FocusChanged { .. } => EventKind::FocusChanged,
+            Self::ActiveWindowChanged { .. } => EventKind::ActiveWindowChanged,
             Self::BlockCreated { .. } => EventKind::BlockCreated,
             Self::BlockClosed { .. } => EventKind::BlockClosed,
             Self::BlockMoved { .. } => EventKind::BlockMoved,
@@ -265,6 +309,14 @@ impl Event {
             Self::ClientDetached { .. } => EventKind::ClientDetached,
         }
     }
+}
+
+/// A block's place in its window's layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockArea {
+    pub block: String,
+    /// Its cell rect within the window's effective size.
+    pub area: CellArea,
 }
 
 /// An OSC 7501 state.

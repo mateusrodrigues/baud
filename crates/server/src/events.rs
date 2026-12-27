@@ -64,8 +64,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    BlockId, ClientId, Label, Model, NewSession, NewWindow, ObjectId, Removed, SessionId, Size,
-    WindowId,
+    BlockId, CellRect, ClientId, Label, Model, NewSession, NewWindow, ObjectId, Removed, SessionId,
+    Size, WindowId,
 };
 
 /// Queue length of a subscription made with [`EventBus::subscribe`].
@@ -114,8 +114,11 @@ pub enum Event {
         session: SessionId,
         window: WindowId,
     },
-    /// An object's label was set (`Some`) or cleared (`None`).
+    /// A session's, window's or block's label was set (`Some`) or cleared
+    /// (`None`), or the object was made with one. `session` is the session
+    /// the object is, or is in.
     LabelChanged {
+        session: SessionId,
         object: ObjectId,
         label: Option<Label>,
     },
@@ -127,11 +130,35 @@ pub enum Event {
     /// smaller than its layout's minimum is laid out larger
     /// ([`Window::effective_size`](crate::model::Window::effective_size));
     /// that size also changes with splits and closes, which don't change
-    /// `size` and have their own events, so read it with the layout.
+    /// `size`, so it comes with the layout, in the
+    /// [`LayoutChanged`](Event::LayoutChanged) that follows.
     WindowResized {
         session: SessionId,
         window: WindowId,
         size: Size,
+    },
+    /// Where the window's blocks sit in cells changed (a split, a close, a
+    /// move, a divider, a resize), or the window is new. Carries the whole
+    /// layout: [`Window::size`](crate::model::Window::size),
+    /// [`Window::effective_size`](crate::model::Window::effective_size) and
+    /// [`Window::cells`](crate::model::Window::cells).
+    LayoutChanged {
+        session: SessionId,
+        window: WindowId,
+        size: Size,
+        effective_size: Size,
+        cells: Vec<(BlockId, CellRect)>,
+    },
+    /// The window's focus moved to `block`, or the window is new.
+    FocusChanged {
+        session: SessionId,
+        window: WindowId,
+        block: BlockId,
+    },
+    /// The session's active window is now `window`, or the session is new.
+    ActiveWindowChanged {
+        session: SessionId,
+        window: WindowId,
     },
 
     // Pane state, reported by the block's terminal. Each names the block's
@@ -226,6 +253,9 @@ pub enum EventKind {
     BlockMoved,
     LabelChanged,
     WindowResized,
+    LayoutChanged,
+    FocusChanged,
+    ActiveWindowChanged,
     TitleChanged,
     StatusChanged,
     ResumeChanged,
@@ -319,6 +349,9 @@ impl Event {
             Self::BlockMoved { .. } => EventKind::BlockMoved,
             Self::LabelChanged { .. } => EventKind::LabelChanged,
             Self::WindowResized { .. } => EventKind::WindowResized,
+            Self::LayoutChanged { .. } => EventKind::LayoutChanged,
+            Self::FocusChanged { .. } => EventKind::FocusChanged,
+            Self::ActiveWindowChanged { .. } => EventKind::ActiveWindowChanged,
             Self::TitleChanged { .. } => EventKind::TitleChanged,
             Self::StatusChanged { .. } => EventKind::StatusChanged,
             Self::ResumeChanged { .. } => EventKind::ResumeChanged,
@@ -333,7 +366,8 @@ impl Event {
     }
 
     /// The objects this event names, which [`Filter::object`] matches
-    /// against. Pane events name their block, its session and its window.
+    /// against. Pane events name their block, its session and its window; a
+    /// layout names its window, not every block in it.
     pub fn objects(&self) -> impl Iterator<Item = ObjectId> {
         let ids = match *self {
             Self::SessionCreated { session } | Self::SessionClosed { session } => {
@@ -341,7 +375,11 @@ impl Event {
             }
             Self::WindowCreated { session, window }
             | Self::WindowClosed { session, window }
+            | Self::ActiveWindowChanged { session, window }
             | Self::WindowResized {
+                session, window, ..
+            }
+            | Self::LayoutChanged {
                 session, window, ..
             } => pad([session.into(), window.into()]),
             Self::BlockCreated {
@@ -350,6 +388,11 @@ impl Event {
                 block,
             }
             | Self::BlockClosed {
+                session,
+                window,
+                block,
+            }
+            | Self::FocusChanged {
                 session,
                 window,
                 block,
@@ -367,7 +410,9 @@ impl Event {
                 session.into(),
                 window.into(),
             ]),
-            Self::LabelChanged { object, .. } => pad([object]),
+            Self::LabelChanged {
+                session, object, ..
+            } => pad([session.into(), object]),
             Self::TitleChanged {
                 session,
                 window,

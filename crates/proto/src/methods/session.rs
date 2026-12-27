@@ -314,6 +314,130 @@ impl Method for NewWindow {
     type Result = NewWindowResult;
 }
 
+// ---- session.select_window ----
+
+/// `session.select_window`: make a window its session's active one, the one
+/// clients show. Every client of the session sees the change.
+pub struct SelectWindow;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectWindowParams {
+    /// Target: the window to make active.
+    pub window: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectWindowResult {
+    /// The window's session.
+    pub session: String,
+    /// The window `window` resolved to.
+    pub window: String,
+}
+
+impl Method for SelectWindow {
+    const NAME: &'static str = "session.select_window";
+    const ACCESS: Access = Access::Input(Target::WindowParam);
+    const SUMMARY: &'static str = "Make a window its session's active one";
+    type Params = SelectWindowParams;
+    type Result = SelectWindowResult;
+}
+
+// ---- session.focus_block ----
+
+/// `session.focus_block`: give a block its window's focus, and make that
+/// window its session's active one. Every client of the session sees the
+/// change.
+pub struct FocusBlock;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusBlockParams {
+    /// Target: the block to focus.
+    pub block: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusBlockResult {
+    /// The block's session.
+    pub session: String,
+    /// The block's window, now active.
+    pub window: String,
+    /// The block `block` resolved to.
+    pub block: String,
+}
+
+impl Method for FocusBlock {
+    const NAME: &'static str = "session.focus_block";
+    const ACCESS: Access = Access::Input(Target::BlockParam);
+    const SUMMARY: &'static str = "Focus a block and make its window active";
+    type Params = FocusBlockParams;
+    type Result = FocusBlockResult;
+}
+
+// ---- session.set_label ----
+
+/// `session.set_label`: set or clear a session's label.
+pub struct SetLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelParams {
+    /// Target: the session to label.
+    pub session: String,
+    /// The new label (same rules as in `session.create`). Left out: clear
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelResult {
+    /// The session `session` resolved to.
+    pub session: String,
+}
+
+impl Method for SetLabel {
+    const NAME: &'static str = "session.set_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a session's label";
+    type Params = SetLabelParams;
+    type Result = SetLabelResult;
+}
+
+// ---- session.set_window_label ----
+
+/// `session.set_window_label`: set or clear a window's label.
+pub struct SetWindowLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetWindowLabelParams {
+    /// Target: the window to label.
+    pub window: String,
+    /// The new label (same rules as a session's). Left out: clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetWindowLabelResult {
+    /// The window `window` resolved to.
+    pub window: String,
+}
+
+impl Method for SetWindowLabel {
+    const NAME: &'static str = "session.set_window_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a window's label";
+    type Params = SetWindowLabelParams;
+    type Result = SetWindowLabelResult;
+}
+
 // ---- session.new_split ----
 
 /// `session.new_split`: split a block and put a new block on one side. The

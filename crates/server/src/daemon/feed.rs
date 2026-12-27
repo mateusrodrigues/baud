@@ -29,8 +29,8 @@ use std::time::Duration;
 use baud_proto::Notification;
 use baud_proto::frame::Frame;
 use baud_proto::methods::events as wire;
-use baud_proto::methods::session::CellSize;
 
+use super::core::{cell_area, cell_size};
 use super::data::Outbox;
 use super::log;
 use crate::events::{Delivery, Event, Subscription, TryRecvError};
@@ -134,9 +134,6 @@ pub(super) fn reaches(event: &Event, session: SessionId) -> bool {
             names_it = true;
         }
     }
-    // A label change names only its object: a session's must be this one.
-    // (No call sets labels yet; a window's or block's label change can't
-    // be placed without the model, so it doesn't go out.)
     names_it
 }
 
@@ -166,10 +163,39 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
         } => W::WindowResized {
             session: s(session),
             window: s(window),
-            size: CellSize {
-                cols: size.cols,
-                rows: size.rows,
-            },
+            size: cell_size(*size),
+        },
+        Event::LayoutChanged {
+            session,
+            window,
+            size,
+            effective_size,
+            cells,
+        } => W::LayoutChanged {
+            session: s(session),
+            window: s(window),
+            size: cell_size(*size),
+            effective_size: cell_size(*effective_size),
+            blocks: cells
+                .iter()
+                .map(|(block, area)| wire::BlockArea {
+                    block: s(block),
+                    area: cell_area(*area),
+                })
+                .collect(),
+        },
+        Event::FocusChanged {
+            session,
+            window,
+            block,
+        } => W::FocusChanged {
+            session: s(session),
+            window: s(window),
+            block: s(block),
+        },
+        Event::ActiveWindowChanged { session, window } => W::ActiveWindowChanged {
+            session: s(session),
+            window: s(window),
         },
         Event::BlockCreated {
             session,
@@ -202,7 +228,12 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
             session: s(session),
             window: s(window),
         },
-        Event::LabelChanged { object, label } => W::LabelChanged {
+        Event::LabelChanged {
+            session,
+            object,
+            label,
+        } => W::LabelChanged {
+            session: s(session),
             object: s(object),
             label: label.as_ref().map(|l| l.as_str().to_owned()),
         },
@@ -340,6 +371,9 @@ pub(super) fn bus_kind(kind: wire::EventKind) -> crate::events::EventKind {
         K::WindowCreated => B::WindowCreated,
         K::WindowClosed => B::WindowClosed,
         K::WindowResized => B::WindowResized,
+        K::LayoutChanged => B::LayoutChanged,
+        K::FocusChanged => B::FocusChanged,
+        K::ActiveWindowChanged => B::ActiveWindowChanged,
         K::BlockCreated => B::BlockCreated,
         K::BlockClosed => B::BlockClosed,
         K::BlockMoved => B::BlockMoved,
@@ -424,12 +458,14 @@ mod tests {
         assert!(reaches(&moved(mine, mine), mine));
         assert!(!reaches(&moved(mine, other), mine));
         assert!(!reaches(&moved(other, mine), mine));
-        let label = |object: ObjectId| Event::LabelChanged {
+        let label = |session, object: ObjectId| Event::LabelChanged {
+            session,
             object,
             label: None,
         };
-        assert!(reaches(&label(mine.into()), mine));
-        assert!(!reaches(&label(other.into()), mine));
-        assert!(!reaches(&label(block.into()), mine));
+        assert!(reaches(&label(mine, mine.into()), mine));
+        assert!(reaches(&label(mine, block.into()), mine));
+        assert!(!reaches(&label(other, other.into()), mine));
+        assert!(!reaches(&label(other, block.into()), mine));
     }
 }

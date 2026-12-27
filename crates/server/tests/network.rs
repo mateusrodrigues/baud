@@ -592,6 +592,12 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
             json!({"block": "no-such-block", "direction": "right", "delta": 0.1})
         }
         "session.close_block" => json!({"block": "no-such-block"}),
+        // The granted session's one window, already active.
+        "session.select_window" => json!({"window": "1"}),
+        "session.focus_block" => json!({"block": block}),
+        "session.set_label" => json!({"session": "no-such-session"}),
+        "session.set_window_label" => json!({"window": "no-such-window"}),
+        "block.set_label" => json!({"block": "no-such-block"}),
         "block.subscribe" => json!({"block": block}),
         "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
         "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
@@ -822,7 +828,8 @@ async fn session_grant_stays_in_its_session() {
         serde_json::from_value(a.ok("session.create", json!({"label": "mine"})).await).unwrap();
     let other: SessionCreateResult =
         serde_json::from_value(a.ok("session.create", json!({"label": "other"})).await).unwrap();
-    // A labelled block in the other session, and a second window there.
+    // A labelled block in the other session, and a second, labelled window
+    // there.
     let secret = a
         .ok(
             "session.new_split",
@@ -832,8 +839,11 @@ async fn session_grant_stays_in_its_session() {
         .as_str()
         .unwrap()
         .to_owned();
-    a.ok("session.new_window", json!({"session": other.session}))
-        .await;
+    a.ok(
+        "session.new_window",
+        json!({"session": other.session, "label": "logs"}),
+    )
+    .await;
     let uuid = mine.session.strip_prefix("session:").unwrap();
     net.set_devices(&[
         (admin.public_key(), "full"),
@@ -895,8 +905,9 @@ async fn session_grant_stays_in_its_session() {
                 ("block.capture", json!({"block": target})),
                 ("events.subscribe", json!({"block": target})),
                 ("block.send", json!({"block": target, "text": "x"})),
+                ("session.focus_block", json!({"block": target})),
             ] {
-                if method == "block.send" && !typist {
+                if matches!(method, "block.send" | "session.focus_block") && !typist {
                     // A read-only grant is refused before the target.
                     continue;
                 }
@@ -926,6 +937,9 @@ async fn session_grant_stays_in_its_session() {
                 json!({"block": mine.block, "direction": "down"}),
             ),
             ("session.create", json!({})),
+            ("session.set_label", json!({"session": mine.session})),
+            ("session.set_window_label", json!({"window": mine.window})),
+            ("block.set_label", json!({"block": mine.block})),
         ] {
             let e = c.err(method, params).await;
             assert_eq!(
@@ -933,6 +947,37 @@ async fn session_grant_stays_in_its_session() {
                 json!(ErrorCode::PermissionDenied.code()),
                 "{method}: {e}"
             );
+        }
+        // Selecting a window needs input, and resolves the window within
+        // the grant.
+        for target in [
+            other.window.as_str(),
+            "logs",
+            "window:0193a000-0000-7000-8000-000000000000",
+            "nothing",
+        ] {
+            let e = c
+                .err("session.select_window", json!({"window": target}))
+                .await;
+            assert_eq!(
+                e["code"],
+                json!(ErrorCode::PermissionDenied.code()),
+                "session.select_window {target}: {e}"
+            );
+            if std::ptr::eq(device, &typist) {
+                assert_eq!(
+                    e["message"],
+                    json!(format!(
+                        "{target:?} names no window this device's session grant reaches"
+                    ))
+                );
+            }
+        }
+        if std::ptr::eq(device, &typist) {
+            let r = c.ok("session.select_window", json!({"window": "1"})).await;
+            assert_eq!(r["window"], json!(mine.window));
+            let r = c.ok("session.focus_block", json!({"block": "1"})).await;
+            assert_eq!(r["block"], json!(mine.block));
         }
         // Attaching resolves the session within the grant too.
         for target in [other.session.as_str(), "other", "nothing"] {

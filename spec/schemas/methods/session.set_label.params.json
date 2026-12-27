@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetLabelParams",
+  "type": "object",
+  "properties": {
+    "label": {
+      "description": "The new label (same rules as in `session.create`). Left out: clear\nit.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session": {
+      "description": "Target: the session to label.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session"
+  ]
+}
