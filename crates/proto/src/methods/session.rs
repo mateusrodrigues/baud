@@ -66,6 +66,39 @@ pub struct CellSize {
     pub rows: u16,
 }
 
+/// The largest pane, on each side: an 8K screen full of 4 pixel wide cells
+/// fits. A size field goes to 65,535 by 65,535, whose terminal would take
+/// all the memory there is, so the server holds windows to this and
+/// clients refuse panes past it.
+pub const MAX_PANE_SIDE: u16 = 4096;
+
+/// The largest pane, in cells.
+pub const MAX_PANE_CELLS: u32 = 1 << 22;
+
+impl CellSize {
+    /// Whether a pane of this size is one to make a terminal for: neither
+    /// side 0 or past [`MAX_PANE_SIDE`], and at most [`MAX_PANE_CELLS`].
+    pub fn fits(self) -> bool {
+        let side = 1..=MAX_PANE_SIDE;
+        side.contains(&self.cols)
+            && side.contains(&self.rows)
+            && u32::from(self.cols) * u32::from(self.rows) <= MAX_PANE_CELLS
+    }
+
+    /// This size held to the limits: each side to [`MAX_PANE_SIDE`], then
+    /// the rows to what [`MAX_PANE_CELLS`] leaves for the columns. Sides of
+    /// 0 stay 0.
+    pub fn capped(self) -> CellSize {
+        let cols = self.cols.min(MAX_PANE_SIDE);
+        let mut rows = self.rows.min(MAX_PANE_SIDE);
+        if cols > 0 && u32::from(cols) * u32::from(rows) > MAX_PANE_CELLS {
+            // At most 4096, since cols is at least 1024 here.
+            rows = (MAX_PANE_CELLS / u32::from(cols)) as u16;
+        }
+        CellSize { cols, rows }
+    }
+}
+
 /// A block's area in whole cells, from its window's top left corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -516,7 +516,13 @@ server drops a refused one, and the first time answers with a
 Clients with no viewport don't count. When no attached client has one
 (under latest active or smallest), the windows keep the size they have;
 a new session starts at 80x24 (or the fixed size), and a new window takes
-its session's size. The server's default policy comes from its config; a
+its session's size. Whatever the policy picks is held to the largest pane: at
+most 4096 cells a side and 4,194,304 (2^22) in all. Past that, each side is
+cut to 4096, then the rows to what the cell limit leaves for the columns
+(a 65535x65535 viewport gives 4096x1024 windows). The server clamps rather
+than refuse the frame, so the client gets the largest window there is and
+scales it; a terminal that size would take all the memory there is. A
+client refuses a pane past these limits (`CellSize::fits` in `baud-proto`). The server's default policy comes from its config; a
 per-session override is saved with the session (no call sets it yet).
 
 ### What a client renders at

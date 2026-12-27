@@ -670,6 +670,7 @@ impl Core {
             SizePolicy::Fixed(size) => size,
             _ => DEFAULT_WINDOW_SIZE,
         }
+        .capped()
         .max(MIN_BLOCK);
         let live = self.spawn(&cmd, size)?;
         let new = self.model.create_session(label);

@@ -18,17 +18,10 @@ use baud_proto::methods::session::CellSize;
 /// more would only eat memory.
 pub const MAX_SNAPSHOT: usize = 64 << 20;
 
-/// The largest pane a client makes a terminal for: on each side, and in
-/// all. An 8K screen full of 4 pixel wide cells fits. A size field goes to
-/// 65,535 by 65,535, whose terminal would take all the memory there is.
-const MAX_SIDE: u16 = 4096;
-const MAX_CELLS: u32 = 1 << 22;
-
+/// Whether to make a terminal for a pane of `size`: the server holds
+/// windows to the limits, so a pane past them means a broken server.
 fn size_ok(size: CellSize) -> bool {
-    let side = 1..=MAX_SIDE;
-    side.contains(&size.cols)
-        && side.contains(&size.rows)
-        && u32::from(size.cols) * u32::from(size.rows) <= MAX_CELLS
+    size.fits()
 }
 
 /// How much input goes in one frame. Small enough that a large paste

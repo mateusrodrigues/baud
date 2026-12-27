@@ -22,6 +22,20 @@ impl Size {
         Self { cols, rows }
     }
 
+    /// This size held to the largest pane a client takes
+    /// ([`CellSize::capped`]): a viewport can say 65,535 by 65,535, and
+    /// terminals that size would take all the memory there is.
+    ///
+    /// [`CellSize::capped`]: baud_proto::methods::session::CellSize::capped
+    pub fn capped(self) -> Size {
+        let c = baud_proto::methods::session::CellSize {
+            cols: self.cols,
+            rows: self.rows,
+        }
+        .capped();
+        Size::new(c.cols, c.rows)
+    }
+
     /// The larger of each dimension.
     pub fn max(self, other: Size) -> Size {
         Size::new(self.cols.max(other.cols), self.rows.max(other.rows))
