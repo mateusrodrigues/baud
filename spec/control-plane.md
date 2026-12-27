@@ -332,7 +332,8 @@ sent only when something did change:
   `session.list` once and then applies the events in order stays up to
   date without reading it again, unless it lags. Events from before the
   read may still arrive after its answer; the ones after them put the
-  client right.
+  client right. One that arrives while the read is under way may be newer
+  than its answer, so the client then reads once more.
 - One call's events come together, in this order: objects closed or made,
   window sizes, then for each session its label, each window's label,
   blocks' labels, layout and focus, and last its active window.

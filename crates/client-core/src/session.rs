@@ -1,15 +1,16 @@
 //! The server's sessions, windows and blocks, as this client last heard.
 //!
 //! The server lists them whole (`session.list`) and then says what changes
-//! (`events.event`). An event that only sets something (a title, a label)
-//! is applied as it comes. One that changes what there is or how it is laid
-//! out names the objects but not the new layout, so it makes the model
-//! *stale* instead: [`SessionModel::apply`] says so, and the
+//! (`events.event`). An event that says how things are now (a title, a
+//! label, the focus, the layout of blocks the model has) is applied as it
+//! comes. One that changes what there is names the objects but doesn't
+//! describe them, so it makes the model *stale* instead:
+//! [`SessionModel::apply`] says so, and the
 //! [`Engine`](crate::engine::Engine) lists again.
 
 use std::collections::HashMap;
 
-use baud_proto::methods::events::Event;
+use baud_proto::methods::events::{BlockArea, Event};
 use baud_proto::methods::session::{CellArea, CellSize, SessionInfo};
 
 use crate::ids::{BlockId, SessionId, WindowId};
@@ -182,7 +183,29 @@ impl SessionModel {
                 let cwd = (!cwd.is_empty()).then(|| cwd.clone());
                 self.set_extra(block, |e| e.cwd = cwd)
             }
-            Event::LabelChanged { object, label } => self.set_label(object, label),
+            Event::LabelChanged { object, label, .. } => self.set_label(object, label),
+            Event::LayoutChanged {
+                window,
+                effective_size,
+                blocks,
+                ..
+            } => self.set_layout(window, *effective_size, blocks),
+            Event::FocusChanged { window, block, .. } => {
+                let block = BlockId::from(block.as_str());
+                match self.window_mut(window) {
+                    Some(w) if w.blocks.iter().any(|b| b.id == block) => set(&mut w.focused, block),
+                    _ => Change::Stale,
+                }
+            }
+            Event::ActiveWindowChanged { session, window } => {
+                let window = WindowId::from(window.as_str());
+                match self.sessions.iter_mut().find(|s| s.id.as_str() == session) {
+                    Some(s) if s.windows.iter().any(|w| w.id == window) => {
+                        set(&mut s.active_window, window)
+                    }
+                    _ => Change::Stale,
+                }
+            }
             Event::StatusChanged { .. }
             | Event::ResumeChanged { .. }
             | Event::ProcessExited { .. }
@@ -218,31 +241,64 @@ impl SessionModel {
         }
     }
 
+    fn window_mut(&mut self, id: &str) -> Option<&mut Window> {
+        self.sessions
+            .iter_mut()
+            .flat_map(|s| &mut s.windows)
+            .find(|w| w.id.as_str() == id)
+    }
+
+    /// Lays a window out anew. Stale if the layout has other blocks than
+    /// the model: it says where they are, not what they are.
+    fn set_layout(&mut self, window: &str, size: CellSize, areas: &[BlockArea]) -> Change {
+        let Some(w) = self.window_mut(window) else {
+            return Change::Stale;
+        };
+        if areas.len() != w.blocks.len() {
+            return Change::Stale;
+        }
+        let mut blocks = Vec::with_capacity(areas.len());
+        for a in areas {
+            let Some(b) = w.blocks.iter().find(|b| b.id.as_str() == a.block) else {
+                return Change::Stale;
+            };
+            blocks.push(Block {
+                area: a.area,
+                ..b.clone()
+            });
+        }
+        match (set(&mut w.size, size), set(&mut w.blocks, blocks)) {
+            (Change::None, Change::None) => Change::None,
+            _ => Change::Updated,
+        }
+    }
+
     fn set_label(&mut self, object: &str, label: &Option<String>) -> Change {
         for s in &mut self.sessions {
             if s.id.as_str() == object {
-                return set(&mut s.label, label);
+                return set(&mut s.label, label.clone());
             }
             for w in &mut s.windows {
                 if w.id.as_str() == object {
-                    return set(&mut w.label, label);
+                    return set(&mut w.label, label.clone());
                 }
                 if let Some(b) = w.blocks.iter_mut().find(|b| b.id.as_str() == object) {
-                    return set(&mut b.label, label);
+                    return set(&mut b.label, label.clone());
                 }
             }
         }
         // Something the model doesn't have yet; the list that has it is on
         // its way.
-        fn set(slot: &mut Option<String>, label: &Option<String>) -> Change {
-            if slot == label {
-                return Change::None;
-            }
-            slot.clone_from(label);
-            Change::Updated
-        }
         Change::None
     }
+}
+
+fn set<T: PartialEq>(slot: &mut T, value: T) -> Change {
+    if *slot == value {
+        return Change::None;
+    }
+    *slot = value;
+    Change::Updated
 }
 
 #[cfg(test)]
@@ -350,6 +406,7 @@ mod tests {
         let mut m = SessionModel::default();
         m.replace(list(&["block:1"]), true);
         let label = |object: &str, label: Option<&str>| Event::LabelChanged {
+            session: "session:1".into(),
             object: object.into(),
             label: label.map(Into::into),
         };
@@ -366,7 +423,82 @@ mod tests {
     }
 
     #[test]
-    fn layout_events_only_say_the_model_is_stale() {
+    fn layouts_focus_and_the_active_window_apply_to_known_objects() {
+        let mut m = SessionModel::default();
+        let mut l = list(&["block:1", "block:2"]);
+        let mut second = l[0].windows[0].clone();
+        second.id = "window:2".into();
+        second.focused = "block:3".into();
+        second.blocks.truncate(1);
+        second.blocks[0].id = "block:3".into();
+        l[0].windows.push(second);
+        m.replace(l, true);
+        m.apply(&title("block:1", "vim"));
+
+        let area = |row| CellArea {
+            col: 0,
+            row,
+            cols: 100,
+            rows: 15,
+        };
+        let layout = |window: &str, blocks: &[(&str, CellArea)]| Event::LayoutChanged {
+            session: "session:1".into(),
+            window: window.into(),
+            size: SIZE,
+            effective_size: CellSize {
+                cols: 100,
+                rows: 30,
+            },
+            blocks: blocks
+                .iter()
+                .map(|&(b, area)| BlockArea {
+                    block: b.into(),
+                    area,
+                })
+                .collect(),
+        };
+        let swapped = layout("window:1", &[("block:2", area(0)), ("block:1", area(15))]);
+        assert_eq!(m.apply(&swapped), Change::Updated);
+        assert_eq!(m.apply(&swapped), Change::None);
+        let w = &m.sessions()[0].windows[0];
+        assert_eq!((w.size.cols, w.size.rows), (100, 30));
+        let blocks: Vec<_> = w.blocks.iter().map(|b| (b.id.as_str(), b.area)).collect();
+        assert_eq!(blocks, [("block:2", area(0)), ("block:1", area(15))]);
+        assert_eq!(title_of(&m, "block:1").as_deref(), Some("vim"));
+
+        let focus = |window: &str, block: &str| Event::FocusChanged {
+            session: "session:1".into(),
+            window: window.into(),
+            block: block.into(),
+        };
+        assert_eq!(m.apply(&focus("window:1", "block:2")), Change::Updated);
+        assert_eq!(m.apply(&focus("window:1", "block:2")), Change::None);
+        assert_eq!(m.sessions()[0].windows[0].focused.as_str(), "block:2");
+
+        let active = |window: &str| Event::ActiveWindowChanged {
+            session: "session:1".into(),
+            window: window.into(),
+        };
+        assert_eq!(m.apply(&active("window:2")), Change::Updated);
+        assert_eq!(m.sessions()[0].active_window.as_str(), "window:2");
+
+        // Anything the model doesn't have: only a list describes it.
+        let before = m.sessions().to_vec();
+        for e in [
+            layout("window:9", &[("block:1", area(0))]),
+            layout("window:1", &[("block:1", area(0))]),
+            layout("window:1", &[("block:1", area(0)), ("block:9", area(15))]),
+            focus("window:1", "block:3"),
+            focus("window:9", "block:1"),
+            active("window:9"),
+        ] {
+            assert_eq!(m.apply(&e), Change::Stale, "{e:?}");
+        }
+        assert_eq!(m.sessions(), before);
+    }
+
+    #[test]
+    fn a_closed_block_only_says_the_model_is_stale() {
         let mut m = SessionModel::default();
         m.replace(list(&["block:1"]), true);
         let e = Event::BlockClosed {

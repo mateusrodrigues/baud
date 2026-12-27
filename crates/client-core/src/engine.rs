@@ -908,6 +908,19 @@ impl Engine {
             Change::Updated => self.sessions_changed(),
             Change::Stale => self.refresh(),
         }
+        // The list under way may be from before this and still come after
+        // it: list again then. (Titles aren't in lists.)
+        if self.listing
+            && matches!(
+                event,
+                events::Event::LabelChanged { .. }
+                    | events::Event::LayoutChanged { .. }
+                    | events::Event::FocusChanged { .. }
+                    | events::Event::ActiveWindowChanged { .. }
+            )
+        {
+            self.stale = true;
+        }
         match event {
             events::Event::StatusChanged {
                 session,
