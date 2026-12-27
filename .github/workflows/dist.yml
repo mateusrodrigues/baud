@@ -30,6 +30,7 @@ env:
 
 jobs:
   build:
+    name: build (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +69,9 @@ jobs:
       # when the pinned versions are already there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: dist-${{ matrix.arch }}
+          # The tools' versions too: rust-cache keys on Cargo.lock, not on
+          # what's in ~/.cargo/bin.
+          key: dist-${{ matrix.arch }}-${{ env.CARGO_ZIGBUILD }}-${{ env.CARGO_CYCLONEDX }}
       - run: |
           cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD" --locked
           cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX" --locked

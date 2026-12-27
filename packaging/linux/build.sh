@@ -33,8 +33,10 @@ for tool in cargo-zigbuild zig nfpm cargo-cyclonedx readelf; do
 done
 
 crate_version() {
-	# path+file:///.../crates/server#baud-server@0.1.0, or ...#0.1.0
-	cargo pkgid --offline -p "$1" | sed 's/.*[#@]//'
+	# path+file:///.../crates/server#baud-server@0.1.0, or ...#0.1.0. Not a
+	# pipeline: sh has no pipefail, so a failed pkgid would pass as "".
+	id=$(cargo pkgid --offline -p "$1")
+	printf '%s\n' "${id##*[#@]}"
 }
 server_version=$(crate_version baud-server)
 cli_version=$(crate_version baud-cli)

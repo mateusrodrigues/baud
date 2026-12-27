@@ -34,7 +34,10 @@ cleanup() {
 	fi
 	rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+# cleanup runs once, on exit; a signal exits with its status.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -m 0700 "$tmp/run" "$tmp/state"
 # --no-resume: CI runs as root in some containers, where the server refuses
