@@ -294,10 +294,6 @@ pub struct Engine {
     listing: bool,
     stale: bool,
     status: StatusModel,
-    /// Stamps status records, newest highest. Only this client's: events
-    /// don't carry the server's numbers, which a quick reply will have to
-    /// name (#68).
-    status_seq: u64,
     panes: HashMap<BlockId, Pane>,
     handles: HashMap<PaneHandle, BlockId>,
     pending: HashMap<i64, Pending>,
@@ -329,7 +325,6 @@ impl Engine {
             listing: false,
             stale: false,
             status: StatusModel::new(),
-            status_seq: 0,
             panes: HashMap::new(),
             handles: HashMap::new(),
             pending: HashMap::new(),
@@ -929,13 +924,8 @@ impl Engine {
                 changes,
                 ..
             } => {
-                let changes: Vec<StatusChange> = changes
-                    .into_iter()
-                    .filter_map(|c| {
-                        self.status_seq += 1;
-                        status_change(c, self.status_seq)
-                    })
-                    .collect();
+                let changes: Vec<StatusChange> =
+                    changes.into_iter().filter_map(status_change).collect();
                 let update =
                     self.status
                         .apply(session.into(), window.into(), block.into(), changes);
@@ -1329,7 +1319,7 @@ fn tell_focus(pane: &mut Pane, out: &mut Vec<Frame>) {
 }
 
 /// A status change as the server sent it, or `None` if its id is no good.
-fn status_change(c: events::StatusChange, seq: u64) -> Option<StatusChange> {
+fn status_change(c: events::StatusChange) -> Option<StatusChange> {
     let id = match c.id.as_str() {
         "" => IdPath::root(),
         id => IdPath::parse(id.as_bytes())?,
@@ -1351,7 +1341,7 @@ fn status_change(c: events::StatusChange, seq: u64) -> Option<StatusChange> {
         app: r.app.and_then(|a| App::parse(a.as_bytes())),
         title: r.title,
         msg: r.msg,
-        seq,
+        seq: r.seq,
     });
     Some(StatusChange { id, record })
 }

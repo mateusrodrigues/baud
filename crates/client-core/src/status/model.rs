@@ -133,8 +133,9 @@ pub struct RecordView {
     pub window: WindowId,
     pub block: BlockId,
     pub id: IdPath,
-    /// The record's sequence number: a quick reply names it, and the server
-    /// types the reply only while the same record is current (#68).
+    /// The server's number for the record (`seq` in status events): a
+    /// quick reply names it, and the server types the reply only while the
+    /// same record is current (#68).
     pub seq: u64,
     pub state: StatusState,
     pub kind: Option<Kind>,

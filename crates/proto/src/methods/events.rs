@@ -368,6 +368,13 @@ pub struct StatusRecord {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg: Option<String>,
+    /// The record's number: every report that sets a record of the block
+    /// gives it a higher one, so two reads with the same number saw the
+    /// same report. Numbers are the block's own and hold for one run of
+    /// the server (`instance` in `server.hello`). A blocked quick reply
+    /// names the record it answers by its number.
+    #[schemars(range(max = u64::MAX))]
+    pub seq: u64,
 }
 
 /// One OSC 7577 record's change, without its contents: which process owns

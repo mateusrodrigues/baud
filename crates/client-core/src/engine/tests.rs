@@ -833,7 +833,7 @@ fn status_is_kept_while_connected() {
         json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
                "block": block, "state": "blocked",
                "changes": [{"id": id, "record": {"state": "blocked", "kind": "question",
-                                                "app": "agent", "msg": "ok?"}}]})
+                                                "app": "agent", "msg": "ok?", "seq": 1}}]})
     };
     r.event(status("block:1", "a/b"));
     // An id that isn't one changes nothing.
@@ -843,6 +843,8 @@ fn status_is_kept_while_connected() {
     let model = r.engine.status();
     assert_eq!(model.block_state(&b(1)), Some(StatusState::Blocked));
     assert_eq!(model.blocked_sessions(), 1);
+    // The server's record number, which a quick reply names.
+    assert_eq!(model.blocked_prompts()[0].seq, 1);
     let origin = |r: &Rig| r.engine.status().blocked_prompts()[0].origin.clone();
     assert!(origin(&r).contains("work"), "{}", origin(&r));
 

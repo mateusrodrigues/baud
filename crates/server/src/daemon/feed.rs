@@ -269,6 +269,7 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
                         app: r.app.as_ref().map(|a| a.as_str().to_owned()),
                         title: r.title.clone(),
                         msg: r.msg.clone(),
+                        seq: r.seq,
                     }),
                 })
                 .collect(),

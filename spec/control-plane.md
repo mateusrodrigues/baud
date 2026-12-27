@@ -311,7 +311,7 @@ objects involved by ID, as of when it happened:
 | `block_restarted` | `session`, `window`, `block`, `resumed`, `reason`? | a restored block got a program again after a restart ([osc-7577.md](osc-7577.md#resume-engine)) |
 | `label_changed` | `session`, `object`, `label`? | the label of `object` (a session, window or block in `session`) was set, or cleared |
 | `title_changed` | `session`, `window`, `block`, `title` | the terminal title changed (OSC 0 or 2) |
-| `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them |
+| `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them. Each change has the record's `id`, and the `record` it was set to (`state`, `kind`?, `progress`?, `app`?, `title`?, `msg`?, `seq`), left out when it was removed. `seq` is the record's number in the block's table: higher for every report that sets a record, for one run of the server; a quick reply names it |
 | `resume_changed` | `session`, `window`, `block`, `changes` | OSC 7577 records changed; only their owners (`pid`, `start_time`) and whether each was set |
 | `cwd_changed` | `session`, `window`, `block`, `cwd` | the working directory changed (OSC 7, when the server turns it on) |
 | `process_exited` | `session`, `window`, `block`, `code`? or `signal`? | the block's program exited; `block_closed` follows |

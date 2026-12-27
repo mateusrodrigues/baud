@@ -447,6 +447,7 @@ fn server_notifications_validate_and_round_trip() {
                         app: Some("make".into()),
                         title: None,
                         msg: Some("compiling".into()),
+                        seq: 12,
                     }),
                 },
                 StatusChange {
