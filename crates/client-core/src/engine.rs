@@ -13,7 +13,9 @@
 //! next connection the engine attaches to the same session and subscribes
 //! to the same panes, each from the output offset its terminal is at, so
 //! one that missed little carries on without a snapshot; then it sends the
-//! input it held, in order.
+//! input it held, in order. Program status, titles and directories stay
+//! as they were until that connection's `session.list` brings them up to
+//! date.
 //!
 //! That is only right if the panes still run the same programs. The server
 //! says which run of it this is (`instance` in the handshake): if it
@@ -294,6 +296,12 @@ pub struct Engine {
     listing: bool,
     stale: bool,
     status: StatusModel,
+    /// The `seq` of the last status event applied to each block on this
+    /// connection: a list from before it doesn't undo it.
+    status_seq: HashMap<BlockId, u64>,
+    /// The newest list's `event_seq` on this connection: events at or below
+    /// it are in it already.
+    listed_seq: u64,
     panes: HashMap<BlockId, Pane>,
     handles: HashMap<PaneHandle, BlockId>,
     pending: HashMap<i64, Pending>,
@@ -325,6 +333,8 @@ impl Engine {
             listing: false,
             stale: false,
             status: StatusModel::new(),
+            status_seq: HashMap::new(),
+            listed_seq: 0,
             panes: HashMap::new(),
             handles: HashMap::new(),
             pending: HashMap::new(),
@@ -384,7 +394,10 @@ impl Engine {
         if let Some(size) = self.viewport {
             self.send_viewport(size, false);
         }
-        // Then events before the list: nothing falls between them.
+        // Then events before the list: nothing falls between them. Event
+        // numbers are compared within one connection only.
+        self.status_seq.clear();
+        self.listed_seq = 0;
         self.send::<events::Subscribe>(&events::SubscribeParams::default(), Pending::Events);
         self.refresh();
         self.send_attach();
@@ -419,12 +432,8 @@ impl Engine {
                 self.set_state(&block, PaneState::CatchingUp { since });
             }
         }
-        // What programs report from now on is unknown, and there is no
-        // call to read their status when the connection is back: better no
-        // badge than one that asks for something already answered.
-        for update in self.status.clear() {
-            self.events.push(Event::Status(update));
-        }
+        // Program status stays as it was: the list when the connection is
+        // back brings it up to date.
         for (_, pending) in std::mem::take(&mut self.pending) {
             if let Pending::Caller(answer) = pending {
                 answer(Err(CallError::Disconnected));
@@ -826,7 +835,7 @@ impl Engine {
                 self.listing = false;
                 let stale = std::mem::take(&mut self.stale);
                 match result {
-                    Ok(list) => self.listed(list.sessions, !stale),
+                    Ok(list) => self.listed(list.sessions, !stale, list.event_seq),
                     Err(e) => self.events.push(Event::ServerError(e)),
                 }
                 if stale {
@@ -875,11 +884,10 @@ impl Engine {
                 // An event of a kind this build doesn't know is skipped, as
                 // the spec asks.
                 if let Ok(p) = n.server_params::<events::EventNotification>() {
-                    self.server_event(p.event);
+                    self.server_event(p.seq, p.event);
                 }
             }
-            // What was missed is unknown: read it all again. There is no
-            // call to read program status; the next reports correct it.
+            // What was missed is unknown: read it all again.
             events::Lagged::NAME => self.refresh(),
             SetClipboard::NAME => {
                 if let Ok(p) = n.server_params::<SetClipboard>() {
@@ -897,8 +905,20 @@ impl Engine {
 
     // ---- Sessions and status ----
 
-    fn server_event(&mut self, event: events::Event) {
-        match self.sessions.apply(&event) {
+    /// The event numbered `seq`.
+    fn server_event(&mut self, seq: u64, event: events::Event) {
+        // What programs reported up to the last list is in it.
+        if seq <= self.listed_seq
+            && matches!(
+                event,
+                events::Event::TitleChanged { .. }
+                    | events::Event::CwdChanged { .. }
+                    | events::Event::StatusChanged { .. }
+            )
+        {
+            return;
+        }
+        match self.sessions.apply_at(seq, &event) {
             Change::None => {}
             Change::Updated => self.sessions_changed(),
             Change::Stale => self.refresh(),
@@ -926,9 +946,11 @@ impl Engine {
             } => {
                 let changes: Vec<StatusChange> =
                     changes.into_iter().filter_map(status_change).collect();
-                let update =
-                    self.status
-                        .apply(session.into(), window.into(), block.into(), changes);
+                let block = BlockId::from(block);
+                self.status_seq.insert(block.clone(), seq);
+                let update = self
+                    .status
+                    .apply(session.into(), window.into(), block, changes);
                 self.status_changed([update]);
             }
             events::Event::BlockMoved {
@@ -992,14 +1014,17 @@ impl Engine {
         }
     }
 
-    /// The sessions as the server listed them. `current` says nothing
-    /// changed since it was asked.
-    fn listed(&mut self, list: Vec<SessionInfo>, current: bool) {
+    /// The sessions as the server listed them, as of event `event_seq`.
+    /// `current` says nothing changed since it was asked.
+    fn listed(&mut self, list: Vec<SessionInfo>, current: bool, event_seq: u64) {
         let had: HashSet<BlockId> = self.block_ids();
-        if self.sessions.replace(list, current) {
+        let status = self.listed_status(&list, event_seq);
+        if self.sessions.replace(list, current, event_seq) {
             self.sessions_changed();
         }
-        // Even if nothing did: a lost connection cleared them.
+        self.listed_seq = self.listed_seq.max(event_seq);
+        self.status_changed(status);
+        // Status views name sessions and windows by their labels.
         self.label_status();
         if current {
             let have = self.block_ids();
@@ -1045,6 +1070,47 @@ impl Engine {
     }
 
     /// Tells the status model what sessions and windows are called.
+    /// Each listed block's status table, where it differs from the model's
+    /// and no status event since the list changed it.
+    fn listed_status(&mut self, list: &[SessionInfo], event_seq: u64) -> Vec<StatusUpdate> {
+        let mut updates = Vec::new();
+        for s in list {
+            for w in &s.windows {
+                for b in &w.blocks {
+                    let block = BlockId::from(b.id.as_str());
+                    if self.status_seq.get(&block).is_some_and(|&n| n > event_seq) {
+                        continue;
+                    }
+                    let records: Vec<(IdPath, StatusRecord)> = b
+                        .status
+                        .iter()
+                        .flat_map(|st| &st.records)
+                        .filter_map(|e| {
+                            let c = status_change(events::StatusChange {
+                                id: e.id.clone(),
+                                record: Some(e.record.clone()),
+                            })?;
+                            Some((c.id, c.record?))
+                        })
+                        .collect();
+                    let same = records.len() == self.status.records(&block).count()
+                        && records
+                            .iter()
+                            .all(|(id, r)| self.status.record(&block, id) == Some(r));
+                    if !same {
+                        updates.push(self.status.replace_block(
+                            SessionId::from(s.id.as_str()),
+                            WindowId::from(w.id.as_str()),
+                            block,
+                            records,
+                        ));
+                    }
+                }
+            }
+        }
+        updates
+    }
+
     fn label_status(&mut self) {
         for s in self.sessions.sessions() {
             self.status.set_session_label(s.id.clone(), s.label.clone());

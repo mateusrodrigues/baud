@@ -697,6 +697,12 @@ impl EventBus {
         seq
     }
 
+    /// The sequence number of the last event published, 0 before the
+    /// first.
+    pub fn last_seq(&self) -> u64 {
+        lock(&self.inner.state).seq
+    }
+
     /// Subscribes with [`DEFAULT_CAPACITY`]. The subscription receives events
     /// published after this call.
     pub fn subscribe(&self, filter: Filter) -> Subscription {

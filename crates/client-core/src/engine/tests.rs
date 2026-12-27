@@ -114,10 +114,14 @@ impl Rig {
     }
 
     fn event(&mut self, event: Value) {
+        self.event_at(1, event);
+    }
+
+    fn event_at(&mut self, seq: u64, event: Value) {
         self.control(&json!({
             "jsonrpc": "2.0",
             "method": "events.event",
-            "params": {"subscription": 1, "seq": 1, "event": event},
+            "params": {"subscription": 1, "seq": seq, "event": event},
         }));
     }
 
@@ -214,7 +218,7 @@ fn sessions(blocks: &[(&str, bool)]) -> Value {
         "id": "session:1", "label": "work", "active_window": "window:1",
         "windows": [{"id": "window:1", "size": size, "effective_size": size,
                      "focused": "block:1", "blocks": blocks}],
-    }]})
+    }], "event_seq": 0})
 }
 
 #[test]
@@ -250,7 +254,7 @@ fn a_connection_starts_with_everything_the_shell_asked_for() {
 
     let session = sessions(&[("block:1", true)])["sessions"][0].clone();
     r.answer(&calls[1], sessions(&[("block:1", true)]));
-    r.answer(&calls[2], json!({"session": session}));
+    r.answer(&calls[2], json!({"session": session, "event_seq": 0}));
     let id = SessionId::from("session:1");
     assert_eq!(r.engine.attached(), Some(&id));
     let events = r.engine.take_events();
@@ -719,7 +723,7 @@ fn the_end_of_the_attached_session_is_told() {
     let calls = r.calls();
     let session = sessions(&[("block:1", true)])["sessions"][0].clone();
     r.answer(&calls[1], sessions(&[("block:1", true)]));
-    r.answer(&calls[2], json!({"session": session}));
+    r.answer(&calls[2], json!({"session": session, "event_seq": 0}));
     // By ID from now on: a label may move to another session.
     r.engine.disconnected("gone".into());
     r.connect("a");
@@ -750,7 +754,7 @@ fn an_attach_outlives_the_session_before_it() {
         let call = |m: &str| calls.iter().find(|c| c.method == m).unwrap().clone();
         r.answer(
             &call("session.attach"),
-            json!({"session": info("session:1")}),
+            json!({"session": info("session:1"), "event_seq": 0}),
         );
         assert_eq!(r.engine.attached(), Some(&"session:1".into()));
         r.engine.attach("two");
@@ -759,10 +763,13 @@ fn an_attach_outlives_the_session_before_it() {
         if by_event {
             r.event(json!({"kind": "session_closed", "session": "session:1"}));
         } else {
-            r.answer(&call("session.list"), json!({"sessions": []}));
+            r.answer(
+                &call("session.list"),
+                json!({"sessions": [], "event_seq": 0}),
+            );
         }
         assert!(r.engine.take_events().contains(&Event::Attached(None)));
-        r.answer(&two, json!({"session": info("session:2")}));
+        r.answer(&two, json!({"session": info("session:2"), "event_seq": 0}));
         assert_eq!(r.engine.attached(), Some(&"session:2".into()));
     }
 }
@@ -775,7 +782,7 @@ fn a_failed_attach_leaves_no_session_attached() {
     let one = r.call_to("session.attach");
     let session =
         json!({"id": "session:1", "label": null, "active_window": "window:1", "windows": []});
-    r.answer(&one, json!({"session": session}));
+    r.answer(&one, json!({"session": session, "event_seq": 0}));
     r.engine.attach("two");
     let two = r.call_to("session.attach");
     r.refuse(&two, ErrorCode::NotFound);
@@ -817,7 +824,7 @@ fn only_the_last_attach_counts() {
     r.call_to("session.detach");
     r.answer(
         &two,
-        json!({"session": sessions(&[("block:1", true)])["sessions"][0]}),
+        json!({"session": sessions(&[("block:1", true)])["sessions"][0], "event_seq": 0}),
     );
     assert_eq!(r.engine.attached(), None);
 }
@@ -858,20 +865,66 @@ fn status_is_kept_while_connected() {
 
     r.event(status("block:2", ""));
     r.engine.take_events();
+    // A lost connection keeps status as it was ...
     r.engine.disconnected("gone".into());
-    assert_eq!(r.engine.status().blocked_sessions(), 0);
+    assert_eq!(r.engine.status().blocked_sessions(), 1);
     assert!(
-        r.engine
+        !r.engine
             .take_events()
             .iter()
-            .any(|e| matches!(e, Event::Status(u) if u.after.is_none()))
+            .any(|e| matches!(e, Event::Status(_)))
     );
-    // Sessions that come back the same still name what is reported next.
+    // ... until the list when it is back says otherwise.
     r.connect("a");
     let list = r.call_to("session.list");
     r.answer(&list, sessions(&[("block:2", true)]));
+    assert_eq!(r.engine.status().blocked_sessions(), 0);
+    // Sessions that come back the same still name what is reported next.
     r.event(status("block:2", ""));
     assert!(origin(&r).contains("work"), "{}", origin(&r));
+}
+
+#[test]
+fn lists_carry_status_and_titles() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let record = json!({"state": "blocked", "kind": "question", "msg": "ok?", "seq": 4});
+    let mut list = sessions(&[("block:1", true), ("block:2", true)]);
+    list["event_seq"] = json!(20);
+    list["sessions"][0]["windows"][0]["blocks"][0]["title"] = json!("vim");
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] =
+        json!({"state": "blocked", "records": [{"id": "", "record": record}]});
+    // An event from after the list was read, that came before it.
+    let working = |block: &str, seq: u64| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+               "block": block, "state": "working",
+               "changes": [{"id": "", "record": {"state": "working", "seq": seq}}]})
+    };
+    r.event_at(21, working("block:2", 9));
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    let status = r.engine.status();
+    assert_eq!(status.block_state(&b(1)), Some(StatusState::Blocked));
+    assert_eq!(status.blocked_prompts()[0].seq, 4);
+    // The list didn't undo what came after it.
+    assert_eq!(status.block_state(&b(2)), Some(StatusState::Working));
+    let (_, _, block) = r.engine.sessions().block(&b(1)).unwrap();
+    assert_eq!(block.title.as_deref(), Some("vim"));
+
+    // Events the list already has change nothing ...
+    r.engine.take_events();
+    r.event_at(19, working("block:1", 3));
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Blocked)
+    );
+    assert!(r.engine.take_events().is_empty());
+    // ... and newer ones apply.
+    r.event_at(22, working("block:1", 5));
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Working)
+    );
 }
 
 #[test]
@@ -927,7 +980,7 @@ fn calls_get_one_answer_whatever_happens() {
     r.sent();
     ask(&mut r);
     let call = r.call_to("session.list");
-    r.answer(&call, json!({"sessions": []}));
+    r.answer(&call, json!({"sessions": [], "event_seq": 0}));
     assert!(matches!(log.take()[..], [Ok(_)]));
     ask(&mut r);
     let call = r.call_to("session.list");

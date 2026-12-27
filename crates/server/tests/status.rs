@@ -112,6 +112,7 @@ fn status_reports_become_events() {
     .unwrap();
 
     let mut seen = Vec::new();
+    let end_seq;
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -130,7 +131,10 @@ fn status_reports_become_events() {
                         .collect();
                     seen.push((changes, state));
                 }
-                Event::TitleChanged { title, .. } if title == "end" => break,
+                Event::TitleChanged { title, .. } if title == "end" => {
+                    end_seq = e.seq;
+                    break;
+                }
                 _ => {}
             },
             Ok(Delivery::Lagged { .. }) => panic!("lagged"),
@@ -153,6 +157,21 @@ fn status_reports_become_events() {
             (vec![(String::new(), None)], Some(Done)),
         ]
     );
+
+    // A list reads them back: the title, and the records with their
+    // numbers, as of the last event.
+    let list = call(&mut stream, &mut reader, 3, "session.list", json!({}));
+    assert!(list["event_seq"].as_u64().unwrap() >= end_seq, "{list}");
+    let block = &list["sessions"][0]["windows"][0]["blocks"][0];
+    assert_eq!(block["id"], s.block);
+    assert_eq!(block["title"], "end");
+    assert_eq!(block["status"]["state"], "done");
+    let records = block["status"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{block}");
+    assert_eq!(records[0]["id"], "build");
+    assert_eq!(records[0]["record"]["state"], "done");
+    // The second report that set a record.
+    assert_eq!(records[0]["record"]["seq"], 2);
 
     shutdown.shutdown();
     server.join().unwrap().unwrap();

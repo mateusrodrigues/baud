@@ -67,6 +67,10 @@ pub enum Change {
 struct Extra {
     title: Option<String>,
     cwd: Option<String>,
+    /// The `seq` of the events that set them, 0 for none: a list from
+    /// before them doesn't undo them.
+    title_seq: u64,
+    cwd_seq: u64,
 }
 
 /// Every session this client can see.
@@ -103,9 +107,25 @@ impl SessionModel {
 
     /// Replaces the sessions with a `session.list` answer. `current` says
     /// no event since the call made it out of date already: only then does
-    /// a block missing from it no longer exist. Returns whether anything
-    /// changed.
-    pub fn replace(&mut self, list: Vec<SessionInfo>, current: bool) -> bool {
+    /// a block missing from it no longer exist. `event_seq` is the answer's:
+    /// its titles and directories replace those events set before it.
+    /// Returns whether anything changed.
+    pub fn replace(&mut self, list: Vec<SessionInfo>, current: bool, event_seq: u64) -> bool {
+        for b in list.iter().flat_map(|s| &s.windows).flat_map(|w| &w.blocks) {
+            let id = BlockId::from(b.id.as_str());
+            let title = b.title.clone().filter(|t| !t.is_empty());
+            let cwd = b.cwd.clone().filter(|c| !c.is_empty());
+            if title.is_none() && cwd.is_none() && !self.extra.contains_key(&id) {
+                continue;
+            }
+            let extra = self.extra.entry(id).or_default();
+            if extra.title_seq <= event_seq {
+                extra.title = title;
+            }
+            if extra.cwd_seq <= event_seq {
+                extra.cwd = cwd;
+            }
+        }
         let new: Vec<Session> = list.into_iter().map(|s| self.session_from(s)).collect();
         let changed = new != self.sessions;
         self.sessions = new;
@@ -159,8 +179,13 @@ impl SessionModel {
         }
     }
 
-    /// Applies an event.
+    /// Applies an event that no list overrides: as if numbered after any.
     pub fn apply(&mut self, event: &Event) -> Change {
+        self.apply_at(u64::MAX, event)
+    }
+
+    /// Applies the event numbered `seq` (its `events.event` notification's).
+    pub fn apply_at(&mut self, seq: u64, event: &Event) -> Change {
         match event {
             Event::SessionCreated { .. }
             | Event::SessionClosed { .. }
@@ -176,11 +201,11 @@ impl SessionModel {
             }
             Event::TitleChanged { block, title, .. } => {
                 let title = (!title.is_empty()).then(|| title.clone());
-                self.set_extra(block, |e| e.title = title)
+                self.set_extra(block, |e| (e.title, e.title_seq) = (title, seq))
             }
             Event::CwdChanged { block, cwd, .. } => {
                 let cwd = (!cwd.is_empty()).then(|| cwd.clone());
-                self.set_extra(block, |e| e.cwd = cwd)
+                self.set_extra(block, |e| (e.cwd, e.cwd_seq) = (cwd, seq))
             }
             Event::LabelChanged { object, label, .. } => self.set_label(object, label),
             Event::LayoutChanged {
@@ -220,9 +245,9 @@ impl SessionModel {
     fn set_extra(&mut self, block: &str, set: impl FnOnce(&mut Extra)) -> Change {
         let id = BlockId::from(block);
         let extra = self.extra.entry(id.clone()).or_default();
-        let before = extra.clone();
+        let before = (extra.title.clone(), extra.cwd.clone());
         set(extra);
-        if *extra == before {
+        if (&extra.title, &extra.cwd) == (&before.0, &before.1) {
             return Change::None;
         }
         let extra = extra.clone();
@@ -332,6 +357,9 @@ mod tests {
                             rows: 24,
                         },
                         running: true,
+                        title: None,
+                        cwd: None,
+                        status: None,
                     })
                     .collect(),
             }],
@@ -356,10 +384,10 @@ mod tests {
         let mut m = SessionModel::default();
         assert_eq!(m.apply(&title("block:2", "vim")), Change::None);
         // A list from before block 2 was made, already known to be old.
-        assert!(m.replace(list(&["block:1"]), false));
-        assert!(m.replace(list(&["block:1", "block:2"]), true));
+        assert!(m.replace(list(&["block:1"]), false, 0));
+        assert!(m.replace(list(&["block:1", "block:2"]), true, 0));
         assert_eq!(title_of(&m, "block:2").as_deref(), Some("vim"));
-        assert!(!m.replace(list(&["block:1", "block:2"]), true));
+        assert!(!m.replace(list(&["block:1", "block:2"]), true, 0));
         assert_eq!(m.apply(&title("block:2", "vim")), Change::None);
         assert_eq!(m.apply(&title("block:2", "")), Change::Updated);
         assert_eq!(title_of(&m, "block:2"), None);
@@ -368,17 +396,17 @@ mod tests {
     #[test]
     fn a_restarted_server_has_no_old_titles() {
         let mut m = SessionModel::default();
-        m.replace(list(&["block:1"]), true);
+        m.replace(list(&["block:1"]), true, 0);
         m.apply(&title("block:1", "vim"));
         m.forget_programs();
-        assert!(m.replace(list(&["block:1"]), true));
+        assert!(m.replace(list(&["block:1"]), true, 0));
         assert_eq!(title_of(&m, "block:1"), None);
     }
 
     #[test]
     fn a_restarted_block_has_no_old_title() {
         let mut m = SessionModel::default();
-        m.replace(list(&["block:1"]), true);
+        m.replace(list(&["block:1"]), true, 0);
         m.apply(&title("block:1", "vim"));
         let restarted = Event::BlockRestarted {
             session: "session:1".into(),
@@ -389,23 +417,44 @@ mod tests {
         };
         assert_eq!(m.apply(&restarted), Change::Stale);
         // Nothing else changed, but this did.
-        assert!(m.replace(list(&["block:1"]), true));
+        assert!(m.replace(list(&["block:1"]), true, 0));
+        assert_eq!(title_of(&m, "block:1"), None);
+    }
+
+    #[test]
+    fn lists_carry_titles_but_not_over_newer_events() {
+        let mut m = SessionModel::default();
+        let mut l = list(&["block:1", "block:2"]);
+        l[0].windows[0].blocks[0].title = Some("vim".into());
+        l[0].windows[0].blocks[1].cwd = Some("/src".into());
+        assert!(m.replace(l.clone(), true, 10));
+        assert_eq!(title_of(&m, "block:1").as_deref(), Some("vim"));
+        let (_, _, b) = m.block(&"block:2".into()).unwrap();
+        assert_eq!(b.cwd.as_deref(), Some("/src"));
+
+        // An event after the list wins over a list from before it ...
+        assert_eq!(m.apply_at(12, &title("block:1", "top")), Change::Updated);
+        assert!(!m.replace(l.clone(), true, 11));
+        assert_eq!(title_of(&m, "block:1").as_deref(), Some("top"));
+        // ... and a later list wins over the event.
+        l[0].windows[0].blocks[0].title = None;
+        assert!(m.replace(l, true, 12));
         assert_eq!(title_of(&m, "block:1"), None);
     }
 
     #[test]
     fn what_a_closed_block_said_is_forgotten() {
         let mut m = SessionModel::default();
-        m.replace(list(&["block:1", "block:2"]), true);
+        m.replace(list(&["block:1", "block:2"]), true, 0);
         m.apply(&title("block:2", "vim"));
-        m.replace(list(&["block:1"]), true);
+        m.replace(list(&["block:1"]), true, 0);
         assert!(m.extra.is_empty());
     }
 
     #[test]
     fn labels_apply_at_every_level() {
         let mut m = SessionModel::default();
-        m.replace(list(&["block:1"]), true);
+        m.replace(list(&["block:1"]), true, 0);
         let label = |object: &str, label: Option<&str>| Event::LabelChanged {
             session: "session:1".into(),
             object: object.into(),
@@ -433,7 +482,7 @@ mod tests {
         second.blocks.truncate(1);
         second.blocks[0].id = "block:3".into();
         l[0].windows.push(second);
-        m.replace(l, true);
+        m.replace(l, true, 0);
         m.apply(&title("block:1", "vim"));
 
         let area = |row| CellArea {
@@ -501,7 +550,7 @@ mod tests {
     #[test]
     fn a_closed_block_only_says_the_model_is_stale() {
         let mut m = SessionModel::default();
-        m.replace(list(&["block:1"]), true);
+        m.replace(list(&["block:1"]), true, 0);
         let e = Event::BlockClosed {
             session: "session:1".into(),
             window: "window:1".into(),

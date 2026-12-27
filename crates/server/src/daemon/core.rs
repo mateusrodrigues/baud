@@ -657,6 +657,7 @@ impl Core {
         let session = self.model.session(session).expect("attached");
         json(&proto::AttachResult {
             session: self.session_info(session),
+            event_seq: self.bus.last_seq(),
         })
     }
 
@@ -780,7 +781,10 @@ impl Core {
             })
             .map(|s| self.session_info(s))
             .collect();
-        proto::SessionListResult { sessions }
+        proto::SessionListResult {
+            sessions,
+            event_seq: self.bus.last_seq(),
+        }
     }
 
     /// A session as `session.list` and `session.attach` describe it.
@@ -809,11 +813,17 @@ impl Core {
                 .into_iter()
                 .map(|(b, area)| {
                     let block = self.model.block(b).expect("laid out blocks exist");
+                    let live = block.terminal();
                     proto::BlockInfo {
                         id: b.to_string(),
                         label: label_text(block.label()),
                         area: cell_area(area),
-                        running: block.terminal().is_some(),
+                        running: live.is_some(),
+                        title: live.and_then(|l| l.title.clone()),
+                        cwd: live
+                            .and_then(|l| l.cwd.as_ref())
+                            .map(|c| c.to_string_lossy().into_owned()),
+                        status: live.and_then(|l| block_status(&l.status)),
                     }
                 })
                 .collect(),
@@ -1422,6 +1432,21 @@ fn direction(d: proto::Direction) -> Direction {
 
 fn label_text(l: Option<&Label>) -> Option<String> {
     l.map(|l| l.as_str().to_owned())
+}
+
+/// A block's status table as `session.list` gives it, or `None` when it
+/// has no records.
+fn block_status(table: &StatusTable) -> Option<proto::BlockStatus> {
+    Some(proto::BlockStatus {
+        state: super::feed::status_state(table.rolled_up()?),
+        records: table
+            .iter()
+            .map(|(id, r)| proto::StatusEntry {
+                id: id.as_str().to_owned(),
+                record: super::feed::status_record(r),
+            })
+            .collect(),
+    })
 }
 
 pub(super) fn cell_size(s: Size) -> proto::CellSize {

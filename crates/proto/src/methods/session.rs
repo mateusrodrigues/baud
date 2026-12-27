@@ -19,6 +19,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::events::{StatusRecord, StatusState};
 use super::{Access, Method, NoParams, Target};
 
 /// How a split divides its area, as error data names it.
@@ -179,6 +180,11 @@ pub struct SessionList;
 pub struct SessionListResult {
     /// Sessions in creation order.
     pub sessions: Vec<SessionInfo>,
+    /// The `seq` of the last event the server published before it read
+    /// these: a client that subscribed to events first can skip the ones at
+    /// or below it, which the result already includes.
+    #[schemars(range(max = u64::MAX))]
+    pub event_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +232,39 @@ pub struct BlockInfo {
     /// Whether a program runs in the block. Blocks restored after a server
     /// restart are not running.
     pub running: bool,
+    /// The terminal title (OSC 0 or 2), if its program set one. Program
+    /// text: show it sanitized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its working directory (OSC 7), when the server reports them and the
+    /// program said. A path that isn't UTF-8 has U+FFFD in place of its bad
+    /// bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Its program status records (OSC 7501), left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BlockStatus>,
+}
+
+/// A block's whole program status table, as `status_changed` events build
+/// it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockStatus {
+    /// The block's rolled-up state: its most urgent record's.
+    pub state: StatusState,
+    /// Every record, in id order.
+    pub records: Vec<StatusEntry>,
+}
+
+/// One program status record and its id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusEntry {
+    /// The record's id path, such as `build/test`; empty for the root
+    /// record.
+    pub id: String,
+    pub record: StatusRecord,
 }
 
 impl Method for SessionList {
@@ -259,6 +298,10 @@ pub struct AttachResult {
     /// The session as it is after attaching: if this client's viewport
     /// took over the size, its windows already have the new one.
     pub session: SessionInfo,
+    /// The `seq` of the last event published before the session was read,
+    /// as in `session.list`.
+    #[schemars(range(max = u64::MAX))]
+    pub event_seq: u64,
 }
 
 impl Method for Attach {
