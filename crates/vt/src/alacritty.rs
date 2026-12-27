@@ -15,6 +15,7 @@ use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Timeout};
 
 use crate::input::{self, MouseFormat, MouseTracking};
+use crate::style::{self, Attrs, CursorShape, CursorView, StyledRow, StyledScreen, Underline};
 use crate::{
     Cell, Config, Cursor, InputModes, KeyEvent, MouseEvent, OscHandler, OscTap, PtyWriter, Replay,
     Row, Size, Snapshot, Terminal, WIDE_WRAP, clamp_range, clamp_size,
@@ -113,6 +114,34 @@ impl AlacrittyTerminal {
             cells,
             wrapped: line[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
         }
+    }
+
+    /// Copies grid line `y` with styles into `out`.
+    fn styled_row(&self, y: Line, out: &mut StyledRow) {
+        let line = &self.term.grid()[y];
+        let cols = self.term.grid().columns();
+        for x in 0..cols {
+            let c = &line[Column(x)];
+            let style = styled(c);
+            if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                out.push([], 0, style);
+                continue;
+            }
+            let blank = c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                || (c.c == ' ' && c.zerowidth().is_none());
+            let width = if c.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            if blank {
+                out.push([], width, style);
+            } else {
+                let zw = c.zerowidth().unwrap_or(&[]);
+                out.push(std::iter::once(c.c).chain(zw.iter().copied()), width, style);
+            }
+        }
+        out.wrapped = line[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
     }
 
     /// The grid line for scrollback line `i` (0 the oldest) or, past the
@@ -351,6 +380,42 @@ impl Terminal for AlacrittyTerminal {
         }
     }
 
+    fn styled_screen(&mut self, scroll: usize, out: &mut StyledScreen) {
+        let scroll = scroll.min(self.scrollback_len());
+        out.reset(self.size);
+        out.scroll = scroll;
+        for (y, row) in out.rows.iter_mut().enumerate() {
+            self.styled_row(Line(y as i32 - scroll as i32), row);
+        }
+        let cursor = self.cursor();
+        let style = self.term.cursor_style();
+        let row = usize::from(cursor.row) + scroll;
+        let mut col = cursor.col;
+        if col > 0
+            && self.term.grid()[self.term.grid().cursor.point]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            col -= 1;
+        }
+        use alacritty_terminal::vte::ansi::CursorShape as Shape;
+        out.cursor = CursorView {
+            col,
+            row: u16::try_from(row).unwrap_or(u16::MAX),
+            visible: cursor.visible
+                && row < usize::from(self.size.rows)
+                && style.shape != Shape::Hidden,
+            shape: match style.shape {
+                Shape::Underline => CursorShape::Underline,
+                Shape::Beam => CursorShape::Bar,
+                _ => CursorShape::Block,
+            },
+            blinking: style.blinking,
+        };
+        // alacritty_terminal has no reverse video mode (DECSCNM).
+        out.reverse_video = false;
+    }
+
     fn scrollback_len(&self) -> usize {
         self.term.grid().history_size()
     }
@@ -450,6 +515,74 @@ impl Terminal for AlacrittyTerminal {
             input::encode_focus(focused)
         } else {
             Vec::new()
+        }
+    }
+}
+
+/// A cell's style, as [`style::Style`].
+fn styled(cell: &GridCell) -> style::Style {
+    let mut attrs = Attrs::empty();
+    for (flag, attr) in [
+        (Flags::BOLD, Attrs::BOLD),
+        (Flags::DIM, Attrs::FAINT),
+        (Flags::ITALIC, Attrs::ITALIC),
+        (Flags::INVERSE, Attrs::INVERSE),
+        (Flags::HIDDEN, Attrs::INVISIBLE),
+        (Flags::STRIKEOUT, Attrs::STRIKETHROUGH),
+    ] {
+        attrs.set(attr, cell.flags.contains(flag));
+    }
+    let underline = if cell.flags.contains(Flags::UNDERCURL) {
+        Underline::Curly
+    } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+        Underline::Double
+    } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+        Underline::Dotted
+    } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+        Underline::Dashed
+    } else if cell.flags.contains(Flags::UNDERLINE) {
+        Underline::Single
+    } else {
+        Underline::None
+    };
+    style::Style {
+        fg: color(cell.fg),
+        bg: color(cell.bg),
+        underline_color: cell.underline_color().map_or(style::Color::Default, color),
+        attrs,
+        underline,
+    }
+}
+
+/// An alacritty color as a [`style::Color`]. Its named dim and bright
+/// variants are the plain palette entries: faint is an attribute the client
+/// draws.
+fn color(c: Color) -> style::Color {
+    match c {
+        Color::Spec(rgb) => style::Color::Rgb(style::Rgb::new(rgb.r, rgb.g, rgb.b)),
+        Color::Indexed(i) => style::Color::Indexed(i),
+        Color::Named(n) => {
+            use NamedColor::*;
+            let i = match n {
+                Black | DimBlack => 0,
+                Red | DimRed => 1,
+                Green | DimGreen => 2,
+                Yellow | DimYellow => 3,
+                Blue | DimBlue => 4,
+                Magenta | DimMagenta => 5,
+                Cyan | DimCyan => 6,
+                White | DimWhite => 7,
+                BrightBlack => 8,
+                BrightRed => 9,
+                BrightGreen => 10,
+                BrightYellow => 11,
+                BrightBlue => 12,
+                BrightMagenta => 13,
+                BrightCyan => 14,
+                BrightWhite => 15,
+                _ => return style::Color::Default,
+            };
+            style::Color::Indexed(i)
         }
     }
 }

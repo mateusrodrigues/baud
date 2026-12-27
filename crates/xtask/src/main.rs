@@ -27,6 +27,8 @@ Targets (default: all):
   server  baud-server, baud-proto, baud-osc, baud-auth, baud-transport,
           baud-cli
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
+  render  baud-render (its GPU tests skip without an adapter unless
+          BAUD_REQUIRE_GPU is set)
   netsim  baud-netsim; ci adds the sync gates: the protocol prototype's
           (sync_bench --gate) and the real server's, on the local socket
           (server_gate) and over QUIC (server_gate --quic)
@@ -69,17 +71,25 @@ impl Cmd {
 enum Target {
     Server,
     Core,
+    Render,
     Netsim,
     All,
 }
 
 impl Target {
-    const EVERY: [Target; 4] = [Target::Server, Target::Core, Target::Netsim, Target::All];
+    const EVERY: [Target; 5] = [
+        Target::Server,
+        Target::Core,
+        Target::Render,
+        Target::Netsim,
+        Target::All,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Target::Server => "server",
             Target::Core => "core",
+            Target::Render => "render",
             Target::Netsim => "netsim",
             Target::All => "all",
         }
@@ -101,6 +111,7 @@ impl Target {
                 "baud-cli",
             ]),
             Target::Core => Some(&["baud-client-core", "baud-ffi", "baud-vt", "baud-proto"]),
+            Target::Render => Some(&["baud-render"]),
             Target::Netsim => Some(&["baud-netsim"]),
             Target::All => None,
         }
@@ -109,7 +120,7 @@ impl Target {
     /// Extra checks `ci` runs after fmt, lint and test.
     fn gates(self) -> &'static [Gate] {
         match self {
-            Target::Server | Target::Core => &[],
+            Target::Server | Target::Core | Target::Render => &[],
             Target::Netsim | Target::All => &[SYNC_GATE, SERVER_SYNC_GATE, SERVER_QUIC_GATE],
         }
     }

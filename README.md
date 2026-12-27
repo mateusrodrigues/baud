@@ -16,6 +16,7 @@ in early development and not yet usable; Linux ships first.
 | `crates/auth` | `baud-auth`: device keys, pairing and access scopes |
 | `crates/ffi` | `baud-ffi`: bindings for native shells |
 | `crates/cli` | `baud-cli`: the `baud` command |
+| `crates/render` | `baud-render`: the terminal renderer (wgpu, text shaping, font discovery) ([README](crates/render/README.md)) |
 | `crates/netsim` | `baud-netsim`: network simulator and sync protocol bench ([README](crates/netsim/README.md)) |
 | `apps/` | Native UI shells: [Linux](apps/linux), [macOS and iOS](apps/macos-ios), [Android](apps/android), [Windows](apps/windows) |
 | `design/` | Design tokens and terminal themes |

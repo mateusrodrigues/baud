@@ -27,6 +27,7 @@
 
 mod input;
 mod osc;
+mod style;
 
 use std::ops::Range;
 
@@ -37,6 +38,10 @@ mod ghostty;
 
 pub use input::{InputModes, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent};
 pub use osc::{DEFAULT_MAX_OSC_LEN, MAX_PENDING, Osc, OscTap, OscTerminator};
+pub use style::{
+    Attrs, Color, CursorShape, CursorView, Rgb, Style, StyledCell, StyledRow, StyledScreen,
+    Underline,
+};
 
 /// Replay bytes that wrap a line ending in the spacer a wide character that
 /// didn't fit leaves, from that line's last column, when the next line
@@ -62,6 +67,13 @@ pub struct Size {
 impl Size {
     pub const fn new(cols: u16, rows: u16) -> Self {
         Self { cols, rows }
+    }
+}
+
+impl Default for Size {
+    /// 80x24, as [`Config::default`].
+    fn default() -> Self {
+        Self::new(80, 24)
     }
 }
 
@@ -195,6 +207,16 @@ pub trait Terminal {
 
     /// Copies the active screen.
     fn snapshot(&self) -> Snapshot;
+
+    /// Copies what a person sees `scroll` lines back from the screen, with
+    /// styles, into `out` (reusing its buffers): the screen's rows when
+    /// `scroll` is 0, otherwise the last `scroll` lines of scrollback and
+    /// the screen's rows below them, as many as fit. `scroll` past the
+    /// scrollback stops at its oldest line.
+    ///
+    /// The cursor is the screen's, moved down with it; it isn't visible
+    /// once it has scrolled out of view.
+    fn styled_screen(&mut self, scroll: usize, out: &mut StyledScreen);
 
     /// Lines of scrollback above the active screen, at most
     /// [`Config::scrollback_lines`]: the lines [`scrollback`] can read.

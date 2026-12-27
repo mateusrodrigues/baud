@@ -20,11 +20,15 @@ use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::screen::{CellWide, Screen};
+use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use libghostty_vt::screen::{self as gscreen, CellContentTag, CellWide, Screen};
 use libghostty_vt::selection::Selection;
+use libghostty_vt::style::{Style as GStyle, StyleColor, Underline as GUnderline};
+use libghostty_vt::terminal::CursorStyle;
 use libghostty_vt::{key, mouse};
 
 use crate::input;
+use crate::style::{self, Attrs, CursorShape, CursorView, StyledRow, StyledScreen, Underline};
 use crate::{
     Cell, Config, Cursor, InputModes, KeyAction, KeyEvent, Mods, MouseAction, MouseButton,
     MouseEvent, OscHandler, OscTap, PtyWriter, Replay, Row, Size, Snapshot, Terminal, WIDE_WRAP,
@@ -63,6 +67,25 @@ pub struct GhosttyTerminal {
     /// terminals never need them.
     keys: Option<Keys>,
     mouse: Option<Mouse>,
+    /// libghostty-vt's render state and its iterators, made on first use:
+    /// a server's terminals never draw.
+    render: Option<Render>,
+}
+
+struct Render {
+    state: RenderState<'static>,
+    rows: RowIterator<'static>,
+    cells: CellIterator<'static>,
+}
+
+impl Render {
+    fn new() -> Self {
+        Self {
+            state: RenderState::new().expect("libghostty-vt: render state"),
+            rows: RowIterator::new().expect("libghostty-vt: row iterator"),
+            cells: CellIterator::new().expect("libghostty-vt: cell iterator"),
+        }
+    }
 }
 
 struct Keys {
@@ -284,6 +307,77 @@ impl GhosttyTerminal {
     }
 }
 
+/// Appends a cell to `out`: `raw` its cell (for its width and a
+/// background-only cell's color), `text` its grapheme cluster.
+fn push_cell(
+    out: &mut StyledRow,
+    raw: Option<gscreen::Cell>,
+    text: &[char],
+    mut style: style::Style,
+) {
+    let wide = raw.and_then(|c| c.wide().ok());
+    let width = match wide {
+        Some(CellWide::Wide) => 2,
+        Some(CellWide::SpacerTail) => 0,
+        _ => 1,
+    };
+    // A cell erased with a background color keeps the color in place of
+    // text, outside its style.
+    if let Some(raw) = raw {
+        match raw.content_tag() {
+            Ok(CellContentTag::BgColorPalette) => {
+                if let Ok(i) = raw.bg_color_palette() {
+                    style.bg = style::Color::Indexed(i.0);
+                }
+            }
+            Ok(CellContentTag::BgColorRgb) => {
+                if let Ok(c) = raw.bg_color_rgb() {
+                    style.bg = style::Color::Rgb(style::Rgb::new(c.r, c.g, c.b));
+                }
+            }
+            _ => {}
+        }
+    }
+    // A space is blank, as on the fallback backend.
+    if width == 0 || wide == Some(CellWide::SpacerHead) || text == [' '] {
+        out.push([], width, style);
+    } else {
+        out.push(text.iter().copied(), width, style);
+    }
+}
+
+/// A libghostty-vt style as a [`style::Style`].
+fn styled(s: GStyle) -> style::Style {
+    let color = |c: StyleColor| match c {
+        StyleColor::None => style::Color::Default,
+        StyleColor::Palette(i) => style::Color::Indexed(i.0),
+        StyleColor::Rgb(c) => style::Color::Rgb(style::Rgb::new(c.r, c.g, c.b)),
+    };
+    let mut attrs = Attrs::empty();
+    attrs.set(Attrs::BOLD, s.bold);
+    attrs.set(Attrs::FAINT, s.faint);
+    attrs.set(Attrs::ITALIC, s.italic);
+    attrs.set(Attrs::BLINK, s.blink);
+    attrs.set(Attrs::INVERSE, s.inverse);
+    attrs.set(Attrs::INVISIBLE, s.invisible);
+    attrs.set(Attrs::STRIKETHROUGH, s.strikethrough);
+    attrs.set(Attrs::OVERLINE, s.overline);
+    style::Style {
+        fg: color(s.fg_color),
+        bg: color(s.bg_color),
+        underline_color: color(s.underline_color),
+        attrs,
+        underline: match s.underline {
+            GUnderline::Single => Underline::Single,
+            GUnderline::Double => Underline::Double,
+            GUnderline::Curly => Underline::Curly,
+            GUnderline::Dotted => Underline::Dotted,
+            GUnderline::Dashed => Underline::Dashed,
+            _ => Underline::None,
+        },
+    }
+}
+
 impl Terminal for GhosttyTerminal {
     fn new(config: Config) -> Self {
         let size = clamp_size(config.size);
@@ -312,6 +406,7 @@ impl Terminal for GhosttyTerminal {
             scrollback_max: config.scrollback_lines,
             keys: None,
             mouse: None,
+            render: None,
         }
     }
 
@@ -367,6 +462,113 @@ impl Terminal for GhosttyTerminal {
             rows,
             scrollback_len: self.scrollback_len(),
         }
+    }
+
+    fn styled_screen(&mut self, scroll: usize, out: &mut StyledScreen) {
+        let size = self.size();
+        let scroll = scroll.min(self.scrollback_len());
+        out.reset(size);
+        out.scroll = scroll;
+        out.reverse_video = self.term.mode(Mode::REVERSE_COLORS).unwrap_or(false);
+        let Render { state, rows, cells } = self.render.get_or_insert_with(Render::new);
+        let Ok(snapshot) = state.update(&self.term) else {
+            return;
+        };
+        let cursor = snapshot.cursor().ok();
+        if scroll == 0 {
+            // The render state's rows: the viewport, which is the screen
+            // as long as nothing scrolls the engine's own viewport.
+            if let Ok(mut it) = rows.update(&snapshot) {
+                let mut y = 0;
+                while let (Some(row), Some(out)) = (it.next(), out.rows.get_mut(y)) {
+                    if let Ok(mut c) = cells.update(row) {
+                        let mut buf = ['\0'; 16];
+                        while let Some(cell) = c.next() {
+                            let raw = cell.raw_cell().ok();
+                            let style = cell.style().map(styled).unwrap_or_default();
+                            let n = cell.graphemes_len().unwrap_or(0) as usize;
+                            let text: &[char] = if n == 0 || n > buf.len() {
+                                &[]
+                            } else if cell.graphemes_buf(&mut buf[..n]).is_ok() {
+                                &buf[..n]
+                            } else {
+                                &[]
+                            };
+                            push_cell(out, raw, text, style);
+                        }
+                    }
+                    out.wrapped = row.raw_row().and_then(|r| r.is_wrapped()).unwrap_or(false);
+                    y += 1;
+                }
+            }
+        }
+        if let Some(c) = cursor {
+            out.cursor = CursorView {
+                col: 0,
+                row: 0,
+                visible: false,
+                shape: match c.visual_style {
+                    CursorStyle::Bar => CursorShape::Bar,
+                    CursorStyle::Underline => CursorShape::Underline,
+                    _ => CursorShape::Block,
+                },
+                blinking: c.blinking,
+            };
+            if let Some(at) = c.viewport.filter(|_| scroll == 0) {
+                out.cursor.col = if at.at_wide_tail {
+                    at.x.saturating_sub(1)
+                } else {
+                    at.x
+                };
+                out.cursor.row = at.y;
+                out.cursor.visible = c.visible;
+            }
+        }
+        if scroll == 0 {
+            return;
+        }
+        // Scrolled back: the rows cell by cell, from the oldest row the
+        // engine holds.
+        let held = self.term.scrollback_rows().unwrap_or(0);
+        let top = held - scroll;
+        let mut buf = vec!['\0'; 16];
+        for (i, out) in out.rows.iter_mut().enumerate() {
+            let y = (top + i) as u32;
+            for x in 0..size.cols {
+                let Ok(r) = self.term.grid_ref(Point::Screen(Coordinate { x, y })) else {
+                    out.push([], 1, style::Style::default());
+                    continue;
+                };
+                let raw = r.cell().ok();
+                let style = r.style().map(styled).unwrap_or_default();
+                let n = r.graphemes(&mut buf).unwrap_or(0);
+                push_cell(out, raw, &buf[..n], style);
+            }
+            out.wrapped = self
+                .term
+                .grid_ref(Point::Screen(Coordinate { x: 0, y }))
+                .and_then(|r| r.row())
+                .and_then(|r| r.is_wrapped())
+                .unwrap_or(false);
+        }
+        let c = self.cursor();
+        let row = usize::from(c.row) + scroll;
+        let wide_tail = self
+            .term
+            .grid_ref(Point::Active(Coordinate {
+                x: c.col,
+                y: u32::from(c.row),
+            }))
+            .and_then(|r| r.cell())
+            .and_then(|c| c.wide())
+            .is_ok_and(|w| w == CellWide::SpacerTail);
+        out.cursor.col = if wide_tail {
+            c.col.saturating_sub(1)
+        } else {
+            c.col
+        };
+        out.cursor.row = u16::try_from(row).unwrap_or(u16::MAX);
+        out.cursor.visible = c.visible && row < usize::from(size.rows);
     }
 
     fn scrollback_len(&self) -> usize {

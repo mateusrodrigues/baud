@@ -155,7 +155,19 @@ Push relay and distro packaging live in separate repos.
 - `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
   libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
   fallback (default). It also encodes a client's input (keys, mouse,
-  pastes, focus) for the terminal's modes. See its README.
+  pastes, focus) for the terminal's modes, and reads what a person sees
+  with styles (`styled_screen`), the renderer's input. See its README.
+- `crates/render` (`baud-render`): the terminal renderer every shell
+  embeds, part of the client core but its own crate so the CLI doesn't
+  build wgpu: draws a `StyledScreen` with wgpu into a texture view the
+  shell gives it. Fonts found through the platform with fontique
+  (fontconfig loaded at run time, CoreText, DirectWrite, Android), with
+  fallback per script and for emoji (`font`); runs shaped with swash, so
+  ligatures work (`shape`); glyphs rasterized with swash into a growing
+  atlas (`raster`, `atlas`); one pipeline of instanced quads
+  (`renderer`); the Baud Night and Day themes (`theme`); offscreen
+  rendering read back as RGBA (`headless`), which its tests and the
+  `render_png` example use. See its README.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
@@ -196,7 +208,7 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
-# (server, core, netsim, all; default all). `ci netsim` runs the six above.
+# (server, core, render, netsim, all; default all). `ci netsim` runs the six above.
 # --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
 cargo xtask ci server --features baud-server/ghostty
@@ -205,6 +217,9 @@ cargo xtask ci server --features baud-server/ghostty
 cargo run -p baud-server
 # Drive it with the CLI (--help lists verbs and exit codes)
 cargo run -p baud-cli -- session list
+# Render terminal output to a PNG offscreen (any GPU adapter, software ones
+# such as Mesa's lavapipe included); options at the top of the example
+cargo run -p baud-render --example render_png -- out.png
 
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md).
 # CI builds it with LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe; set it locally
@@ -220,13 +235,16 @@ cargo test -p baud-client-core --features ghostty
 CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
 to `main`. A `changes` job diffs the PR against its base and runs only the
 jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
-`cargo xtask ci <target>`), `vt-ghostty` (the six ghostty commands above,
+`cargo xtask ci <target>`), `render` (`cargo xtask ci render` with Mesa's
+lavapipe for a GPU and `BAUD_REQUIRE_GPU` set, so its GPU tests fail
+rather than skip without an adapter, on `crates/render/**` and
+`crates/vt/**`), `vt-ghostty` (the six ghostty commands above,
 on `crates/vt/**`, `crates/server/**`, `crates/client-core/**`,
 `crates/proto/**`, `crates/osc/**`, `crates/auth/**` and
 `crates/transport/**`), `xtask` (clippy and tests for
 xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
-10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server` and `cargo xtask
-ci core`, each on its own target's paths) and `vt-ghostty-macos` (the same
+10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server`, `cargo xtask
+ci core` and `cargo xtask ci render`, each on its own target's paths) and `vt-ghostty-macos` (the same
 six ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
