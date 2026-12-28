@@ -68,6 +68,18 @@ impl Frame {
             .all(|p| close(*p, color, 2))
     }
 
+    /// Whether the middle half of the cell, left to right, is all `color`.
+    /// A glyph's ink may overhang its cell by a pixel or so (macOS's Menlo
+    /// does), so a neighbour's edges aren't always clean.
+    fn cell_middle_is(&self, col: u16, row: u16, color: Rgb) -> bool {
+        let cw = self.cell.0 as usize;
+        self.cell_pixels(col, row).chunks(cw).all(|line| {
+            line[cw / 4..cw - cw / 4]
+                .iter()
+                .all(|p| close(*p, color, 2))
+        })
+    }
+
     /// How many of the cell's pixels are `color`.
     fn count(&self, col: u16, row: u16, color: Rgb) -> usize {
         self.cell_pixels(col, row)
@@ -158,7 +170,7 @@ fn text_is_drawn_in_its_colors() {
     );
     let f = render(&gpu, &s, Options::default());
     assert!(f.count(0, 0, t.ansi[1]) > 5, "red text");
-    assert!(f.cell_is(1, 0, t.background), "a blank cell");
+    assert!(f.cell_middle_is(1, 0, t.background), "a blank cell");
     assert!(f.count(2, 0, t.ansi[2]) > 5, "green text");
     assert!(f.count(2, 0, t.ansi[4]) > 20, "on blue");
     assert_eq!(
