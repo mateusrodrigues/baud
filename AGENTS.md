@@ -185,7 +185,10 @@ Outside the crates:
   by `crates/server/tests/scopes.rs` (`BAUD_UPDATE_SCOPES=1` rewrites it).
 - `packaging/`: build recipes only; `systemd/` has the server's user units
   (service and socket activation) and the linger guidance, `launchd/` the
-  macOS LaunchAgent and its install script.
+  macOS LaunchAgent and its install script, `linux/` the dogfood builds:
+  static musl binaries on libghostty-vt (`build.sh`, through
+  cargo-zigbuild), deb and rpm (`nfpm.yaml`), CycloneDX SBOMs, and
+  `smoke-test.sh`.
 - `spikes/` (none at the moment): throwaway prototypes that answer a
   question with tests, each its own workspace outside the root one, deleted
   once what they found is ported into the crates.
@@ -233,6 +236,12 @@ cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
 cargo test -p baud-server --features ghostty
 cargo clippy -p baud-client-core --features ghostty --all-targets -- -D warnings
 cargo test -p baud-client-core --features ghostty
+
+# Linux dogfood artifacts (static musl binaries, deb, rpm, SBOMs) into
+# target/dist; needs Zig, cargo-zigbuild, cargo-cyclonedx and nfpm (see
+# packaging/linux/README.md)
+packaging/linux/build.sh x86_64
+packaging/linux/smoke-test.sh target/x86_64-unknown-linux-musl/release
 ```
 
 CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
@@ -254,7 +263,14 @@ server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
 with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
 runs on server, proto, osc, auth, transport and vt changes, for the real
-server's sync gate.
+server's sync gate. `dist` calls the reusable `dist.yml` on
+`packaging/linux/**`, `packaging/systemd/**` and the dist and release
+workflows: it builds the Linux dogfood artifacts for x86_64 and aarch64
+(each on its own native runner), smoke-tests the tarball, the deb on Ubuntu
+and the rpm in a Fedora container, and uploads them. `release.yml` runs on
+a `server-v*` tag: `dist.yml` again, then keyless Sigstore signatures
+(cosign), `SHA256SUMS` and a GitHub prerelease (see
+`packaging/linux/README.md`).
 
 A target's paths are its crates, the workspace crates they depend on, and the
 shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,

@@ -1,0 +1,78 @@
+# deb and rpm packages of baud-server and the baud CLI, built by nfpm
+# (https://nfpm.goreleaser.com) from the directory build.sh stages for the
+# tarball, which nfpm runs in: every src below is relative to it. build.sh
+# sets the variables below too; run it rather than nfpm.
+#
+#   BAUD_VERSION  package version (semver; a prerelease such as
+#                 0.1.0-dogfood.1 becomes 0.1.0~dogfood.1, which sorts
+#                 before 0.1.0 in both dpkg and rpm)
+#   BAUD_ARCH     Go-style architecture: amd64 or arm64 (nfpm maps it to
+#                 x86_64 and aarch64 for rpm)
+name: baud
+version: ${BAUD_VERSION}
+version_schema: semver
+release: "1"
+arch: ${BAUD_ARCH}
+platform: linux
+section: utils
+priority: optional
+maintainer: Mateus Rodrigues de Morais <mateus@mateus.tech>
+vendor: Baud
+homepage: https://github.com/mateusrodrigues/baud
+license: MIT
+description: |-
+  Terminal server that keeps terminals alive for clients to attach to
+  baud-server runs your shells and programs and keeps them running across
+  disconnects; the baud command drives it: sessions, windows, splits,
+  capture, events and attach. A systemd user unit starts the server on the
+  first connection. Dogfood build: no stable release yet.
+
+# Static binaries: nothing to depend on. The resume journal's key goes in
+# the Secret Service over D-Bus when one is running, and in a 0600 file
+# otherwise, so neither is required.
+contents:
+  - src: baud-server
+    dst: /usr/bin/baud-server
+    file_info:
+      mode: 0755
+  - src: baud
+    dst: /usr/bin/baud
+    file_info:
+      mode: 0755
+  # User units, so every account can enable its own server; nothing is
+  # enabled on install (see packaging/systemd/README.md).
+  - src: systemd/baud-server.service
+    dst: /usr/lib/systemd/user/baud-server.service
+    file_info:
+      mode: 0644
+  - src: systemd/baud-server.socket
+    dst: /usr/lib/systemd/user/baud-server.socket
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/baud/README.md
+    file_info:
+      mode: 0644
+  - src: systemd/README.md
+    dst: /usr/share/doc/baud/systemd.md
+    file_info:
+      mode: 0644
+  # Debian wants the license as doc/<package>/copyright; Fedora as a
+  # %license file under /usr/share/licenses.
+  - src: LICENSE
+    dst: /usr/share/doc/baud/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/baud/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
+
+rpm:
+  group: Applications/System
+  summary: Terminal server that keeps terminals alive
+  # The binaries are already stripped static executables.
+  compression: zstd
