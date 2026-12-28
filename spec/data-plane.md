@@ -40,6 +40,7 @@ Frame types:
 | `0x11` | snapshot | server | handle | pane output offset the snapshot was taken at | a part of the snapshot ([Snapshots](#snapshots)), not empty |
 | `0x12` | closed | server | handle | pane output offset the stream ended at | empty |
 | `0x13` | resized | server | handle | pane output offset the new size starts at | 4 bytes: `cols`, `rows` (u16 each, not 0) |
+| `0x14` | input_ack | server | handle | the input offset the server has dealt with input up to: the end of an input frame | 1 byte: what became of it, 0 taken, 1 dropped, 2 refused ([Input acks](#input-acks)) |
 | `0x20` | input | client | handle | input offset of the payload's first byte | keystrokes or pasted text, not empty |
 | `0x21` | viewport | client | 0 | 0 | 5 bytes: `cols`, `rows` (u16 each; both 0 for none), then the cause (1 the user, 0 not) |
 | `0x22` | ack | client | handle | the acked frame's `seq` | 1 byte: the acked frame's type code |
@@ -49,7 +50,8 @@ type, a `flags` bit the type doesn't define, a `pane` of 0 where the table names
 or nonzero where it says 0, a nonzero `seq` where the table says 0, a `len` over
 1 MiB or outside what the type allows, a control payload that isn't UTF-8 or
 holds a newline, an ack whose payload names a type that isn't acked (only
-output and snapshot), a resized frame with a 0 in its size, a viewport frame
+output and snapshot), an input ack whose outcome isn't 0, 1 or 2, a resized
+frame with a 0 in its size, a viewport frame
 with one of `cols` and `rows` 0 but not both or a cause other than 0 or 1, or a
 frame from the wrong side. A stream can't be
 resynchronized after a bad frame, so the receiver closes the connection; a
@@ -81,10 +83,12 @@ pane's new size is marked in its output stream at the byte it applies from
   frame starts where the previous one ended, or where the snapshot before it
   was taken ([Snapshot-on-lag](#snapshot-on-lag)). The plan's "per-block
   sequence numbers" are these offsets.
-- **Input offsets.** An input frame's `seq` counts the input bytes this
-  connection sent to the pane before it, from 0 at subscribe. Each input frame
-  MUST start where the previous one ended, so the server can tell lost or
-  repeated input from new input.
+- **Input offsets.** An input frame's `seq` counts the input bytes sent to
+  the pane before it: from the subscribe result's `input_offset` on, which
+  is 0 unless the subscribe named an input stream
+  ([Input acks](#input-acks)). Each input frame MUST start where the
+  previous one ended, so the server can tell lost or repeated input from new
+  input.
 
 ### Subscribing
 
@@ -102,15 +106,54 @@ of its output, then a `closed` frame, and retires the handle.
 
 The server writes input frames to the pane's program in order. If the
 program has stopped reading and its input queue is full, the server drops the
-frame.
+frame. Either way it acks it ([Input acks](#input-acks)).
 
 Input frames need a scope that may send input to the pane's session
 ([control-plane.md](control-plane.md#access-scopes)): `read-only` and
 `session:<uuid>:read-only` may subscribe and ack, but not type. The server
 drops a refused input frame without writing any of it, and the first time
 on each pane handle answers with a `permission_denied` error response
-(`null` id) on the control plane. The connection stays open and the
+(`null` id) on the control plane. It acks every refused frame as refused. The connection stays open and the
 subscription keeps streaming, so a viewer that sends a key stays attached.
+
+### Input acks
+
+Tracked in #203. The server acks every input frame with an `input_ack`
+frame: the pane's handle, the input offset the frame ended at, and what
+became of it: 0, taken (queued for the program, which gets it unless it
+exits first); 1, dropped (the program isn't reading and its queue is full,
+or its block is closing); 2, refused (the connection may not type into the
+pane). A client keeps input until it is acked. Input acks go with control
+frames, ahead of output, and never wait for a pane's send window; on QUIC
+they come on the control stream. They aren't acked, and a client ignores
+one for a handle it retired.
+
+Acks alone don't tell a client that lost its connection what became of
+input it sent just before: its acks may have been lost too. An *input
+stream* does. A client names one in `block.subscribe` (`input_stream`: 1
+to 64 ASCII letters, digits, `-` and `_`, random, say 16 bytes in hex, one
+per pane it follows, kept while it holds input for the pane). Input offsets
+then count the bytes of that stream across connections: the server
+remembers, per pane, how much of each stream it has dealt with (taken,
+dropped or refused), and the result's `input_offset` says where this
+subscription starts. The client sends again what it sent from there on,
+then what it held while disconnected. The server skips input of a stream it
+has dealt with already, so input that a dropped connection did deliver
+isn't typed twice, even if the old connection is still sending. A stream
+starts with the first input to it that the connection may type: naming it
+in a subscribe, or input that is refused, makes none, so watching never
+pushes another client's stream out. A pane remembers its 64 most recently
+used streams; a stream it forgot starts again at 0. A client that gets an `input_offset` below the input it still
+holds can't tell what reached the program, and sends none of it again
+rather than risk typing it twice. Streams live as long as the server's
+run: after a restart (another `instance`), every stream starts at 0, and
+the client drops what it held ([Resuming](#resuming)).
+
+The resync request a client may send as QUIC early data may name the
+pane's `input_stream` too ([protocol.md](protocol.md#quic)), so a pane
+resumed that way learns where the server stands and its unacked input is
+sent again as on any other connection. Naming a stream only reads it; the
+input itself waits for the handshake.
 
 ### Snapshot-on-lag
 
@@ -516,7 +559,13 @@ server drops a refused one, and the first time answers with a
 Clients with no viewport don't count. When no attached client has one
 (under latest active or smallest), the windows keep the size they have;
 a new session starts at 80x24 (or the fixed size), and a new window takes
-its session's size. The server's default policy comes from its config; a
+its session's size. Whatever the policy picks is held to the largest pane: at
+most 4096 cells a side and 4,194,304 (2^22) in all. Past that, each side is
+cut to 4096, then the rows to what the cell limit leaves for the columns
+(a 65535x65535 viewport gives 4096x1024 windows). The server clamps rather
+than refuse the frame, so the client gets the largest window there is and
+scales it; a terminal that size would take all the memory there is. A
+client refuses a pane past these limits (`CellSize::fits` in `baud-proto`). The server's default policy comes from its config; a
 per-session override is saved with the session (no call sets it yet).
 
 ### What a client renders at

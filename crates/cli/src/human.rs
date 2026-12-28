@@ -201,6 +201,7 @@ mod tests {
         assert!(text.contains("direction  Direction"), "{text}");
         let text = api_describe(&find("session.list").unwrap().describe());
         assert!(text.contains("Params:\n  (none)"), "{text}");
-        assert!(text.contains("sessions  SessionInfo[]"), "{text}");
+        assert!(text.contains("  sessions   SessionInfo[]"), "{text}");
+        assert!(text.contains("  event_seq  integer"), "{text}");
     }
 }

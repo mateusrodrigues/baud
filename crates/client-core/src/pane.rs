@@ -18,23 +18,35 @@ use baud_proto::methods::session::CellSize;
 /// more would only eat memory.
 pub const MAX_SNAPSHOT: usize = 64 << 20;
 
-/// The largest pane a client makes a terminal for: on each side, and in
-/// all. An 8K screen full of 4 pixel wide cells fits. A size field goes to
-/// 65,535 by 65,535, whose terminal would take all the memory there is.
-const MAX_SIDE: u16 = 4096;
-const MAX_CELLS: u32 = 1 << 22;
-
+/// Whether to make a terminal for a pane of `size`: the server holds
+/// windows to the limits, so a pane past them means a broken server.
 fn size_ok(size: CellSize) -> bool {
-    let side = 1..=MAX_SIDE;
-    side.contains(&size.cols)
-        && side.contains(&size.rows)
-        && u32::from(size.cols) * u32::from(size.rows) <= MAX_CELLS
+    size.fits()
 }
 
 /// How much input goes in one frame. Small enough that a large paste
 /// leaves room for a Ctrl-C typed after it, on a transport where frames
 /// queue.
 const INPUT_FRAME: usize = 16 * 1024;
+
+/// The most input a stream keeps until the server acks it, to send again on
+/// the next connection: as much as the server queues for a program.
+pub const MAX_UNACKED: usize = 1 << 20;
+
+/// Input sent on a subscription that the server hadn't acked when it
+/// ended: what [`PaneStream::resend`] sends again on the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unacked {
+    /// The input offset of `bytes[0]`.
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl Unacked {
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
 
 /// What a frame does to the client's terminal for the pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,14 +97,20 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+/// The largest input offset a subscription may start at: 2^63 bytes, more
+/// than any stream reaches, so adding input to it never overflows.
+const MAX_INPUT_OFFSET: u64 = 1 << 63;
+
 /// One subscription to a pane.
 #[derive(Debug)]
 pub struct PaneStream {
     handle: PaneHandle,
     /// The output offset the terminal is at.
     offset: u64,
-    /// Input bytes sent so far.
+    /// The input offset of the next input frame.
     input: u64,
+    /// The input sent and not acked yet, ending at `input`.
+    unacked: Vec<u8>,
     /// A snapshot must come before any output.
     needs_snapshot: bool,
     /// The parts so far of a snapshot under way, and its offset.
@@ -104,10 +122,18 @@ impl PaneStream {
     pub fn new(subscribed: &SubscribeResult) -> Result<Self, StreamError> {
         let handle = PaneHandle::new(subscribed.pane)
             .ok_or_else(|| StreamError("the server gave pane handle 0".into()))?;
+        // No stream gets this far, and below it input offsets can't wrap.
+        if subscribed.input_offset > MAX_INPUT_OFFSET {
+            return Err(StreamError(format!(
+                "the server put input at offset {}",
+                subscribed.input_offset
+            )));
+        }
         Ok(Self {
             handle,
             offset: subscribed.offset,
-            input: 0,
+            input: subscribed.input_offset,
+            unacked: Vec::new(),
             needs_snapshot: subscribed.snapshot,
             parts: None,
         })
@@ -137,6 +163,14 @@ impl PaneStream {
         let bad = |what: &str| Err(StreamError(format!("pane {handle}: {what}")));
         if frame.pane() != Some(handle) {
             return bad("got another pane's frame");
+        }
+        // Input acks come ahead of output, even in the middle of a snapshot.
+        if let Frame::InputAck { offset, .. } = frame {
+            self.input_acked(offset)?;
+            return Ok(Applied {
+                update: None,
+                ack: None,
+            });
         }
         if let Frame::Snapshot {
             offset, more, data, ..
@@ -231,9 +265,57 @@ impl PaneStream {
         }
     }
 
+    /// The server dealt with this pane's input up to `offset` (an
+    /// `input_ack`): it needn't be sent again.
+    pub fn input_acked(&mut self, offset: u64) -> Result<(), StreamError> {
+        let start = self.input - self.unacked.len() as u64;
+        if offset > self.input {
+            return Err(StreamError(format!(
+                "pane {}: input acked to {offset}, past the {} sent",
+                self.handle, self.input
+            )));
+        }
+        // An older ack, or for input dropped from `unacked` already.
+        if offset > start {
+            self.unacked.drain(..(offset - start) as usize);
+        }
+        Ok(())
+    }
+
+    /// The input sent and not acked yet, for [`resend`](Self::resend) on
+    /// the next subscription to the pane.
+    pub fn take_unacked(&mut self) -> Unacked {
+        Unacked {
+            start: self.input - self.unacked.len() as u64,
+            bytes: std::mem::take(&mut self.unacked),
+        }
+    }
+
+    /// Input frames for what `unacked` (from an earlier subscription to the
+    /// pane, in the same input stream) has that the server hasn't dealt
+    /// with: it starts this subscription where the server stands. Returns
+    /// whether any of it was lost instead: the server forgot the stream,
+    /// so input that may have reached the program isn't sent twice.
+    pub fn resend(&mut self, unacked: Unacked) -> (Vec<Frame>, bool) {
+        let end = unacked.start + unacked.bytes.len() as u64;
+        if unacked.is_empty() || self.input >= end {
+            return (Vec::new(), false);
+        }
+        if self.input < unacked.start {
+            return (Vec::new(), true);
+        }
+        let from = (self.input - unacked.start) as usize;
+        (self.input(&unacked.bytes[from..]), false)
+    }
+
     /// `data` as input frames, numbered after what was sent before. Every
-    /// one of them must be sent, in order.
+    /// one of them must be sent, in order. Kept until the server acks it.
     pub fn input(&mut self, data: &[u8]) -> Vec<Frame> {
+        self.unacked.extend_from_slice(data);
+        if self.unacked.len() > MAX_UNACKED {
+            let over = self.unacked.len() - MAX_UNACKED;
+            self.unacked.drain(..over);
+        }
         data.chunks(INPUT_FRAME)
             .map(|chunk| {
                 let offset = self.input;
@@ -258,6 +340,7 @@ mod tests {
             pane: 7,
             offset,
             snapshot,
+            input_offset: 0,
         })
         .unwrap()
     }
@@ -379,6 +462,7 @@ mod tests {
             pane: 0,
             offset: 0,
             snapshot: true,
+            input_offset: 0,
         };
         assert!(PaneStream::new(&zero).is_err());
     }
@@ -407,6 +491,83 @@ mod tests {
             let snapshot = stream(0, true).apply(part(0, false, &bytes));
             assert_eq!(snapshot.is_ok(), ok, "{size:?}");
         }
+    }
+
+    fn input_ack(offset: u64) -> Frame {
+        Frame::InputAck {
+            pane: pane(),
+            offset,
+            outcome: baud_proto::frame::InputOutcome::Taken,
+        }
+    }
+
+    fn data(frames: &[Frame]) -> Vec<(u64, Vec<u8>)> {
+        frames
+            .iter()
+            .map(|f| match f {
+                Frame::Input { offset, data, .. } => (*offset, data.clone()),
+                f => panic!("not input: {f:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn input_offsets_that_could_wrap_are_refused() {
+        let at = |input_offset| {
+            PaneStream::new(&SubscribeResult {
+                block: "block:1".into(),
+                pane: 7,
+                offset: 0,
+                snapshot: true,
+                input_offset,
+            })
+        };
+        assert!(at(MAX_INPUT_OFFSET).is_ok());
+        assert!(at(MAX_INPUT_OFFSET + 1).is_err());
+        assert!(at(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn unacked_input_is_sent_again_from_where_the_server_stands() {
+        let mut s = stream(0, true);
+        s.input(b"abc");
+        s.input(b"def");
+        // Acks come even in the middle of a snapshot, and change nothing
+        // on screen.
+        s.apply(part(0, true, &snapshot_bytes(""))).unwrap();
+        let a = s.apply(input_ack(2)).unwrap();
+        assert_eq!(
+            a,
+            Applied {
+                update: None,
+                ack: None
+            }
+        );
+        assert!(s.apply(input_ack(7)).is_err());
+        let unacked = s.take_unacked();
+
+        // The server had dealt with 4 bytes when the next subscription
+        // started: the rest goes again, numbered from there.
+        let mut next = PaneStream::new(&SubscribeResult {
+            block: "block:1".into(),
+            pane: 8,
+            offset: 0,
+            snapshot: true,
+            input_offset: 4,
+        })
+        .unwrap();
+        let (frames, lost) = next.resend(unacked.clone());
+        assert!(!lost);
+        assert_eq!(data(&frames), [(4, b"ef".to_vec())]);
+        assert_eq!(data(&next.input(b"g")), [(6, b"g".to_vec())]);
+
+        // It had all of it: nothing to send.
+        let mut all = stream(0, true);
+        all.input = 6;
+        assert_eq!(all.resend(unacked.clone()), (Vec::new(), false));
+        // It forgot the stream: nothing goes twice, and the loss is told.
+        let mut forgot = stream(0, true);
+        assert_eq!(forgot.resend(unacked), (Vec::new(), true));
     }
 
     #[test]

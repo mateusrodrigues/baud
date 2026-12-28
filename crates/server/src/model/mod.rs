@@ -1043,11 +1043,12 @@ impl<H> Model<H> {
             .collect()
     }
 
-    /// The size the session's policy picks for its windows. `None` when it
-    /// depends on clients and no attached client has reported a size.
+    /// The size the session's policy picks for its windows, held to the
+    /// largest pane ([`Size::capped`]). `None` when it depends on clients
+    /// and no attached client has reported a size.
     fn policy_size(&self, session: SessionId) -> Option<Size> {
         let sizes = || self.clients_of(session).filter_map(|c| c.size);
-        match self.size_policy_of(session).ok()? {
+        let size = match self.size_policy_of(session).ok()? {
             // Ties (as among clients restored with no activity) go to the
             // most recently connected.
             SizePolicy::LatestActive => self
@@ -1059,7 +1060,8 @@ impl<H> Model<H> {
                 sizes().reduce(|a, b| Size::new(a.cols.min(b.cols), a.rows.min(b.rows)))
             }
             SizePolicy::Fixed(size) => Some(size),
-        }
+        };
+        size.map(Size::capped)
     }
 
     /// Resizes `session`'s windows to the policy's pick. With no client to

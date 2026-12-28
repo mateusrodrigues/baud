@@ -18,7 +18,8 @@
 //!    then `\n`;
 //! 2. one to [`MAX_SUBSCRIBES`] control frames, each a `block.subscribe`
 //!    request (with an id, a number or a string) whose params carry
-//!    `resume` (and optionally `scrollback`, nothing else),
+//!    `resume` (and optionally `scrollback` and `input_stream`, nothing
+//!    else),
 //!
 //! [`MAX_EARLY_BYTES`] at most in all. Nothing else is part of it: not a
 //! subscribe without `resume`, not `block.scrollback`, not a notification,
@@ -39,6 +40,11 @@
 //! - `block.subscribe` reads a pane: it adds a stream to this connection
 //!   and sends the snapshot or the output since `resume`. It writes nothing
 //!   to the pane, resizes nothing and changes no session.
+//! - `input_stream` only reads where the pane stands in that input stream
+//!   (`spec/data-plane.md`, Input acks): only input makes a stream, so a
+//!   subscribe adds none to the pane's table of recent streams and pushes
+//!   none out. Input itself waits for the handshake, which a replay never
+//!   completes.
 //!
 //! What the server sends back is encrypted with keys that only the client
 //! that made the key share can derive, and a replayed connection never
@@ -49,7 +55,7 @@
 //! server process doesn't even get its early data decrypted.
 
 use baud_proto::frame::{self, Frame};
-use baud_proto::methods::block::{Subscribe, SubscribeParams};
+use baud_proto::methods::block::{Subscribe, SubscribeParams, input_stream_ok};
 use baud_proto::methods::{Framing, Hello, HelloParams, Method};
 use baud_proto::{Message, Request};
 
@@ -70,6 +76,9 @@ pub struct ResumePane {
     /// Lines of scrollback for the snapshot the server sends if it can't
     /// resume from `resume` (default 0).
     pub scrollback: Option<u32>,
+    /// The pane's input stream, so the subscribe's result says where the
+    /// server stands in it and the client can send its unacked input again.
+    pub input_stream: Option<String>,
 }
 
 /// A resync request, ready to send as early data.
@@ -88,6 +97,8 @@ pub enum ResyncError {
     PaneCount(usize),
     /// The request would be longer than [`MAX_EARLY_BYTES`].
     TooLong(usize),
+    /// An input stream name that `block.subscribe` would refuse.
+    InputStream(String),
 }
 
 impl std::fmt::Display for ResyncError {
@@ -102,6 +113,7 @@ impl std::fmt::Display for ResyncError {
                 f,
                 "a resync request is at most {MAX_EARLY_BYTES} bytes, not {n}"
             ),
+            Self::InputStream(name) => write!(f, "{name:?} is not an input stream name"),
         }
     }
 }
@@ -123,10 +135,14 @@ impl Resync {
         let mut bytes = json(&Request::call::<Hello>(Self::HELLO_ID, hello)).into_bytes();
         bytes.push(b'\n');
         for (i, pane) in panes.iter().enumerate() {
+            if let Some(name) = pane.input_stream.as_deref().filter(|n| !input_stream_ok(n)) {
+                return Err(ResyncError::InputStream(name.to_owned()));
+            }
             let params = SubscribeParams {
                 block: pane.block.clone(),
                 scrollback: pane.scrollback,
                 resume: Some(pane.resume),
+                input_stream: pane.input_stream.clone(),
             };
             let request = Request::call::<Subscribe>(Self::subscribe_id(i), &params);
             Frame::Control(json(&request))
@@ -265,7 +281,9 @@ impl Scanner {
             Ok(Some((Frame::Control(text), n))) if n <= room => {
                 let ok = request(&text, Subscribe::NAME)
                     .and_then(|r| r.params::<Subscribe>().ok())
-                    .is_some_and(|p| p.resume.is_some());
+                    .is_some_and(|p| {
+                        p.resume.is_some() && p.input_stream.as_deref().is_none_or(input_stream_ok)
+                    });
                 if ok {
                     self.subscribes += 1;
                     Scan::Release(n)
@@ -313,6 +331,7 @@ mod tests {
             block: format!("block:{n}"),
             resume: n,
             scrollback: n.is_multiple_of(2).then_some(10),
+            input_stream: n.is_multiple_of(3).then(|| format!("s-{n}")),
         }
     }
 
@@ -388,6 +407,17 @@ mod tests {
         assert_eq!(v["id"], json!(Resync::subscribe_id(0)));
         assert_eq!(v["params"], json!({"block": "block:5", "resume": 5}));
         assert!(n > 0);
+        let r = Resync::new(&hello(Framing::Frames), &[pane(6)]).unwrap();
+        let text = String::from_utf8_lossy(r.as_bytes());
+        let (f, _) = frame::decode(&r.as_bytes()[text.find('\n').unwrap() + 1..])
+            .unwrap()
+            .unwrap();
+        let Frame::Control(t) = f else { panic!() };
+        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(
+            v["params"],
+            json!({"block": "block:6", "scrollback": 10, "resume": 6, "input_stream": "s-6"})
+        );
     }
 
     #[test]
@@ -409,11 +439,20 @@ mod tests {
             block: "x".repeat(MAX_EARLY_BYTES),
             resume: 0,
             scrollback: None,
+            input_stream: None,
         };
         assert!(matches!(
             Resync::new(&hello(Framing::Frames), &[long]),
             Err(ResyncError::TooLong(_))
         ));
+        let bad = ResumePane {
+            input_stream: Some("a b".into()),
+            ..pane(1)
+        };
+        assert_eq!(
+            Resync::new(&hello(Framing::Frames), &[bad]),
+            Err(ResyncError::InputStream("a b".into()))
+        );
     }
 
     /// Everything else stops the scan where it starts, and nothing of it
@@ -437,6 +476,8 @@ mod tests {
             ("a subscribe without resume", [h.clone(), sub(json!({"block": "b"}))].concat(), h.len()),
             ("a subscribe with null resume", [h.clone(), sub(json!({"block": "b", "resume": null}))].concat(), h.len()),
             ("a subscribe with another param", [h.clone(), sub(json!({"block": "b", "resume": 1, "x": 1}))].concat(), h.len()),
+            ("a bad input stream name", [h.clone(), sub(json!({"block": "b", "resume": 1, "input_stream": "a b"}))].concat(), h.len()),
+            ("an input stream without resume", [h.clone(), sub(json!({"block": "b", "input_stream": "s"}))].concat(), h.len()),
             ("session.create", [h.clone(), control(json!({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {}}))].concat(), h.len()),
             ("block.unsubscribe", [h.clone(), control(json!({"jsonrpc": "2.0", "id": 1, "method": "block.unsubscribe", "params": {"pane": 1}}))].concat(), h.len()),
             ("input", [h.clone(), Frame::Input { pane: frame::PaneHandle::new(1).unwrap(), offset: 0, data: b"x".to_vec() }.to_bytes().unwrap()].concat(), h.len()),
@@ -457,6 +498,8 @@ mod tests {
                 "protocol": {"min": 0, "max": 0}, "client": {"name": "t", "version": "0"}, "framing": "frames"}})),
             control(json!({"jsonrpc": "2.0", "id": "s1", "method": "block.subscribe",
                 "params": {"block": "b", "resume": 3}})),
+            control(json!({"jsonrpc": "2.0", "id": "s2", "method": "block.subscribe",
+                "params": {"block": "c", "resume": 0, "input_stream": "s-1"}})),
         ]
         .concat();
         assert_eq!(scan(&bytes), (bytes.len(), Scan::NeedMore));

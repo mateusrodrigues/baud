@@ -262,14 +262,7 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
                 .iter()
                 .map(|c| wire::StatusChange {
                     id: c.id.as_str().to_owned(),
-                    record: c.record.as_ref().map(|r| wire::StatusRecord {
-                        state: status_state(r.state),
-                        kind: r.kind.map(blocked_kind),
-                        progress: r.progress,
-                        app: r.app.as_ref().map(|a| a.as_str().to_owned()),
-                        title: r.title.clone(),
-                        msg: r.msg.clone(),
-                    }),
+                    record: c.record.as_ref().map(status_record),
                 })
                 .collect(),
             state: state.map(status_state),
@@ -341,7 +334,20 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
     }
 }
 
-fn status_state(state: crate::events::StatusState) -> wire::StatusState {
+/// An OSC 7501 record as the wire has it.
+pub(super) fn status_record(r: &baud_osc::status::StatusRecord) -> wire::StatusRecord {
+    wire::StatusRecord {
+        state: status_state(r.state),
+        kind: r.kind.map(blocked_kind),
+        progress: r.progress,
+        app: r.app.as_ref().map(|a| a.as_str().to_owned()),
+        title: r.title.clone(),
+        msg: r.msg.clone(),
+        seq: r.seq,
+    }
+}
+
+pub(super) fn status_state(state: crate::events::StatusState) -> wire::StatusState {
     use crate::events::StatusState as S;
     match state {
         S::Idle => wire::StatusState::Idle,

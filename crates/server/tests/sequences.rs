@@ -186,6 +186,10 @@ impl Client {
                 });
                 None
             }
+            Frame::InputAck { outcome, .. } => {
+                assert_eq!(outcome, frame::InputOutcome::Taken);
+                None
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

@@ -895,8 +895,8 @@ impl Outbox {
         self.stats.note_backlog(bytes);
     }
 
-    /// Queues an encoded control frame. Returns false, queueing nothing,
-    /// once the outbox is closing.
+    /// Queues an encoded control frame, or an input ack, which goes with
+    /// them. Returns false, queueing nothing, once the outbox is closing.
     pub(super) fn push_control(&self, frame: Vec<u8>) -> bool {
         let mut state = self.lock();
         if state.closed || state.draining {

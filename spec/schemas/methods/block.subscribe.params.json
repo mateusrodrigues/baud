@@ -7,6 +7,13 @@
       "description": "The block: a target, resolved like `session.close_block`'s.",
       "type": "string"
     },
+    "input_stream": {
+      "description": "Names this client's input stream for the block, so input offsets\ncarry across connections: the server remembers how much of the\nstream it has dealt with, starts this subscription's input there\n(`input_offset` in the result) and skips input it already had. 1 to\n64 ASCII letters, digits, `-` and `_`, chosen at random by the\nclient (16 random bytes, say) and kept while it holds input for the\nblock. Without it, input offsets start at 0 and nothing is\nremembered.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "resume": {
       "description": "For a client that had the block before (on a connection that\ndropped): the output offset its terminal is at. If the server still\nhas the pane's output from there, the stream resumes from it with no\nsnapshot; otherwise a snapshot comes first, as without it. Past the\npane's current offset is `invalid_params`.",
       "type": [

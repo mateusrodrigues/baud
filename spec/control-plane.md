@@ -195,6 +195,17 @@ effective size in the server's rounding, which is its pane's size. The
 policy, the viewport frame and how a client learns each pane's size (the
 `resized` frame) are in [data-plane.md](data-plane.md#pane-size).
 
+Each block also has what its program last reported, for a client that
+connects, reconnects or lagged: its `title` (OSC 0 or 2) if it set one,
+its `cwd` (OSC 7, when the server reports them) and its program status
+table (OSC 7501) as `status`: the rolled-up `state` and every record in id
+order (`id` and `record`, as `status_changed` gives them, `seq` included),
+left out when it has no records. Resume records (OSC 7577) stay on the
+server. Both results carry `event_seq`, the `seq` of the last event the
+server published before it read them. A client that subscribed first can
+skip events at or below it, which the answer already includes, and should
+keep what events above it set even if they came before the answer.
+
 - **TODO**: moving and swapping blocks, moving focus in a direction.
 - **TODO**: whether a block whose program exited may stay open (like
   tmux's `remain-on-exit`) instead of closing.
@@ -205,15 +216,21 @@ policy, the viewport frame and how a client learns each pane's size (the
 frames in the handshake; on a line-framed connection they fail with
 `method_not_found`. `block.subscribe` takes a block target, and optionally
 `scrollback` (the most lines of scrollback the snapshot carries, default
-0: the screen only) and `resume` (an output offset the client's terminal is already at).
+0: the screen only), `resume` (an output offset the client's terminal is
+already at) and `input_stream` (names the client's input to the block, so
+input offsets carry across connections).
 It answers with the block's ID, a pane handle for data plane frames, the
-output offset the stream starts at, and `snapshot`: whether a snapshot
-comes first (it does unless the server could resume from `resume`). A
+output offset the stream starts at, `snapshot`: whether a snapshot comes
+first (it does unless the server could resume from `resume`), and
+`input_offset`: where its input starts, how much of the named input stream
+the server has dealt with, or 0
+([data-plane.md](data-plane.md#input-acks)). A
 client that falls behind later gets a snapshot-on-lag, which can also cut a
 resume's replay short ([data-plane.md](data-plane.md#snapshot-on-lag)).
 Subscribing twice to one block on one connection is `invalid_params`, as is
-a block with no running program (restored, not yet resumed) and a `resume`
-past the pane's current offset. Unsubscribing a handle that is retired,
+a block with no running program (restored, not yet resumed), a `resume`
+past the pane's current offset, and an `input_stream` that isn't 1 to 64
+ASCII letters, digits, `-` and `_`. Unsubscribing a handle that is retired,
 because it was already unsubscribed or its block closed, is
 `invalid_params`; a block that closed still gets its `closed` frame. See
 [data-plane.md](data-plane.md#attach) for what follows on the data plane.
@@ -311,7 +328,7 @@ objects involved by ID, as of when it happened:
 | `block_restarted` | `session`, `window`, `block`, `resumed`, `reason`? | a restored block got a program again after a restart ([osc-7577.md](osc-7577.md#resume-engine)) |
 | `label_changed` | `session`, `object`, `label`? | the label of `object` (a session, window or block in `session`) was set, or cleared |
 | `title_changed` | `session`, `window`, `block`, `title` | the terminal title changed (OSC 0 or 2) |
-| `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them |
+| `status_changed` | `session`, `window`, `block`, `changes`, `state`? | OSC 7501 records changed; `state` is the block's roll-up after them. Each change has the record's `id`, and the `record` it was set to (`state`, `kind`?, `progress`?, `app`?, `title`?, `msg`?, `seq`), left out when it was removed. `seq` is the record's number in the block's table: higher for every report that sets a record, for one run of the server; a quick reply names it |
 | `resume_changed` | `session`, `window`, `block`, `changes` | OSC 7577 records changed; only their owners (`pid`, `start_time`) and whether each was set |
 | `cwd_changed` | `session`, `window`, `block`, `cwd` | the working directory changed (OSC 7, when the server turns it on) |
 | `process_exited` | `session`, `window`, `block`, `code`? or `signal`? | the block's program exited; `block_closed` follows |
@@ -355,16 +372,14 @@ A subscriber that falls behind never slows the server. Each subscription
 queues at most 1,024 events on the server; when it overflows, its backlog
 is dropped and it gets one `events.lagged` notification with how many
 events it `missed`, then the events after them. It should read the state
-again (`session.list`) rather than replay. The connection queues few
+again (`session.list`, which includes titles, directories and program
+status) rather than replay. The connection queues few
 notifications at a time, so a client that doesn't read lags this way
 rather than growing a queue on the server.
 
 A block's program exiting closes the block, so a block that exited is gone
 by the time anyone asks: to learn a program's exit status, subscribe to its
 block (or to every `process_exited`) before it exits.
-
-- **TODO**: reading a block's whole status table, for a client that
-  attaches or lagged.
 
 ### Devices and the host key
 

@@ -353,10 +353,9 @@ fn api_call() {
     let _server = Server::start(&dirs, "default");
 
     // No params, params as an argument, and params from stdin.
-    assert_eq!(
-        ok(&dirs, &["api", "call", "session.list"]),
-        json!({"sessions": []})
-    );
+    let list = ok(&dirs, &["api", "call", "session.list"]);
+    assert_eq!(list["sessions"], json!([]));
+    assert!(list["event_seq"].is_u64(), "{list}");
     let created = ok(
         &dirs,
         &["api", "call", "session.create", r#"{"label": "a"}"#],
@@ -505,7 +504,7 @@ fn session_verbs() {
         "{}",
         human.stdout
     );
-    assert_eq!(ok(&dirs, &["session", "list"]), json!({"sessions": []}));
+    assert_eq!(ok(&dirs, &["session", "list"])["sessions"], json!([]));
 }
 
 #[test]
@@ -645,7 +644,7 @@ fn runtime_dir_from_the_environment() {
             .output()
             .unwrap(),
     );
-    assert_eq!(r.json(), json!({"sessions": []}));
+    assert_eq!(r.json()["sessions"], json!([]));
 }
 
 /// Whether this machine has a usable `/run/user/<uid>`, which the CLI
@@ -700,7 +699,7 @@ fn runtime_dir_falls_back_to_the_state_dir() {
             .output()
             .unwrap(),
     );
-    assert_eq!(r.json(), json!({"sessions": []}));
+    assert_eq!(r.json()["sessions"], json!([]));
 }
 
 #[test]

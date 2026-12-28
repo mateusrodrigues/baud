@@ -790,6 +790,13 @@
           "maximum": 100,
           "minimum": 0
         },
+        "seq": {
+          "description": "The record's number: every report that sets a record of the block\ngives it a higher one, so two reads with the same number saw the\nsame report. Numbers are the block's own and hold for one run of\nthe server (`instance` in `server.hello`). A blocked quick reply\nnames the record it answers by its number.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0
+        },
         "state": {
           "$ref": "#/$defs/StatusState"
         },
@@ -801,7 +808,8 @@
         }
       },
       "required": [
-        "state"
+        "state",
+        "seq"
       ]
     },
     "StatusState": {

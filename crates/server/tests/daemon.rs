@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
+use baud_proto::frame::{self, Frame, FrameType, InputOutcome, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::{ScrollbackResult, SubscribeResult};
 use baud_proto::methods::session::{
     CellSize, Closed, SessionCreateResult, SessionInfo, SessionListResult,
@@ -764,11 +764,12 @@ fn restart_recovers_the_layout_without_processes() {
     let mut c = Client::hello(&dirs.socket());
     let after = c.list();
 
-    // Same objects, same layout; nothing running.
+    // Same objects, same layout; nothing running, and a new run's events.
     let mut expected = before.clone();
     for b in expected.sessions[0].windows[0].blocks.iter_mut() {
         b.running = false;
     }
+    expected.event_seq = after.event_seq;
     assert_eq!(after, expected);
 
     // A restored block can be split, and its new half runs.
@@ -1217,6 +1218,8 @@ struct FrameClient {
     pending: std::collections::VecDeque<Frame>,
     /// Notifications read while waiting for a response.
     notes: std::collections::VecDeque<Value>,
+    /// Input acks, as they came: pane, offset, outcome.
+    acks: Vec<(PaneHandle, u64, InputOutcome)>,
 }
 
 impl FrameClient {
@@ -1233,6 +1236,7 @@ impl FrameClient {
             next_id: 1,
             pending: Default::default(),
             notes: Default::default(),
+            acks: Vec::new(),
         }
     }
 
@@ -1244,20 +1248,57 @@ impl FrameClient {
         self.writer.write_all(bytes).unwrap();
     }
 
-    /// The next frame from the server, or `None` at EOF.
+    /// The next frame from the server, or `None` at EOF. Input acks are
+    /// kept in `acks` instead.
     fn read(&mut self) -> Option<Frame> {
         if let Some(f) = self.pending.pop_front() {
             return Some(f);
         }
-        frame::read_frame(&mut self.reader).unwrap()
+        loop {
+            match frame::read_frame(&mut self.reader).unwrap()? {
+                Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                } => self.acks.push((pane, offset, outcome)),
+                f => return Some(f),
+            }
+        }
     }
 
-    /// The next control message, keeping other frames for [`read`].
+    /// The next control message, keeping other frames for [`read`] and
+    /// input acks in `acks`.
     fn read_control(&mut self) -> Option<Value> {
         loop {
             match frame::read_frame(&mut self.reader).unwrap()? {
                 Frame::Control(text) => return Some(serde_json::from_str(&text).unwrap()),
+                Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                } => self.acks.push((pane, offset, outcome)),
                 other => self.pending.push_back(other),
+            }
+        }
+    }
+
+    /// Reads until the server has acked `pane`'s input up to `offset`, and
+    /// returns that ack's outcome.
+    fn input_acked(&mut self, pane: PaneHandle, offset: u64) -> InputOutcome {
+        loop {
+            if let Some(&(_, _, outcome)) = self.acks.iter().find(|a| a.0 == pane && a.1 == offset)
+            {
+                return outcome;
+            }
+            // Calls nothing: a cheap way to read whatever comes first.
+            match frame::read_frame(&mut self.reader).unwrap() {
+                Some(Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                }) => self.acks.push((pane, offset, outcome)),
+                Some(other) => self.pending.push_back(other),
+                None => panic!("the connection closed before the ack"),
             }
         }
     }
@@ -1650,6 +1691,64 @@ fn typed_input_comes_back_as_acked_output_frames() {
     // Shutdown ends a framed connection like any other.
     server.stop();
     assert_eq!(c.read(), None);
+}
+
+/// Input is acked, and an input stream named at subscribe carries its
+/// offsets across connections: input sent again on a new connection is
+/// typed once.
+#[test]
+fn input_streams_type_what_is_sent_again_once() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let (r, _) = c.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r.input_offset, 0);
+    let pane = PaneHandle::new(r.pane).unwrap();
+    c.send(&input(pane, 0, b"one\n"));
+    assert_eq!(c.input_acked(pane, 4), InputOutcome::Taken);
+    // Each line's echo is read before the next is sent, so the terminal's
+    // echo of one line can't come between another's echo and cat's copy.
+    let mut out = c.read_output_until(pane, r.offset, "one\r\none\r\n");
+
+    // A second connection takes the stream over where the server stands,
+    // while the first one still sends.
+    let mut again = FrameClient::hello(&dirs.socket());
+    let (r2, _) = again.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r2.input_offset, 4);
+    let pane2 = PaneHandle::new(r2.pane).unwrap();
+    c.send(&input(pane, 4, b"two\n"));
+    assert_eq!(c.input_acked(pane, 8), InputOutcome::Taken);
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "two\r\ntwo\r\n"));
+    // It sends "two" again, not knowing the first connection got it in.
+    again.send(&input(pane2, 4, b"two\nthree\n"));
+    assert_eq!(again.input_acked(pane2, 14), InputOutcome::Taken);
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "three\r\nthree\r\n"));
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "one\r\none\r\ntwo\r\ntwo\r\nthree\r\nthree\r\n"
+    );
+
+    // Without a stream, offsets start at 0; a bad name is refused.
+    let mut third = FrameClient::hello(&dirs.socket());
+    let (r3, _) = third.attach(json!({"block": new.block}));
+    assert_eq!(r3.input_offset, 0);
+    let mut fourth = FrameClient::hello(&dirs.socket());
+    let (r4, _) = fourth.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r4.input_offset, 14);
+    for bad in ["", "a b", &"x".repeat(65)] {
+        let mut c = FrameClient::hello(&dirs.socket());
+        assert_eq!(
+            c.err(
+                "block.subscribe",
+                json!({"block": new.block, "input_stream": bad})
+            ),
+            code(ErrorCode::InvalidParams)
+        );
+    }
 }
 
 #[test]
@@ -2048,6 +2147,11 @@ impl FrameClient {
                 {
                     frames.push(f)
                 }
+                Ok(Some(Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                })) => self.acks.push((pane, offset, outcome)),
                 Ok(other) => panic!("expected output of {pane}, got {other:?}"),
                 // Frames are written whole, so a timeout falls between two.
                 Err(frame::ReadError::Io(e))

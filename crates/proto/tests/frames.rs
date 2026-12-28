@@ -4,8 +4,8 @@
 use std::io::{self, Cursor};
 
 use baud_proto::frame::{
-    self, FLAG_MORE, Frame, FrameError, FrameType, HEADER_LEN, Header, MAX_PAYLOAD, PaneHandle,
-    ReadError, SNAPSHOT_HEADER_LEN, Sender, SnapshotHeader, code, decode, read_frame,
+    self, FLAG_MORE, Frame, FrameError, FrameType, HEADER_LEN, Header, InputOutcome, MAX_PAYLOAD,
+    PaneHandle, ReadError, SNAPSHOT_HEADER_LEN, Sender, SnapshotHeader, code, decode, read_frame,
 };
 use baud_proto::methods::session::CellSize;
 use proptest::prelude::*;
@@ -75,6 +75,16 @@ fn samples() -> Vec<Frame> {
                 cols: 132,
                 rows: 43,
             },
+        },
+        Frame::InputAck {
+            pane: pane(2),
+            offset: 100,
+            outcome: InputOutcome::Taken,
+        },
+        Frame::InputAck {
+            pane: pane(2),
+            offset: 104,
+            outcome: InputOutcome::Refused,
         },
         Frame::Viewport {
             size: Some(CellSize {
@@ -220,7 +230,7 @@ fn malformed_frames_are_rejected() {
     let cases: Vec<(Vec<u8>, FrameError)> = vec![
         (raw(0x00, 0, 0, 0, b"x"), E::UnknownType(0x00)),
         (raw(0xff, 0, 1, 0, b"x"), E::UnknownType(0xff)),
-        (raw(0x14, 0, 1, 0, b"x"), E::UnknownType(0x14)),
+        (raw(0x15, 0, 1, 0, b"x"), E::UnknownType(0x15)),
         (
             raw(code::RESIZED, 0, 0, 0, &[80, 0, 24, 0]),
             E::MissingPane(FrameType::Resized),
@@ -349,6 +359,18 @@ fn malformed_frames_are_rejected() {
             E::Acked(code::CONTROL),
         ),
         (raw(code::ACK, 0, 1, 0, &[0x77]), E::Acked(0x77)),
+        (raw(code::INPUT_ACK, 0, 1, 4, &[3]), E::Outcome(3)),
+        (
+            raw(code::INPUT_ACK, 0, 1, 4, &[]),
+            E::PayloadLength {
+                ty: FrameType::InputAck,
+                len: 0,
+            },
+        ),
+        (
+            raw(code::INPUT_ACK, 0, 0, 4, &[0]),
+            E::MissingPane(FrameType::InputAck),
+        ),
         (raw(code::CONTROL, 0, 0, 0, b"{\xff}"), E::NotUtf8),
         (raw(code::CONTROL, 0, 0, 0, b"{}\n"), E::Newline),
     ];
@@ -558,6 +580,20 @@ fn any_frame() -> impl Strategy<Value = Frame> {
             any::<u64>()
         )
             .prop_map(|(pane, acked, seq)| Frame::Ack { pane, acked, seq }),
+        (
+            any_pane(),
+            any::<u64>(),
+            prop_oneof![
+                Just(InputOutcome::Taken),
+                Just(InputOutcome::Dropped),
+                Just(InputOutcome::Refused)
+            ]
+        )
+            .prop_map(|(pane, offset, outcome)| Frame::InputAck {
+                pane,
+                offset,
+                outcome
+            }),
     ]
 }
 
