@@ -339,6 +339,35 @@ fn frames_reach_the_terminal_and_are_acked() {
 }
 
 #[test]
+fn a_shell_copies_the_styled_screen_and_looks() {
+    let mut r = Rig::new();
+    let mut screen = StyledScreen::default();
+    assert_eq!(r.engine.styled_screen(&b(1), 0, &mut screen), None);
+    r.engine.watch(b(1));
+    r.connect("a");
+    // No terminal before the first screen.
+    assert_eq!(r.engine.styled_screen(&b(1), 0, &mut screen), None);
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe(&sub, 3, 100, true);
+    r.snapshot(3, 100, "hello");
+    let modes = r.engine.styled_screen(&b(1), 0, &mut screen);
+    assert_eq!(modes, Some(InputModes::default()));
+    assert!(
+        screen.rows[0].text.starts_with("hello"),
+        "{:?}",
+        screen.rows[0].text
+    );
+
+    // It counts as looking: the next change is announced.
+    r.engine.take_events();
+    r.output(3, 105, "!");
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+    r.engine.styled_screen(&b(1), 0, &mut screen);
+    r.output(3, 106, "?");
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+}
+
+#[test]
 fn a_long_snapshot_on_lag_shows_as_catching_up() {
     let mut r = Rig::live("old");
     r.wait(1000);

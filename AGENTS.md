@@ -42,7 +42,8 @@ first; FreeBSD is a server target; live multi-user sharing comes after 1.0.
 
 ## Repo layout
 
-Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`.
+Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/*`,
+but for the Linux app in `apps/linux`.
 Push relay and distro packaging live in separate repos.
 
 - `crates/server` (`baud-server`): server daemon: the PTY layer (`pty`),
@@ -179,6 +180,14 @@ Push relay and distro packaging live in separate repos.
 Outside the crates:
 
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
+  `apps/linux` (`baud-gtk`) is the GTK4 and libadwaita app, a workspace
+  member that builds to a stub off Linux: one window on a session of the
+  local server, showing its focused pane (`terminal`: the widget, drawn
+  offscreen with `baud-render` and handed to GTK as a texture (`gpu`),
+  with keys from scan codes (`keys`) and the input method), the
+  connection shown in place (`app`), and the desktop's monospace font and
+  dark style (`desktop`). Building it needs the GTK 4 (4.14 or later) and
+  libadwaita (1.5 or later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors, and
   `scopes.md`, the table of every method against every scope, generated
@@ -211,7 +220,8 @@ cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scena
 
 ```sh
 # xtask: build | test | fmt [--check] | lint | ci, per target
-# (server, core, render, netsim, all; default all). `ci netsim` runs the six above.
+# (server, core, render, linux, netsim, all; default all). `ci netsim` runs
+# the six above. `all` builds the Linux app too, so it needs GTK on Linux.
 # --features passes features to cargo (not to fmt or the extra gates).
 cargo xtask ci netsim
 cargo xtask ci server --features baud-server/ghostty
@@ -220,6 +230,8 @@ cargo xtask ci server --features baud-server/ghostty
 cargo run -p baud-server
 # Drive it with the CLI (--help lists verbs and exit codes)
 cargo run -p baud-cli -- session list
+# The Linux app, on that server (needs GTK 4 and libadwaita dev files)
+cargo run -p baud-gtk
 # Render terminal output to a PNG offscreen (any GPU adapter, software ones
 # such as Mesa's lavapipe included); options at the top of the example
 cargo run -p baud-render --example render_png -- out.png
@@ -241,7 +253,9 @@ jobs whose paths changed. On Linux: `server`, `core` and `netsim` (each runs
 `cargo xtask ci <target>`), `render` (`cargo xtask ci render` with Mesa's
 lavapipe for a GPU and `BAUD_REQUIRE_GPU` set, so its GPU tests fail
 rather than skip without an adapter, on `crates/render/**` and
-`crates/vt/**`), `vt-ghostty` (the six ghostty commands above,
+`crates/vt/**`), `linux` (`cargo xtask ci linux` on Ubuntu 24.04's GTK
+and libadwaita, the oldest the app supports, with lavapipe the same way,
+on `apps/linux/**` and the crates it depends on), `vt-ghostty` (the six ghostty commands above,
 on `crates/vt/**`, `crates/server/**`, `crates/client-core/**`,
 `crates/proto/**`, `crates/osc/**`, `crates/auth/**` and
 `crates/transport/**`), `xtask` (clippy and tests for

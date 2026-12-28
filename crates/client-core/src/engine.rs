@@ -49,7 +49,7 @@ use baud_proto::methods::{HelloResult, Method, NoParams, ServerNotification, eve
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
 use baud_vt::{
     Config, DefaultTerminal, InputModes, Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent,
-    Size, Terminal,
+    Size, StyledScreen, Terminal,
 };
 use serde_json::Value;
 
@@ -597,6 +597,24 @@ impl Engine {
             terminal: pane.terminal.as_ref(),
             older_lines: pane.older_lines,
         })
+    }
+
+    /// Copies what a person sees in a watched pane, `scroll` lines back
+    /// from its screen, into `out` ([`Terminal::styled_screen`], which
+    /// needs the terminal mutably, so [`PaneView`] can't). Returns the
+    /// pane's input modes, or `None` while it has no terminal. Like
+    /// [`pane`](Self::pane), the next change to it is announced again.
+    pub fn styled_screen(
+        &mut self,
+        block: &BlockId,
+        scroll: usize,
+        out: &mut StyledScreen,
+    ) -> Option<InputModes> {
+        let pane = self.panes.get_mut(block)?;
+        pane.announced = false;
+        let terminal = pane.terminal.as_mut()?;
+        terminal.styled_screen(scroll, out);
+        Some(terminal.input_modes())
     }
 
     // ---- For the shell: doing ----

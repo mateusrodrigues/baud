@@ -1,6 +1,63 @@
 # Linux
 
-The GTK4 / libadwaita shell goes here (#43).
+`baud-gtk`, Baud's Linux app: a GTK 4 and libadwaita shell over the shared
+client core (`baud-client-core`) and renderer (`baud-render`). It is the
+start of #43: one window, one pane.
+
+## What it does so far
+
+- Connects to the Baud server on this computer (its local socket, as
+  `baud` finds it) and opens a session: the one named on the command line,
+  else the first there is, else a new one. The window closes when the
+  session does.
+- Shows the focused pane of the session's active window, drawn by the
+  shared renderer, with the program's title as the window's.
+- Sends typing to it: keys by scan code (so the kitty keyboard protocol
+  sees the physical key on every layout) with the layout's text, through
+  the input method (IBus, Fcitx, dead keys), and Ctrl+Shift+V to paste.
+  Ctrl+Shift+C is taken, so the habit doesn't send Ctrl+C, but copies
+  nothing yet.
+- Sends the mouse to programs that ask for it; otherwise the wheel,
+  Shift+Page Up and Shift+Page Down scroll back.
+- Resizing the window resizes the session's windows on the server.
+- Shows a lost connection in place, never as a dialog: a banner while it
+  reconnects (what is typed meanwhile is sent once it's back) or is
+  offline, with Retry Now. Refused input shows as a toast.
+- Follows the desktop: its monospace font setting and text scaling, its
+  dark style (Baud Night, else Baud Day), and the screen's scale factor.
+- Puts what a program copies (OSC 52) on the clipboard.
+
+Not yet: tabs, the sidebar of sessions and hosts, splits (a window with
+several panes shows the focused one), selection and copy, program status
+badges and notifications (below), preferences, remote servers, the
+preedit shown in the pane, the screen read to assistive technology, and
+Flatpak packaging.
+
+## Running it
+
+It needs the GTK 4 and libadwaita development files: GTK 4.14 and
+libadwaita 1.5 (GNOME 46, as Ubuntu 24.04 has) or later.
+
+```sh
+sudo apt install libgtk-4-dev libadwaita-1-dev   # Debian, Ubuntu
+sudo dnf install gtk4-devel libadwaita-devel     # Fedora
+cargo run -p baud-server &
+cargo run -p baud-gtk                    # or: cargo run -p baud-gtk -- SESSION
+```
+
+`--server NAME` picks another local server, as `baud --server` does.
+Feature `ghostty` runs the panes' terminals on libghostty-vt, as the app
+will ship. On other platforms the crate builds to a stub, so the
+workspace still builds there.
+
+## How a pane is drawn
+
+GTK 4.14 gives a widget no surface of its own for wgpu, so the pane is
+drawn offscreen with the shared renderer on any adapter wgpu finds (a
+software one such as lavapipe included), read back, and handed to GTK as a
+memory texture, which GTK composites with the window. Only frames with
+something new are drawn. Handing GTK the GPU texture itself as a dmabuf
+(which GTK 4.14 takes) would save the copy.
 
 ## Program status, for the shell
 
