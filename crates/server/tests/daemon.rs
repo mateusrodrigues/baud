@@ -1708,6 +1708,9 @@ fn input_streams_type_what_is_sent_again_once() {
     let pane = PaneHandle::new(r.pane).unwrap();
     c.send(&input(pane, 0, b"one\n"));
     assert_eq!(c.input_acked(pane, 4), InputOutcome::Taken);
+    // Each line's echo is read before the next is sent, so the terminal's
+    // echo of one line can't come between another's echo and cat's copy.
+    let mut out = c.read_output_until(pane, r.offset, "one\r\none\r\n");
 
     // A second connection takes the stream over where the server stands,
     // while the first one still sends.
@@ -1717,10 +1720,13 @@ fn input_streams_type_what_is_sent_again_once() {
     let pane2 = PaneHandle::new(r2.pane).unwrap();
     c.send(&input(pane, 4, b"two\n"));
     assert_eq!(c.input_acked(pane, 8), InputOutcome::Taken);
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "two\r\ntwo\r\n"));
     // It sends "two" again, not knowing the first connection got it in.
     again.send(&input(pane2, 4, b"two\nthree\n"));
     assert_eq!(again.input_acked(pane2, 14), InputOutcome::Taken);
-    let out = c.read_output_until(pane, r.offset, "three\r\nthree\r\n");
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "three\r\nthree\r\n"));
     assert_eq!(
         String::from_utf8_lossy(&out),
         "one\r\none\r\ntwo\r\ntwo\r\nthree\r\nthree\r\n"
