@@ -611,6 +611,21 @@ fn styled_screen_matches_the_snapshot<T: Terminal>() {
     );
 }
 
+/// A terminal keeps at least two columns, so a wide character fits, and
+/// one row, whatever size it is given.
+fn the_smallest_terminal_fits_a_wide_character<T: Terminal>() {
+    let mut t: T = term(1, 1);
+    assert_eq!(t.size(), Size::new(2, 1));
+    t.feed("\u{3000}\u{3000}x\u{4e00}".as_bytes());
+    for size in [Size::new(1, 2), Size::new(0, 0), Size::new(2, 0)] {
+        t.resize(size);
+        assert_eq!(t.size(), Size::new(2, size.rows.max(1)));
+        t.feed("\u{4e00}a\u{4e00}\r\n\u{3000}".as_bytes());
+        let snap = t.snapshot();
+        assert!(snap.rows.iter().all(|r| r.cells.len() == 2));
+    }
+}
+
 macro_rules! suite {
     ($module:ident, $backend:ty) => {
         mod $module {
@@ -705,6 +720,10 @@ macro_rules! suite {
             #[test]
             fn styled_screen_matches_the_snapshot() {
                 super::styled_screen_matches_the_snapshot::<$backend>();
+            }
+            #[test]
+            fn the_smallest_terminal_fits_a_wide_character() {
+                super::the_smallest_terminal_fits_a_wide_character::<$backend>();
             }
         }
     };

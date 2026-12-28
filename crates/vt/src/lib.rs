@@ -80,7 +80,8 @@ impl Default for Size {
 /// Options for creating a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Initial size. Both dimensions must be non-zero.
+    /// Initial size, held to at least 2 columns and 1 row as
+    /// [`Terminal::resize`] does.
     pub size: Size,
     /// Lines of scrollback to keep, at most. Older lines are trimmed as new
     /// ones scroll off the screen; [`Terminal::scrollback`] never shows more
@@ -198,7 +199,8 @@ pub trait Terminal {
     /// order, before this returns.
     fn feed(&mut self, bytes: &[u8]);
 
-    /// Resizes the terminal. Zero dimensions are clamped to 1.
+    /// Resizes the terminal. It keeps at least 2 columns, so that a wide
+    /// character fits, and 1 row; [`Terminal::size`] says what it took.
     fn resize(&mut self, size: Size);
 
     fn size(&self) -> Size;
@@ -328,7 +330,9 @@ pub(crate) fn clamp_range(range: Range<usize>, len: usize) -> Range<usize> {
     range.start.min(end)..end
 }
 
+/// The smallest terminal: 2 columns, so a wide character fits (with one
+/// column alacritty_terminal indexes past the row writing one), and 1 row.
 #[cfg(any(feature = "alacritty", feature = "ghostty"))]
 pub(crate) fn clamp_size(size: Size) -> Size {
-    Size::new(size.cols.max(1), size.rows.max(1))
+    Size::new(size.cols.max(2), size.rows.max(1))
 }
