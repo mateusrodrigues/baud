@@ -76,6 +76,8 @@ struct Render {
     state: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
+    /// A cell's grapheme cluster, grown to the longest seen so far.
+    graphemes: Vec<char>,
 }
 
 impl Render {
@@ -84,6 +86,7 @@ impl Render {
             state: RenderState::new().expect("libghostty-vt: render state"),
             rows: RowIterator::new().expect("libghostty-vt: row iterator"),
             cells: CellIterator::new().expect("libghostty-vt: cell iterator"),
+            graphemes: vec!['\0'; 16],
         }
     }
 }
@@ -470,7 +473,12 @@ impl Terminal for GhosttyTerminal {
         out.reset(size);
         out.scroll = scroll;
         out.reverse_video = self.term.mode(Mode::REVERSE_COLORS).unwrap_or(false);
-        let Render { state, rows, cells } = self.render.get_or_insert_with(Render::new);
+        let Render {
+            state,
+            rows,
+            cells,
+            graphemes: buf,
+        } = self.render.get_or_insert_with(Render::new);
         let Ok(snapshot) = state.update(&self.term) else {
             return;
         };
@@ -482,12 +490,14 @@ impl Terminal for GhosttyTerminal {
                 let mut y = 0;
                 while let (Some(row), Some(out)) = (it.next(), out.rows.get_mut(y)) {
                     if let Ok(mut c) = cells.update(row) {
-                        let mut buf = ['\0'; 16];
                         while let Some(cell) = c.next() {
                             let raw = cell.raw_cell().ok();
                             let style = cell.style().map(styled).unwrap_or_default();
                             let n = cell.graphemes_len().unwrap_or(0) as usize;
-                            let text: &[char] = if n == 0 || n > buf.len() {
+                            if n > buf.len() {
+                                buf.resize(n, '\0');
+                            }
+                            let text: &[char] = if n == 0 {
                                 &[]
                             } else if cell.graphemes_buf(&mut buf[..n]).is_ok() {
                                 &buf[..n]
@@ -531,7 +541,6 @@ impl Terminal for GhosttyTerminal {
         // engine holds.
         let held = self.term.scrollback_rows().unwrap_or(0);
         let top = held - scroll;
-        let mut buf = vec!['\0'; 16];
         for (i, out) in out.rows.iter_mut().enumerate() {
             let y = (top + i) as u32;
             for x in 0..size.cols {
@@ -541,7 +550,12 @@ impl Terminal for GhosttyTerminal {
                 };
                 let raw = r.cell().ok();
                 let style = r.style().map(styled).unwrap_or_default();
-                let n = r.graphemes(&mut buf).unwrap_or(0);
+                let mut n = r.graphemes(buf);
+                if let Err(Error::OutOfSpace { required }) = n {
+                    buf.resize(required.max(buf.len() * 2), '\0');
+                    n = r.graphemes(buf);
+                }
+                let n = n.unwrap_or(0);
                 push_cell(out, raw, &buf[..n], style);
             }
             out.wrapped = self

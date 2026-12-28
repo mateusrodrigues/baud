@@ -581,6 +581,22 @@ fn styled_screen_scrolled_back<T: Terminal>() {
     assert!(s.rows.iter().all(|r| r.cells.len() == 5));
 }
 
+/// A long grapheme cluster comes through whole, on the screen and
+/// scrolled back.
+fn styled_screen_keeps_long_clusters<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    let cluster: String = std::iter::once('e')
+        .chain(std::iter::repeat_n('\u{301}', 24))
+        .collect();
+    t.feed(cluster.as_bytes());
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    assert_eq!(s.rows[0].cell_text(0), cluster);
+    t.feed(b"\r\n\r\n\r\n");
+    t.styled_screen(1, &mut s);
+    assert_eq!(s.rows[0].cell_text(0), cluster);
+}
+
 /// The styled screen has the snapshot's text and soft wraps.
 fn styled_screen_matches_the_snapshot<T: Terminal>() {
     let mut t: T = term(20, 5);
@@ -681,6 +697,10 @@ macro_rules! suite {
             #[test]
             fn styled_screen_scrolled_back() {
                 super::styled_screen_scrolled_back::<$backend>();
+            }
+            #[test]
+            fn styled_screen_keeps_long_clusters() {
+                super::styled_screen_keeps_long_clusters::<$backend>();
             }
             #[test]
             fn styled_screen_matches_the_snapshot() {

@@ -29,8 +29,11 @@ pub(crate) struct Slot {
 }
 
 /// The atlas ran out of room in the middle of a frame.
-#[derive(Debug)]
-pub(crate) struct Full;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Full {
+    /// It was the color plane that filled, not the coverage one.
+    pub color: bool,
+}
 
 /// One texture of the atlas.
 pub(crate) struct Plane {
@@ -131,9 +134,21 @@ impl Atlas {
         };
         let need = size2((bitmap.width + PAD) as i32, (bitmap.height + PAD) as i32);
         let Some(alloc) = plane.alloc.allocate(need) else {
-            return Err(Full);
+            return Err(Full {
+                color: bitmap.color,
+            });
         };
         let (x, y) = (alloc.rectangle.min.x as u32, alloc.rectangle.min.y as u32);
+        // The padding is uploaded too, as zeros: a glyph cleared away may
+        // have left texels there, which linear sampling would pick up.
+        let (w, h) = (bitmap.width + PAD, bitmap.height + PAD);
+        let texel = plane.texel as usize;
+        let mut data = vec![0u8; w as usize * h as usize * texel];
+        let row = bitmap.width as usize * texel;
+        for (y, src) in bitmap.data.chunks_exact(row).enumerate() {
+            let start = y * w as usize * texel;
+            data[start..start + row].copy_from_slice(src);
+        }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &plane.texture,
@@ -141,15 +156,15 @@ impl Atlas {
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &bitmap.data,
+            &data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(bitmap.width * plane.texel),
-                rows_per_image: Some(bitmap.height),
+                bytes_per_row: Some(w * plane.texel),
+                rows_per_image: Some(h),
             },
             wgpu::Extent3d {
-                width: bitmap.width,
-                height: bitmap.height,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
@@ -166,22 +181,22 @@ impl Atlas {
         Ok(Some(slot))
     }
 
-    /// Makes room after [`Full`]: both planes start over empty, the full one
-    /// twice as big if the device allows. The frame must be built again.
-    pub fn grow(&mut self, device: &wgpu::Device) {
-        for plane in [&mut self.mask, &mut self.color] {
-            let used = plane.alloc.allocated_space() as u64;
-            let total = u64::from(plane.size) * u64::from(plane.size);
-            // Grow the plane that's at least half used; the other one just
-            // starts over.
-            if used * 2 >= total && plane.size < self.max {
-                *plane = Plane::new(
-                    device,
-                    (plane.size * 2).min(self.max),
-                    plane.format,
-                    plane.texel,
-                );
-            }
+    /// Makes room after `full`: both planes start over empty, the one that
+    /// filled twice as big if the device allows. The frame must be built
+    /// again.
+    pub fn grow(&mut self, device: &wgpu::Device, full: Full) {
+        let plane = if full.color {
+            &mut self.color
+        } else {
+            &mut self.mask
+        };
+        if plane.size < self.max {
+            *plane = Plane::new(
+                device,
+                (plane.size * 2).min(self.max),
+                plane.format,
+                plane.texel,
+            );
         }
         self.clear();
         self.generation += 1;

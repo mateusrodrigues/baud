@@ -454,10 +454,21 @@ fn script_of(text: &str) -> Script {
         .find(|s| !matches!(s, S::Common | S::Inherited | S::Unknown))
         .unwrap_or(S::Latin);
     let tag = script.to_opentype().to_be_bytes();
-    // OpenType tags are ISO 15924 codes in lower case, but for the
-    // three-letter ones padded with a space, and kana for both Japanese
-    // syllabaries.
+    // OpenType tags are mostly ISO 15924 codes in lower case. The rest:
+    // swash gives the second-generation Indic tags (`dev2` and so on),
+    // Pollard is `miao`, the short tags are padded with spaces, and `kana`
+    // (Katakana in ISO) stands for both Japanese syllabaries.
     let iso: [u8; 4] = match &tag {
+        b"bng2" => *b"Beng",
+        b"dev2" => *b"Deva",
+        b"gjr2" => *b"Gujr",
+        b"gur2" => *b"Guru",
+        b"knd2" => *b"Knda",
+        b"miao" => *b"Plrd",
+        b"mlm2" => *b"Mlym",
+        b"mym2" => *b"Mymr",
+        b"ory2" => *b"Orya",
+        b"tml2" => *b"Taml",
         b"lao " => *b"Laoo",
         b"yi  " => *b"Yiii",
         b"nko " => *b"Nkoo",
@@ -478,6 +489,10 @@ mod tests {
         assert_eq!(script_of("ж"), Script::from_bytes(*b"Cyrl"));
         assert_eq!(script_of("ລ"), Script::from_bytes(*b"Laoo"));
         assert_eq!(script_of("-"), Script::from_bytes(*b"Latn"));
+        assert_eq!(script_of("\u{905}"), Script::from_bytes(*b"Deva"));
+        assert_eq!(script_of("\u{b85}"), Script::from_bytes(*b"Taml"));
+        assert_eq!(script_of("\u{1000}"), Script::from_bytes(*b"Mymr"));
+        assert_eq!(script_of("\u{a4d0}"), Script::from_bytes(*b"Lisu"));
     }
 
     #[test]

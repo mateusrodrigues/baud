@@ -364,10 +364,14 @@ impl Renderer {
         self.shaper.next_frame();
         // A frame that fills the atlas starts it over, bigger, and is built
         // again; one that doesn't fit even then draws what fitted.
-        for _ in 0..3 {
+        // The last attempt keeps what it built: its quads point into the
+        // atlas as it is.
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
             match self.build(queue, view) {
                 Ok(()) => break,
-                Err(Full) => self.atlas.grow(device),
+                Err(full) if attempt < ATTEMPTS => self.atlas.grow(device, full),
+                Err(_) => {}
             }
         }
         if self.bind_generation != self.atlas.generation {
