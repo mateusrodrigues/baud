@@ -224,9 +224,9 @@ with the server through it, as on the local socket: the bytes are the same.
   on stdout; failures go to stderr with the CLI's exit codes (4: no server
   listening there).
 - Clients tell failures that dialing again won't fix (ssh refused the login
-  or the host key, exit status 127 for a missing `baud`, text before the
-  handshake) from those that may pass (no server running yet, a dropped
-  network), and stop dialing on the former.
+  or the host key, exit status 126 or 127 for a `baud` that is missing or
+  can't run, text before the handshake) from those that may pass (no
+  server running yet, a dropped network), and stop dialing on the former.
 
 ## Connection lifecycle
 

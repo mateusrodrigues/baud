@@ -499,6 +499,15 @@ fn failure(
             )),
             true,
         ),
+        // Found, but it can't be run (not executable, or a shell that
+        // reports a missing file to `exec` this way).
+        Some(126) => (
+            with_said(format!(
+                "{host}: {:?} can't be run there (is Baud installed?)",
+                target.remote_command
+            )),
+            true,
+        ),
         // Something there wrote to stdout before baud proxy did: a shell
         // startup file, most often. It will do it again.
         _ if matches!(e, HelloError::NotBaud(_)) => (
@@ -668,6 +677,12 @@ mod tests {
                 false,
             ),
             (exit(127), "sh: baud: not found\n", "isn't there", true),
+            (
+                exit(126),
+                "sh: baud: Permission denied\n",
+                "can't be run there",
+                true,
+            ),
             (
                 exit(4),
                 "baud: no server is listening on /run/user/1000/baud/default.sock\n",

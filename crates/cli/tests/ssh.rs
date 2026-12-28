@@ -240,7 +240,13 @@ fn failures_through_ssh_say_why() {
     let (code, _, stderr) =
         run(&mut remote.baud_running("/nonexistent/baud", &["session", "list"]));
     assert_eq!(code, 4, "{stderr}");
-    assert!(stderr.contains("isn't there"), "{stderr}");
+    // 127 from most shells; 126 from bash as sh (macOS), which the stand-in
+    // asks to `exec` it.
+    assert!(
+        stderr.contains("\"/nonexistent/baud\" isn't there")
+            || stderr.contains("\"/nonexistent/baud\" can't be run there"),
+        "{stderr}"
+    );
 
     // A shell startup file printed something.
     let (code, _, stderr) = run(remote
