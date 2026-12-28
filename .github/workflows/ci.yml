@@ -39,6 +39,7 @@ jobs:
       vt: ${{ steps.filter.outputs.vt }}
       xtask: ${{ steps.filter.outputs.xtask }}
       fuzz: ${{ steps.filter.outputs.fuzz }}
+      dist: ${{ steps.filter.outputs.dist }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +83,14 @@ jobs:
         #
         # `fuzz` is baud-auth's cargo-fuzz crate, which depends on baud-auth
         # alone.
+        #
+        # `dist` builds the Linux dogfood packages, which takes several
+        # minutes per architecture (libghostty-vt in Zig's ReleaseSafe and a
+        # release build of everything), so a PR runs it only when their recipes
+        # or workflows change (or the shared files, which include
+        # Cargo.lock: a new dependency can break the static link). Every
+        # push to main runs it, as it runs everything, so main always has
+        # fresh packages to download from the run's artifacts.
         run: |
           shared='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/|crates/xtask/|\.github/workflows/ci\.yml'
           declare -A pattern=(
@@ -92,6 +101,7 @@ jobs:
             [vt]="crates/(vt|server|proto|osc|auth|transport|client-core)/"
             [xtask]="crates/xtask/"
             [fuzz]="crates/auth/"
+            [dist]="packaging/(linux|systemd)/|\.github/workflows/(dist|release)\.yml"
           )
           if [ "$EVENT" = pull_request ]; then
             # --no-renames lists a rename as a delete plus an add, so a file
@@ -391,6 +401,14 @@ jobs:
             cargo xtask ci server --features baud-server/ghostty
             cargo test -p baud-vt --features ghostty
 
+  # Static musl binaries, deb and rpm for x86_64 and aarch64, smoke-tested
+  # and uploaded as artifacts; see dist.yml. Unsigned: release.yml signs
+  # what it builds from a tag.
+  dist:
+    needs: changes
+    if: needs.changes.outputs.dist == 'true'
+    uses: ./.github/workflows/dist.yml
+
   # ci-ok is the one check to mark as required in branch protection. It
   # always runs and reports, so it is never left "expected" on a PR whose
   # paths skip every other job. It fails if any job it needs failed or was
@@ -398,7 +416,7 @@ jobs:
   # its paths didn't change. When you add a job, add it to `needs`.
   ci-ok:
     if: always()
-    needs: [changes, server, core, render, netsim, vt-ghostty, xtask, fuzz, macos, vt-ghostty-macos, freebsd]
+    needs: [changes, server, core, render, netsim, vt-ghostty, xtask, fuzz, macos, vt-ghostty-macos, freebsd, dist]
     runs-on: ubuntu-latest
     steps:
       - env:

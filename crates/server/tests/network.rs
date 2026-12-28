@@ -2092,17 +2092,32 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         "session.create ran before the handshake completed"
     );
 
-    // Once the handshake has succeeded, what waited is handled.
+    // Once the handshake has succeeded, what waited is handled. The held
+    // call and the held input are on two streams, served in either order,
+    // so the input's ack may come first.
     gate.release();
     assert!(accepted.await, "the server refused the early data");
-    match replies.frame().await.unwrap() {
-        Some(Frame::Control(t)) => {
-            let v: Value = serde_json::from_str(&t).unwrap();
-            assert_eq!(v["id"], json!(7), "{v}");
-            assert!(v.get("result").is_some(), "{v}");
+    let mut acks = Vec::new();
+    loop {
+        match replies.frame().await.unwrap() {
+            Some(Frame::Control(t)) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                assert_eq!(v["id"], json!(7), "{v}");
+                assert!(v.get("result").is_some(), "{v}");
+                break;
+            }
+            Some(Frame::InputAck {
+                pane,
+                offset,
+                outcome,
+            }) => acks.push((pane, offset, outcome)),
+            other => panic!("expected session.create's result, got {other:?}"),
         }
-        other => panic!("expected session.create's result, got {other:?}"),
     }
+    assert!(
+        acks.iter().all(|a| *a == (pane, 12, InputOutcome::Taken)),
+        "{acks:?}"
+    );
     assert_eq!(
         count(&sessions.ok("session.list", json!({})).await),
         Some(2)
@@ -2115,7 +2130,7 @@ async fn early_data_beyond_a_resync_waits_for_the_handshake() {
         next_id: 100,
         frame_errors: Vec::new(),
         notes: Vec::new(),
-        acks: Vec::new(),
+        acks,
         scope: String::new(),
     };
     read_output(&c, 0, "early-input\r\nearly-input").await;

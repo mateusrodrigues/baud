@@ -1131,9 +1131,16 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    /// `pane`'s block closed at `offset`. If the pane is lagging and hasn't
-    /// asked for its snapshot yet, it does now: returns what to ask with
+    /// `pane`'s block closed at `offset`. If the pane is lagging, it asks
+    /// for its snapshot now: returns what to ask with
     /// ([`ask_snapshots`](Self::ask_snapshots), with no lock held).
+    ///
+    /// It asks again if it already has: the writer asks with no lock held,
+    /// so its request may reach the pane thread only after the pane has been
+    /// told to stop, and be dropped unanswered, leaving a gap before the
+    /// closed frame. This one is posted before the pane is dropped, so the
+    /// pane thread answers it; whichever request it answers first wins, and
+    /// the other changes nothing.
     fn close_pane(
         &self,
         pane: PaneHandle,
@@ -1142,7 +1149,7 @@ impl Outbox {
         let mut state = self.lock();
         let ask = state.panes.get_mut(&pane).and_then(|p| {
             p.closed_at = Some(offset);
-            (p.lag == Lag::Waiting).then(|| {
+            (p.lag != Lag::Live).then(|| {
                 p.lag = Lag::Asked;
                 (pane, p.snapshotter.clone())
             })
@@ -2080,6 +2087,50 @@ mod tests {
                 offset: end
             })
         );
+    }
+
+    #[test]
+    fn a_pane_that_closes_while_its_ask_is_on_the_way_asks_again() {
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        let asked = Asked::default();
+        started_lagging(&outbox, &tap, 1, &asked);
+        let end = MIN_BACKLOG_LIMIT as u64 + 1;
+        tap.output(vec![0; end as usize]);
+        // The writer asks, but its request hasn't reached the pane thread
+        // when the block closes.
+        assert_eq!(try_next(&outbox), None);
+        let late = asked.take();
+        assert_eq!(late.len(), 1);
+        tap.close();
+        let mut requests = asked.take();
+        assert_eq!(requests.len(), 1, "the close asks again");
+        tap.lag_snapshot(requests.remove(0), end, || b"last".to_vec());
+        // The pane thread stopped before the writer's request got there.
+        drop(late);
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, end, b"last")));
+        assert_eq!(
+            try_next(&outbox),
+            Some(Frame::Closed {
+                pane: pane(1),
+                offset: end
+            })
+        );
+
+        // The other way round: the writer's request is answered first, and
+        // the close's changes nothing.
+        let tap = Tap::new();
+        let outbox = Outbox::new();
+        started_lagging(&outbox, &tap, 1, &asked);
+        tap.output(vec![0; end as usize]);
+        assert_eq!(try_next(&outbox), None);
+        let first = asked.take().remove(0);
+        tap.close();
+        let second = asked.take().remove(0);
+        tap.lag_snapshot(first, end, || b"first".to_vec());
+        tap.lag_snapshot(second, end, || panic!("not wanted any more"));
+        assert_eq!(try_next(&outbox), Some(snapshot_of(1, end, b"first")));
+        assert!(matches!(try_next(&outbox), Some(Frame::Closed { .. })));
     }
 
     #[test]
