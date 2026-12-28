@@ -147,10 +147,11 @@ rather than risk typing it twice. Streams live as long as the server's
 run: after a restart (another `instance`), every stream starts at 0, and
 the client drops what it held ([Resuming](#resuming)).
 
-The resync request a client may send as QUIC early data carries no
-`input_stream`, only `resume` and `scrollback`
-([protocol.md](protocol.md#quic)): input offsets of a pane resumed that way
-start at 0, so the client sends none of its unacked input again there.
+The resync request a client may send as QUIC early data may name the
+pane's `input_stream` too ([protocol.md](protocol.md#quic)), so a pane
+resumed that way learns where the server stands and its unacked input is
+sent again as on any other connection. Naming a stream only reads it; the
+input itself waits for the handshake.
 
 ### Snapshot-on-lag
 
