@@ -33,6 +33,7 @@ A Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/`.
 | `crates/ffi` | `baud-ffi`: bindings that expose the client core to native shells |
 | `crates/cli` | `baud-cli`: the `baud` binary |
 | `crates/vt` | `baud-vt`: the terminal engine (libghostty-vt, with an `alacritty_terminal` fallback) ([README](crates/vt/README.md)) |
+| `crates/render` | `baud-render`: the terminal renderer every shell embeds: wgpu, text shaping, font discovery ([README](crates/render/README.md)) |
 | `crates/netsim` | `baud-netsim`: network simulator and the sync protocol bench ([README](crates/netsim/README.md)) |
 | `crates/xtask` | `xtask`: the `cargo xtask` task runner |
 | `apps/` | Native UI shells: `linux/` (GTK4/libadwaita), `macos-ios/` (SwiftUI), `android/` (Compose), `windows/` (WinUI 3) |
