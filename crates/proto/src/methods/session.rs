@@ -19,6 +19,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::events::{StatusRecord, StatusState};
 use super::{Access, Method, NoParams, Target};
 
 /// How a split divides its area, as error data names it.
@@ -64,6 +65,39 @@ pub struct CellSize {
     pub cols: u16,
     #[schemars(range(max = u16::MAX))]
     pub rows: u16,
+}
+
+/// The largest pane, on each side: an 8K screen full of 4 pixel wide cells
+/// fits. A size field goes to 65,535 by 65,535, whose terminal would take
+/// all the memory there is, so the server holds windows to this and
+/// clients refuse panes past it.
+pub const MAX_PANE_SIDE: u16 = 4096;
+
+/// The largest pane, in cells.
+pub const MAX_PANE_CELLS: u32 = 1 << 22;
+
+impl CellSize {
+    /// Whether a pane of this size is one to make a terminal for: neither
+    /// side 0 or past [`MAX_PANE_SIDE`], and at most [`MAX_PANE_CELLS`].
+    pub fn fits(self) -> bool {
+        let side = 1..=MAX_PANE_SIDE;
+        side.contains(&self.cols)
+            && side.contains(&self.rows)
+            && u32::from(self.cols) * u32::from(self.rows) <= MAX_PANE_CELLS
+    }
+
+    /// This size held to the limits: each side to [`MAX_PANE_SIDE`], then
+    /// the rows to what [`MAX_PANE_CELLS`] leaves for the columns. Sides of
+    /// 0 stay 0.
+    pub fn capped(self) -> CellSize {
+        let cols = self.cols.min(MAX_PANE_SIDE);
+        let mut rows = self.rows.min(MAX_PANE_SIDE);
+        if cols > 0 && u32::from(cols) * u32::from(rows) > MAX_PANE_CELLS {
+            // At most 4096, since cols is at least 1024 here.
+            rows = (MAX_PANE_CELLS / u32::from(cols)) as u16;
+        }
+        CellSize { cols, rows }
+    }
 }
 
 /// A block's area in whole cells, from its window's top left corner.
@@ -146,6 +180,11 @@ pub struct SessionList;
 pub struct SessionListResult {
     /// Sessions in creation order.
     pub sessions: Vec<SessionInfo>,
+    /// The `seq` of the last event the server published before it read
+    /// these: a client that subscribed to events first can skip the ones at
+    /// or below it, which the result already includes.
+    #[schemars(range(max = u64::MAX))]
+    pub event_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -193,6 +232,39 @@ pub struct BlockInfo {
     /// Whether a program runs in the block. Blocks restored after a server
     /// restart are not running.
     pub running: bool,
+    /// The terminal title (OSC 0 or 2), if its program set one. Program
+    /// text: show it sanitized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its working directory (OSC 7), when the server reports them and the
+    /// program said. A path that isn't UTF-8 has U+FFFD in place of its bad
+    /// bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Its program status records (OSC 7501), left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BlockStatus>,
+}
+
+/// A block's whole program status table, as `status_changed` events build
+/// it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockStatus {
+    /// The block's rolled-up state: its most urgent record's.
+    pub state: StatusState,
+    /// Every record, in id order.
+    pub records: Vec<StatusEntry>,
+}
+
+/// One program status record and its id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusEntry {
+    /// The record's id path, such as `build/test`; empty for the root
+    /// record.
+    pub id: String,
+    pub record: StatusRecord,
 }
 
 impl Method for SessionList {
@@ -226,6 +298,10 @@ pub struct AttachResult {
     /// The session as it is after attaching: if this client's viewport
     /// took over the size, its windows already have the new one.
     pub session: SessionInfo,
+    /// The `seq` of the last event published before the session was read,
+    /// as in `session.list`.
+    #[schemars(range(max = u64::MAX))]
+    pub event_seq: u64,
 }
 
 impl Method for Attach {
@@ -312,6 +388,130 @@ impl Method for NewWindow {
     const SUMMARY: &'static str = "Add a window to a session, running a program";
     type Params = NewWindowParams;
     type Result = NewWindowResult;
+}
+
+// ---- session.select_window ----
+
+/// `session.select_window`: make a window its session's active one, the one
+/// clients show. Every client of the session sees the change.
+pub struct SelectWindow;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectWindowParams {
+    /// Target: the window to make active.
+    pub window: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectWindowResult {
+    /// The window's session.
+    pub session: String,
+    /// The window `window` resolved to.
+    pub window: String,
+}
+
+impl Method for SelectWindow {
+    const NAME: &'static str = "session.select_window";
+    const ACCESS: Access = Access::Input(Target::WindowParam);
+    const SUMMARY: &'static str = "Make a window its session's active one";
+    type Params = SelectWindowParams;
+    type Result = SelectWindowResult;
+}
+
+// ---- session.focus_block ----
+
+/// `session.focus_block`: give a block its window's focus, and make that
+/// window its session's active one. Every client of the session sees the
+/// change.
+pub struct FocusBlock;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusBlockParams {
+    /// Target: the block to focus.
+    pub block: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusBlockResult {
+    /// The block's session.
+    pub session: String,
+    /// The block's window, now active.
+    pub window: String,
+    /// The block `block` resolved to.
+    pub block: String,
+}
+
+impl Method for FocusBlock {
+    const NAME: &'static str = "session.focus_block";
+    const ACCESS: Access = Access::Input(Target::BlockParam);
+    const SUMMARY: &'static str = "Focus a block and make its window active";
+    type Params = FocusBlockParams;
+    type Result = FocusBlockResult;
+}
+
+// ---- session.set_label ----
+
+/// `session.set_label`: set or clear a session's label.
+pub struct SetLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelParams {
+    /// Target: the session to label.
+    pub session: String,
+    /// The new label (same rules as in `session.create`). Left out: clear
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelResult {
+    /// The session `session` resolved to.
+    pub session: String,
+}
+
+impl Method for SetLabel {
+    const NAME: &'static str = "session.set_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a session's label";
+    type Params = SetLabelParams;
+    type Result = SetLabelResult;
+}
+
+// ---- session.set_window_label ----
+
+/// `session.set_window_label`: set or clear a window's label.
+pub struct SetWindowLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetWindowLabelParams {
+    /// Target: the window to label.
+    pub window: String,
+    /// The new label (same rules as a session's). Left out: clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetWindowLabelResult {
+    /// The window `window` resolved to.
+    pub window: String,
+}
+
+impl Method for SetWindowLabel {
+    const NAME: &'static str = "session.set_window_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a window's label";
+    type Params = SetWindowLabelParams;
+    type Result = SetWindowLabelResult;
 }
 
 // ---- session.new_split ----

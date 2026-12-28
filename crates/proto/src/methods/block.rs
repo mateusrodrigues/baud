@@ -42,6 +42,24 @@ pub struct SubscribeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = u64::MAX))]
     pub resume: Option<u64>,
+    /// Names this client's input stream for the block, so input offsets
+    /// carry across connections: the server remembers how much of the
+    /// stream it has dealt with, starts this subscription's input there
+    /// (`input_offset` in the result) and skips input it already had. 1 to
+    /// 64 ASCII letters, digits, `-` and `_`, chosen at random by the
+    /// client (16 random bytes, say) and kept while it holds input for the
+    /// block. Without it, input offsets start at 0 and nothing is
+    /// remembered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_stream: Option<String>,
+}
+
+/// Whether `name` is a valid `input_stream`.
+pub fn input_stream_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -62,6 +80,12 @@ pub struct SubscribeResult {
     /// Whether a snapshot comes first. False only when the stream resumes
     /// from the `resume` offset.
     pub snapshot: bool,
+    /// The input offset this subscription's first input frame starts at:
+    /// with `input_stream`, the bytes of that stream the server has dealt
+    /// with (taken, dropped or refused; see the `input_ack` frame), else 0.
+    #[serde(default)]
+    #[schemars(range(max = u64::MAX))]
+    pub input_offset: u64,
 }
 
 impl Method for Subscribe {
@@ -260,4 +284,36 @@ impl Method for SendText {
     const SUMMARY: &'static str = "Type text into a block, as if from its keyboard";
     type Params = SendTextParams;
     type Result = SendTextResult;
+}
+
+// ---- block.set_label ----
+
+/// `block.set_label`: set or clear a block's label.
+pub struct SetLabel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelParams {
+    /// Target: the block to label.
+    pub block: String,
+    /// The new label: 1 to 64 ASCII letters, digits, `-`, `_` and `.`,
+    /// starting with a letter, digit or `_`, and not all digits. Left out:
+    /// clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetLabelResult {
+    /// The block `block` resolved to.
+    pub block: String,
+}
+
+impl Method for SetLabel {
+    const NAME: &'static str = "block.set_label";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Set or clear a block's label";
+    type Params = SetLabelParams;
+    type Result = SetLabelResult;
 }

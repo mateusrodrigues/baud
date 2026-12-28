@@ -13,7 +13,9 @@
 //! next connection the engine attaches to the same session and subscribes
 //! to the same panes, each from the output offset its terminal is at, so
 //! one that missed little carries on without a snapshot; then it sends the
-//! input it held, in order.
+//! input it held, in order. Program status, titles and directories stay
+//! as they were until that connection's `session.list` brings them up to
+//! date.
 //!
 //! That is only right if the panes still run the same programs. The server
 //! says which run of it this is (`instance` in the handshake): if it
@@ -22,16 +24,20 @@
 //! now. The same happens to held input once the client is offline: by
 //! then the person has moved on, and a late "y" can do harm.
 //!
-//! Input sent just before the loss may not have reached the server. The
-//! protocol doesn't ack input, so nobody can tell; it isn't sent again,
-//! since typing something twice is worse than losing it.
+//! Input sent just before the loss may not have reached the server. Each
+//! watch names an input stream when it subscribes, so the server says how
+//! much of it it had dealt with, and the engine sends again only the rest,
+//! ahead of what it held; the server's input acks let it forget the rest
+//! meanwhile. If the server forgot the stream, nothing goes again
+//! ([`Event::InputDiscarded`]): typing something twice is worse than
+//! losing it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use baud_proto::frame::{Frame, PaneHandle};
+use baud_proto::frame::{Frame, InputOutcome, PaneHandle};
 use baud_proto::methods::block::{self, SubscribeResult};
 use baud_proto::methods::client::{
     HostKeyRotated, HostKeyRotatedParams, SetClipboard, SetClipboardParams,
@@ -49,7 +55,7 @@ use serde_json::Value;
 
 use crate::connection::{Connection, ConnectionState, DialError, RetryPolicy};
 use crate::ids::{BlockId, SessionId, WindowId};
-use crate::pane::{Applied, PaneStream, Update};
+use crate::pane::{Applied, PaneStream, Unacked, Update};
 use crate::session::{Change, Session, SessionModel};
 use crate::status::{
     App, IdPath, Kind, StatusChange, StatusModel, StatusRecord, StatusState, StatusUpdate,
@@ -266,6 +272,11 @@ struct Pane {
     ready: bool,
     held: VecDeque<Input>,
     held_size: usize,
+    /// Names the input of this watch to the server, so input sent on a
+    /// connection that dropped goes again only where it didn't arrive.
+    input_stream: String,
+    /// Input the last subscription sent that the server hadn't acked.
+    unacked: Unacked,
     /// Whether the pane has focus, and what the program was told.
     focus: Option<bool>,
     focus_sent: Option<bool>,
@@ -294,10 +305,15 @@ pub struct Engine {
     listing: bool,
     stale: bool,
     status: StatusModel,
-    /// Stamps status records, newest highest. Only this client's: events
-    /// don't carry the server's numbers, which a quick reply will have to
-    /// name (#68).
-    status_seq: u64,
+    /// The `seq` of the last status event that changed each record on
+    /// this connection: a list from before it doesn't undo it.
+    status_seq: HashMap<BlockId, HashMap<IdPath, u64>>,
+    /// What this engine's input stream names start with: random, so they
+    /// don't meet another client's.
+    input_prefix: String,
+    /// The newest list's `event_seq` on this connection: events at or below
+    /// it are in it already.
+    listed_seq: u64,
     panes: HashMap<BlockId, Pane>,
     handles: HashMap<PaneHandle, BlockId>,
     pending: HashMap<i64, Pending>,
@@ -329,7 +345,9 @@ impl Engine {
             listing: false,
             stale: false,
             status: StatusModel::new(),
-            status_seq: 0,
+            status_seq: HashMap::new(),
+            input_prefix: random_name(),
+            listed_seq: 0,
             panes: HashMap::new(),
             handles: HashMap::new(),
             pending: HashMap::new(),
@@ -376,6 +394,9 @@ impl Engine {
         self.hello = Some(hello);
         if restarted {
             self.sessions.forget_programs();
+            // What the programs of the last run reported is over with them.
+            let gone = self.status.clear();
+            self.status_changed(gone);
             let blocks: Vec<BlockId> = self.panes.keys().cloned().collect();
             for block in blocks {
                 self.discard_held(&block);
@@ -389,7 +410,10 @@ impl Engine {
         if let Some(size) = self.viewport {
             self.send_viewport(size, false);
         }
-        // Then events before the list: nothing falls between them.
+        // Then events before the list: nothing falls between them. Event
+        // numbers are compared within one connection only.
+        self.status_seq.clear();
+        self.listed_seq = 0;
         self.send::<events::Subscribe>(&events::SubscribeParams::default(), Pending::Events);
         self.refresh();
         self.send_attach();
@@ -416,7 +440,10 @@ impl Engine {
             let Some(p) = self.panes.get_mut(&block) else {
                 continue;
             };
-            p.stream = None;
+            // Sent again on the next connection, where it didn't arrive.
+            if let Some(mut stream) = p.stream.take() {
+                p.unacked = stream.take_unacked();
+            }
             p.subscribing = false;
             p.restarted = false;
             p.ready = false;
@@ -424,12 +451,8 @@ impl Engine {
                 self.set_state(&block, PaneState::CatchingUp { since });
             }
         }
-        // What programs report from now on is unknown, and there is no
-        // call to read their status when the connection is back: better no
-        // badge than one that asks for something already answered.
-        for update in self.status.clear() {
-            self.events.push(Event::Status(update));
-        }
+        // Program status stays as it was: the list when the connection is
+        // back brings it up to date.
         for (_, pending) in std::mem::take(&mut self.pending) {
             if let Pending::Caller(answer) = pending {
                 answer(Err(CallError::Disconnected));
@@ -459,6 +482,19 @@ impl Engine {
         let Some(stream) = pane.stream.as_mut() else {
             return Ok(());
         };
+        if let Frame::InputAck {
+            offset, outcome, ..
+        } = frame
+        {
+            stream
+                .input_acked(offset)
+                .map_err(|e| ProtocolError(e.to_string()))?;
+            // The program's input queue was full: what it held is lost.
+            if outcome == InputOutcome::Dropped {
+                self.events.push(Event::InputDiscarded { block, count: 1 });
+            }
+            return Ok(());
+        }
         let Applied { update, ack } = stream
             .apply(frame)
             .map_err(|e| ProtocolError(e.to_string()))?;
@@ -630,6 +666,8 @@ impl Engine {
                 ready: false,
                 held: VecDeque::new(),
                 held_size: 0,
+                input_stream: format!("{}-{number}", self.input_prefix),
+                unacked: Unacked::default(),
                 focus: None,
                 focus_sent: None,
                 announced: false,
@@ -831,7 +869,7 @@ impl Engine {
                 self.listing = false;
                 let stale = std::mem::take(&mut self.stale);
                 match result {
-                    Ok(list) => self.listed(list.sessions, !stale),
+                    Ok(list) => self.listed(list.sessions, !stale, list.event_seq),
                     Err(e) => self.events.push(Event::ServerError(e)),
                 }
                 if stale {
@@ -880,11 +918,10 @@ impl Engine {
                 // An event of a kind this build doesn't know is skipped, as
                 // the spec asks.
                 if let Ok(p) = n.server_params::<events::EventNotification>() {
-                    self.server_event(p.event);
+                    self.server_event(p.seq, p.event);
                 }
             }
-            // What was missed is unknown: read it all again. There is no
-            // call to read program status; the next reports correct it.
+            // What was missed is unknown: read it all again.
             events::Lagged::NAME => self.refresh(),
             SetClipboard::NAME => {
                 if let Ok(p) = n.server_params::<SetClipboard>() {
@@ -902,11 +939,36 @@ impl Engine {
 
     // ---- Sessions and status ----
 
-    fn server_event(&mut self, event: events::Event) {
-        match self.sessions.apply(&event) {
+    /// The event numbered `seq`.
+    fn server_event(&mut self, seq: u64, event: events::Event) {
+        // What programs reported up to the last list is in it.
+        if seq <= self.listed_seq
+            && matches!(
+                event,
+                events::Event::TitleChanged { .. }
+                    | events::Event::CwdChanged { .. }
+                    | events::Event::StatusChanged { .. }
+            )
+        {
+            return;
+        }
+        match self.sessions.apply_at(seq, &event) {
             Change::None => {}
             Change::Updated => self.sessions_changed(),
             Change::Stale => self.refresh(),
+        }
+        // The list under way may be from before this and still come after
+        // it: list again then. (Titles aren't in lists.)
+        if self.listing
+            && matches!(
+                event,
+                events::Event::LabelChanged { .. }
+                    | events::Event::LayoutChanged { .. }
+                    | events::Event::FocusChanged { .. }
+                    | events::Event::ActiveWindowChanged { .. }
+            )
+        {
+            self.stale = true;
         }
         match event {
             events::Event::StatusChanged {
@@ -916,16 +978,16 @@ impl Engine {
                 changes,
                 ..
             } => {
-                let changes: Vec<StatusChange> = changes
-                    .into_iter()
-                    .filter_map(|c| {
-                        self.status_seq += 1;
-                        status_change(c, self.status_seq)
-                    })
-                    .collect();
-                let update =
-                    self.status
-                        .apply(session.into(), window.into(), block.into(), changes);
+                let changes: Vec<StatusChange> =
+                    changes.into_iter().filter_map(status_change).collect();
+                let block = BlockId::from(block);
+                let touched = self.status_seq.entry(block.clone()).or_default();
+                for c in &changes {
+                    touched.insert(c.id.clone(), seq);
+                }
+                let update = self
+                    .status
+                    .apply(session.into(), window.into(), block, changes);
                 self.status_changed([update]);
             }
             events::Event::BlockMoved {
@@ -989,19 +1051,30 @@ impl Engine {
         }
     }
 
-    /// The sessions as the server listed them. `current` says nothing
-    /// changed since it was asked.
-    fn listed(&mut self, list: Vec<SessionInfo>, current: bool) {
+    /// The sessions as the server listed them, as of event `event_seq`.
+    /// `current` says nothing changed since it was asked.
+    fn listed(&mut self, list: Vec<SessionInfo>, current: bool, event_seq: u64) {
         let had: HashSet<BlockId> = self.block_ids();
-        if self.sessions.replace(list, current) {
+        let status = self.listed_status(&list, event_seq);
+        if self.sessions.replace(list, current, event_seq) {
             self.sessions_changed();
         }
-        // Even if nothing did: a lost connection cleared them.
+        self.listed_seq = self.listed_seq.max(event_seq);
+        self.status_changed(status);
+        // Status views name sessions and windows by their labels.
         self.label_status();
         if current {
             let have = self.block_ids();
-            let gone: Vec<StatusUpdate> = had
-                .difference(&have)
+            // Blocks gone since the last list, and blocks only status
+            // events ever named.
+            let gone: Vec<BlockId> = had
+                .iter()
+                .chain(self.status.blocks())
+                .filter(|b| !have.contains(*b))
+                .cloned()
+                .collect();
+            let gone: Vec<StatusUpdate> = gone
+                .iter()
                 .filter_map(|b| self.status.remove_block(b))
                 .collect();
             self.status_changed(gone);
@@ -1042,6 +1115,59 @@ impl Engine {
     }
 
     /// Tells the status model what sessions and windows are called.
+    /// Each listed block's status table and place, where they differ from
+    /// the model's. A record a status event changed since the list stays
+    /// as that event left it.
+    fn listed_status(&mut self, list: &[SessionInfo], event_seq: u64) -> Vec<StatusUpdate> {
+        let mut updates = Vec::new();
+        for s in list {
+            for w in &s.windows {
+                for b in &w.blocks {
+                    let block = BlockId::from(b.id.as_str());
+                    let newer: HashSet<&IdPath> = self
+                        .status_seq
+                        .get(&block)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&(_, &n)| n > event_seq)
+                        .map(|(id, _)| id)
+                        .collect();
+                    let mut records: Vec<(IdPath, StatusRecord)> = b
+                        .status
+                        .iter()
+                        .flat_map(|st| &st.records)
+                        .filter_map(|e| {
+                            let c = status_change(events::StatusChange {
+                                id: e.id.clone(),
+                                record: Some(e.record.clone()),
+                            })?;
+                            Some((c.id, c.record?))
+                        })
+                        .filter(|(id, _)| !newer.contains(id))
+                        .collect();
+                    records.extend(
+                        self.status
+                            .records(&block)
+                            .filter(|(id, _)| newer.contains(id))
+                            .map(|(id, r)| (id.clone(), r.clone())),
+                    );
+                    let session = SessionId::from(s.id.as_str());
+                    let window = WindowId::from(w.id.as_str());
+                    let same = (records.is_empty()
+                        || self.status.placement(&block) == Some((&session, &window)))
+                        && records.len() == self.status.records(&block).count()
+                        && records
+                            .iter()
+                            .all(|(id, r)| self.status.record(&block, id) == Some(r));
+                    if !same {
+                        updates.push(self.status.replace_block(session, window, block, records));
+                    }
+                }
+            }
+        }
+        updates
+    }
+
     fn label_status(&mut self) {
         for s in self.sessions.sessions() {
             self.status.set_session_label(s.id.clone(), s.label.clone());
@@ -1110,12 +1236,14 @@ impl Engine {
         }
         pane.subscribing = true;
         let (number, resume) = (pane.number, pane.resume);
+        let input_stream = pane.input_stream.clone();
         let scrollback = self.config.snapshot_scrollback;
         self.send::<block::Subscribe>(
             &block::SubscribeParams {
                 block: block.to_string(),
                 scrollback: (scrollback > 0).then_some(scrollback),
                 resume,
+                input_stream: Some(input_stream),
             },
             Pending::Subscribe {
                 block: block.clone(),
@@ -1139,6 +1267,7 @@ impl Engine {
         resumed: bool,
         result: Result<SubscribeResult, ErrorObject>,
     ) -> Result<(), ProtocolError> {
+        let may_type = self.may_type().is_ok();
         let Some(pane) = self.panes.get_mut(&block).filter(|p| p.number == number) else {
             // Not watched any more.
             if let Ok(r) = result
@@ -1164,7 +1293,23 @@ impl Engine {
                     ));
                 }
                 self.handles.insert(stream.handle(), block.clone());
+                let mut stream = stream;
+                // Ahead of input held meanwhile, which goes once live; a
+                // device that may only watch now sends none of it.
+                let unacked = std::mem::take(&mut pane.unacked);
+                let (frames, lost) = if unacked.is_empty() || may_type {
+                    stream.resend(unacked)
+                } else {
+                    (Vec::new(), true)
+                };
+                self.out.extend(frames);
                 pane.stream = Some(stream);
+                if lost {
+                    self.events.push(Event::InputDiscarded {
+                        block: block.clone(),
+                        count: 1,
+                    });
+                }
                 if !r.snapshot {
                     self.go_live(&block);
                 }
@@ -1276,8 +1421,12 @@ impl Engine {
         let Some(pane) = self.panes.get_mut(block) else {
             return;
         };
-        let count = std::mem::take(&mut pane.held).len();
+        let mut count = std::mem::take(&mut pane.held).len();
         pane.held_size = 0;
+        // Sent, but maybe not arrived: it won't go again either.
+        if !std::mem::take(&mut pane.unacked).is_empty() {
+            count += 1;
+        }
         if count > 0 {
             self.events.push(Event::InputDiscarded {
                 block: block.clone(),
@@ -1315,8 +1464,20 @@ fn tell_focus(pane: &mut Pane, out: &mut Vec<Frame>) {
     }
 }
 
+/// 32 hex digits no other client is likely to pick: from the hash keys the
+/// standard library seeds from the system's random source.
+fn random_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(std::process::id().into());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
 /// A status change as the server sent it, or `None` if its id is no good.
-fn status_change(c: events::StatusChange, seq: u64) -> Option<StatusChange> {
+fn status_change(c: events::StatusChange) -> Option<StatusChange> {
     let id = match c.id.as_str() {
         "" => IdPath::root(),
         id => IdPath::parse(id.as_bytes())?,
@@ -1338,7 +1499,7 @@ fn status_change(c: events::StatusChange, seq: u64) -> Option<StatusChange> {
         app: r.app.and_then(|a| App::parse(a.as_bytes())),
         title: r.title,
         msg: r.msg,
-        seq,
+        seq: r.seq,
     });
     Some(StatusChange { id, record })
 }

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SelectWindowResult",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The window's session.",
+      "type": "string"
+    },
+    "window": {
+      "description": "The window `window` resolved to.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session",
+    "window"
+  ]
+}

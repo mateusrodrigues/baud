@@ -21,7 +21,11 @@ every packaging target have Zig.
 - `Terminal` trait: `new`, `feed`, `resize`, `size`, `cursor`, `snapshot`
   (rows of cells: grapheme, width, soft-wrap flag), `scrollback_len` and
   `scrollback` (a range of scrollback lines, oldest first, in the same
-  rows), `replay` (the terminal's state as VT bytes that rebuild it in a new
+  rows), `styled_screen` (what a person sees, the screen or scrolled back
+  into the scrollback, with each cell's colors as the program set them,
+  its attributes and underline style, the cursor's shape and blink, and
+  reverse video; the renderer's input, filled into a reused
+  `StyledScreen`), `replay` (the terminal's state as VT bytes that rebuild it in a new
   terminal: the screen, the newest scrollback lines, styles, hyperlinks,
   cursor, modes and the parser's pending bytes; the server's attach
   snapshot), `scrollback_vt` (scrollback lines as VT bytes),
@@ -57,7 +61,10 @@ every packaging target have Zig.
   wrapping, DSR replies, scrollback reads (ranges past the end, the
   alternate screen, trimming at the limit), and replays (split at every byte
   of a sample, the alternate screen, a pending wrap; with both backends on,
-  each one's replay loads in the other). `src/ghostty.rs` also tests libghostty-vt's
+  each one's replay loads in the other), and styled screens (colors,
+  attributes, underline styles, clusters, erased backgrounds, the cursor,
+  scrolling back; with both backends on, both read the same styled screen
+  from the same output). `src/ghostty.rs` also tests libghostty-vt's
   native hooks directly.
 
 ```sh

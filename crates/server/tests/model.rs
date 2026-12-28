@@ -728,6 +728,31 @@ fn window_size(m: &Model, w: WindowId) -> Size {
 }
 
 #[test]
+fn window_sizes_are_held_to_the_largest_pane() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let c = m.connect_client(None);
+    m.attach(c, n.session).unwrap();
+
+    // Each side to 4096, then the rows to what 4M cells leave.
+    m.set_client_size(c, Some(Size::new(u16::MAX, u16::MAX)), SizeCause::User)
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(4096, 1024));
+    m.set_client_size(c, Some(Size::new(300, u16::MAX)), SizeCause::User)
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(300, 4096));
+    m.set_client_size(c, Some(Size::new(3000, 3000)), SizeCause::User)
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(3000, 1398));
+
+    // A fixed size too.
+    m.set_session_size_policy(n.session, Some(SizePolicy::Fixed(Size::new(9000, 10))))
+        .unwrap();
+    assert_eq!(window_size(&m, n.window), Size::new(4096, 10));
+    m.check_invariants().unwrap();
+}
+
+#[test]
 fn latest_active_client_sets_the_size_of_every_window() {
     let mut m: Model = Model::new();
     let n = m.create_session(None);

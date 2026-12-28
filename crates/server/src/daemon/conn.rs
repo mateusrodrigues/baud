@@ -45,7 +45,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
-use baud_proto::frame::{self, Frame, PaneHandle, ReadError, SnapshotHeader};
+use baud_proto::frame::{self, Frame, InputOutcome, PaneHandle, ReadError, SnapshotHeader};
 use baud_proto::methods::{
     self, ApiDescribe, ApiList, Framing, Hello, Method, block as proto_block, devices,
     events as proto_events, server as proto_server, session as proto,
@@ -391,6 +391,8 @@ struct Sub {
     input_refused: bool,
     tap: Arc<Tap>,
     input: PaneInput,
+    /// The input stream the client named, if it did.
+    input_stream: Option<String>,
     /// The input offset the next input frame must start at.
     input_offset: u64,
 }
@@ -623,6 +625,22 @@ impl<W: Write> Conn<'_, W> {
             proto::CloseBlock::NAME => {
                 self.call(Call::CloseBlock(req.params::<proto::CloseBlock>()?))
             }
+            proto::SelectWindow::NAME => self.call(Call::SelectWindow(
+                req.params::<proto::SelectWindow>()?,
+                reach,
+            )),
+            proto::FocusBlock::NAME => {
+                self.call(Call::FocusBlock(req.params::<proto::FocusBlock>()?, reach))
+            }
+            proto::SetLabel::NAME => {
+                self.call(Call::SetSessionLabel(req.params::<proto::SetLabel>()?))
+            }
+            proto::SetWindowLabel::NAME => {
+                self.call(Call::SetWindowLabel(req.params::<proto::SetWindowLabel>()?))
+            }
+            proto_block::SetLabel::NAME => {
+                self.call(Call::SetBlockLabel(req.params::<proto_block::SetLabel>()?))
+            }
             proto::Attach::NAME => {
                 let p = req.params::<proto::Attach>()?;
                 self.outbox(proto::Attach::NAME)?;
@@ -717,6 +735,14 @@ impl<W: Write> Conn<'_, W> {
             input,
             reader,
         } = self.lookup(p.block, reach)?;
+        if let Some(name) = &p.input_stream
+            && !proto_block::input_stream_ok(name)
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "input_stream must be 1 to 64 ASCII letters, digits, - and _",
+            ));
+        }
         if self.subs.values().any(|s| s.block == block) {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidParams,
@@ -766,6 +792,10 @@ impl<W: Write> Conn<'_, W> {
             }
         };
         let Attached { offset, snapshot } = attached;
+        let input_offset = p
+            .input_stream
+            .as_deref()
+            .map_or(0, |name| input.stream_offset(name));
         self.next_handle += 1;
         self.subs.insert(
             pane,
@@ -775,7 +805,8 @@ impl<W: Write> Conn<'_, W> {
                 input_refused: false,
                 tap,
                 input,
-                input_offset: 0,
+                input_stream: p.input_stream,
+                input_offset,
             },
         );
         self.start_after_reply = Some(pane);
@@ -784,6 +815,7 @@ impl<W: Write> Conn<'_, W> {
             pane: pane.get(),
             offset,
             snapshot,
+            input_offset,
         })
     }
 
@@ -969,7 +1001,8 @@ impl<W: Write> Conn<'_, W> {
             Frame::Output { .. }
             | Frame::Snapshot { .. }
             | Frame::Closed { .. }
-            | Frame::Resized { .. } => self.protocol_error(
+            | Frame::Resized { .. }
+            | Frame::InputAck { .. } => self.protocol_error(
                 ErrorCode::InvalidRequest,
                 format!("{} frames come from the server", frame.frame_type()),
             ),
@@ -993,6 +1026,15 @@ impl<W: Write> Conn<'_, W> {
             }
             return self.unknown_handle(pane);
         };
+        if offset != sub.input_offset {
+            let expected = sub.input_offset;
+            return self.protocol_error(
+                ErrorCode::InvalidRequest,
+                format!("input for pane {pane} at offset {offset}, expected {expected}"),
+            );
+        }
+        sub.input_offset += data.len() as u64;
+        let end = sub.input_offset;
         // The scope must allow input, and a per-session grant only to its
         // session (the subscribe checked reading it, not writing to it).
         let allowed = match self.authority.permit(methods::INPUT_FRAME_ACCESS, "input") {
@@ -1006,21 +1048,17 @@ impl<W: Write> Conn<'_, W> {
         };
         if let Err(e) = allowed {
             // Dropped, not a protocol error: a viewer that sends a key
-            // stays attached. Told once per pane.
+            // stays attached. Told once per pane, and acked as refused.
+            if let Some(name) = &sub.input_stream {
+                sub.input.skip_stream(name, end);
+            }
             let tell = !std::mem::replace(&mut sub.input_refused, true);
             if tell {
                 let _ = self.send(&Response::error(None, e));
             }
+            self.input_ack(pane, end, InputOutcome::Refused);
             return Step::Continue;
         }
-        if offset != sub.input_offset {
-            let expected = sub.input_offset;
-            return self.protocol_error(
-                ErrorCode::InvalidRequest,
-                format!("input for pane {pane} at offset {offset}, expected {expected}"),
-            );
-        }
-        sub.input_offset += data.len() as u64;
         if let Some(activity) = &self.activity {
             activity.touch();
         }
@@ -1033,20 +1071,39 @@ impl<W: Write> Conn<'_, W> {
                 });
             }
         }
-        match sub.input.write(data) {
-            Ok(()) => {}
+        let written = match &sub.input_stream {
+            Some(name) => sub.input.write_stream(name, offset, data),
+            None => sub.input.write(data),
+        };
+        let outcome = match written {
+            Ok(()) => InputOutcome::Taken,
             // The program isn't reading its input; the spec lets the server
-            // drop it.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            // The block is closing; its closed frame is on the way.
-            Err(_) => {}
-        }
+            // drop it. Or the block is closing, and its closed frame is on
+            // the way.
+            Err(_) => InputOutcome::Dropped,
+        };
+        self.input_ack(pane, end, outcome);
         // The echo, and whatever else the input brings, shouldn't wait for
         // coalescing.
         if let Out::Frames(outbox) = &self.out {
             outbox.typed(pane);
         }
         Step::Continue
+    }
+
+    /// Tells the client what became of its input to `pane` up to input
+    /// offset `offset`. It goes with the control frames, ahead of output.
+    fn input_ack(&self, pane: PaneHandle, offset: u64, outcome: InputOutcome) {
+        if let Out::Frames(outbox) = &self.out {
+            let frame = Frame::InputAck {
+                pane,
+                offset,
+                outcome,
+            };
+            if let Ok(bytes) = frame.to_bytes() {
+                outbox.push_control(bytes);
+            }
+        }
     }
 
     /// A viewport frame: the client's viewport for the size policy. Needs a

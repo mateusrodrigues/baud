@@ -114,10 +114,14 @@ impl Rig {
     }
 
     fn event(&mut self, event: Value) {
+        self.event_at(1, event);
+    }
+
+    fn event_at(&mut self, seq: u64, event: Value) {
         self.control(&json!({
             "jsonrpc": "2.0",
             "method": "events.event",
-            "params": {"subscription": 1, "seq": 1, "event": event},
+            "params": {"subscription": 1, "seq": seq, "event": event},
         }));
     }
 
@@ -126,10 +130,23 @@ impl Rig {
     }
 
     fn answer_subscribe(&mut self, call: &Call, handle: u32, offset: u64, snapshot: bool) {
+        self.answer_subscribe_input(call, handle, offset, snapshot, 0);
+    }
+
+    /// With the input offset the server has for the watch's input stream.
+    fn answer_subscribe_input(
+        &mut self,
+        call: &Call,
+        handle: u32,
+        offset: u64,
+        snapshot: bool,
+        input: u64,
+    ) {
         let block = call.params["block"].clone();
         self.answer(
             call,
-            json!({"block": block, "pane": handle, "offset": offset, "snapshot": snapshot}),
+            json!({"block": block, "pane": handle, "offset": offset, "snapshot": snapshot,
+                   "input_offset": input}),
         );
     }
 
@@ -181,10 +198,23 @@ fn as_call(f: &Frame) -> Option<Call> {
     let Ok(Message::Request(r)) = Message::parse(text) else {
         return None;
     };
+    let mut params = r.params.unwrap_or_default();
+    // Every subscribe names the watch's input stream, which is random:
+    // checked here, and left out of what tests compare.
+    if r.method == "block.subscribe" {
+        let stream = params
+            .as_object_mut()
+            .and_then(|p| p.remove("input_stream"));
+        let stream = stream.as_ref().and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            baud_proto::methods::block::input_stream_ok(stream),
+            "{stream:?}"
+        );
+    }
     Some(Call {
         id: r.id,
         method: r.method,
-        params: r.params.unwrap_or_default(),
+        params,
     })
 }
 
@@ -214,7 +244,7 @@ fn sessions(blocks: &[(&str, bool)]) -> Value {
         "id": "session:1", "label": "work", "active_window": "window:1",
         "windows": [{"id": "window:1", "size": size, "effective_size": size,
                      "focused": "block:1", "blocks": blocks}],
-    }]})
+    }], "event_seq": 0})
 }
 
 #[test]
@@ -250,7 +280,7 @@ fn a_connection_starts_with_everything_the_shell_asked_for() {
 
     let session = sessions(&[("block:1", true)])["sessions"][0].clone();
     r.answer(&calls[1], sessions(&[("block:1", true)]));
-    r.answer(&calls[2], json!({"session": session}));
+    r.answer(&calls[2], json!({"session": session, "event_seq": 0}));
     let id = SessionId::from("session:1");
     assert_eq!(r.engine.attached(), Some(&id));
     let events = r.engine.take_events();
@@ -353,20 +383,21 @@ fn a_lost_connection_resumes_and_sends_what_was_held() {
     r.connect("a");
     let sub = r.call_to("block.subscribe");
     assert_eq!(sub.params, json!({"block": "block:1", "resume": 102}));
-    r.answer_subscribe(&sub, 9, 102, false);
+    // The server had the "1", though it never acked it: the input held
+    // goes on from there.
+    r.answer_subscribe_input(&sub, 9, 102, false, 1);
     assert_eq!(r.state(&b(1)), PaneState::Live);
-    // From offset 0 on this connection.
     assert_eq!(
         r.sent(),
         [
             Frame::Input {
                 pane: pane(9),
-                offset: 0,
+                offset: 1,
                 data: b"2".to_vec()
             },
             Frame::Input {
                 pane: pane(9),
-                offset: 1,
+                offset: 2,
                 data: b"3".to_vec()
             },
         ]
@@ -546,8 +577,38 @@ fn focus_is_told_once_and_again_after_a_change() {
     r.wait(100);
     r.connect("a");
     let sub = r.call_to("block.subscribe");
+    // The server never got the "focus in": it goes again first.
     r.answer_subscribe(&sub, 1, 100, false);
-    assert_eq!(r.typed(), "\x1b[O");
+    assert_eq!(r.typed(), "\x1b[I\x1b[O");
+}
+
+#[test]
+fn acked_input_is_not_sent_again() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    r.engine.input(&b(1), key('b')).unwrap();
+    assert_eq!(r.typed(), "ab");
+    r.frame(Frame::InputAck {
+        pane: pane(1),
+        offset: 1,
+        outcome: baud_proto::frame::InputOutcome::Taken,
+    });
+    // An ack changes nothing on screen.
+    assert_eq!(r.state(&b(1)), PaneState::Live);
+    r.engine.disconnected("gone".into());
+    r.wait(100);
+    r.connect("a");
+    let sub = r.call_to("block.subscribe");
+    // A server that forgot the stream gets nothing twice, and the shell
+    // hears that the "b" may be lost.
+    r.answer_subscribe_input(&sub, 2, 100, false, 0);
+    assert_eq!(r.typed(), "");
+    assert!(
+        r.engine
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, Event::InputDiscarded { count: 1, .. }))
+    );
 }
 
 #[test]
@@ -659,6 +720,59 @@ fn layout_events_list_the_sessions_again_once() {
 }
 
 #[test]
+fn a_focus_change_shows_at_once_and_outlives_an_older_list() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let list = r.call_to("session.list");
+    let both = sessions(&[("block:1", true), ("block:2", true)]);
+    r.answer(&list, both.clone());
+    let focused = |r: &Rig| {
+        let s = &r.engine.sessions().sessions()[0];
+        s.windows[0].focused.clone()
+    };
+    let focus = json!({"kind": "focus_changed", "session": "session:1",
+                       "window": "window:1", "block": "block:2"});
+    r.engine.take_events();
+    r.event(focus.clone());
+    assert_eq!(focused(&r), b(2));
+    assert!(matches!(r.engine.take_events()[..], [Event::Sessions(_)]));
+    assert!(r.calls().is_empty(), "nothing to ask");
+
+    // A list made before the change, answered after it.
+    r.control(&json!({"jsonrpc": "2.0", "method": "events.lagged",
+                      "params": {"subscription": 1, "missed": 3}}));
+    let list = r.call_to("session.list");
+    r.event(focus);
+    r.answer(&list, both.clone());
+    let list = r.call_to("session.list");
+    let mut now = both;
+    now["sessions"][0]["windows"][0]["focused"] = json!("block:2");
+    r.answer(&list, now);
+    assert_eq!(focused(&r), b(2));
+    assert!(r.calls().is_empty());
+}
+
+#[test]
+fn a_resize_asks_for_nothing() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let list = r.call_to("session.list");
+    r.answer(&list, sessions(&[("block:1", true)]));
+    let size = json!({"cols": 100, "rows": 30});
+    r.event(json!({"kind": "window_resized", "session": "session:1",
+                   "window": "window:1", "size": size}));
+    r.event(json!({"kind": "layout_changed", "session": "session:1",
+                   "window": "window:1", "size": size, "effective_size": size,
+                   "blocks": [{"block": "block:1",
+                               "area": {"col": 0, "row": 0, "cols": 100, "rows": 30}}]}));
+    assert!(r.calls().is_empty());
+    let w = &r.engine.sessions().sessions()[0].windows[0];
+    assert_eq!((w.size.cols, w.size.rows), (100, 30));
+    let area = w.blocks[0].area;
+    assert_eq!((area.cols, area.rows), (100, 30));
+}
+
+#[test]
 fn the_end_of_the_attached_session_is_told() {
     let mut r = Rig::new();
     r.engine.attach("work");
@@ -666,7 +780,7 @@ fn the_end_of_the_attached_session_is_told() {
     let calls = r.calls();
     let session = sessions(&[("block:1", true)])["sessions"][0].clone();
     r.answer(&calls[1], sessions(&[("block:1", true)]));
-    r.answer(&calls[2], json!({"session": session}));
+    r.answer(&calls[2], json!({"session": session, "event_seq": 0}));
     // By ID from now on: a label may move to another session.
     r.engine.disconnected("gone".into());
     r.connect("a");
@@ -697,7 +811,7 @@ fn an_attach_outlives_the_session_before_it() {
         let call = |m: &str| calls.iter().find(|c| c.method == m).unwrap().clone();
         r.answer(
             &call("session.attach"),
-            json!({"session": info("session:1")}),
+            json!({"session": info("session:1"), "event_seq": 0}),
         );
         assert_eq!(r.engine.attached(), Some(&"session:1".into()));
         r.engine.attach("two");
@@ -706,10 +820,13 @@ fn an_attach_outlives_the_session_before_it() {
         if by_event {
             r.event(json!({"kind": "session_closed", "session": "session:1"}));
         } else {
-            r.answer(&call("session.list"), json!({"sessions": []}));
+            r.answer(
+                &call("session.list"),
+                json!({"sessions": [], "event_seq": 0}),
+            );
         }
         assert!(r.engine.take_events().contains(&Event::Attached(None)));
-        r.answer(&two, json!({"session": info("session:2")}));
+        r.answer(&two, json!({"session": info("session:2"), "event_seq": 0}));
         assert_eq!(r.engine.attached(), Some(&"session:2".into()));
     }
 }
@@ -722,7 +839,7 @@ fn a_failed_attach_leaves_no_session_attached() {
     let one = r.call_to("session.attach");
     let session =
         json!({"id": "session:1", "label": null, "active_window": "window:1", "windows": []});
-    r.answer(&one, json!({"session": session}));
+    r.answer(&one, json!({"session": session, "event_seq": 0}));
     r.engine.attach("two");
     let two = r.call_to("session.attach");
     r.refuse(&two, ErrorCode::NotFound);
@@ -764,7 +881,7 @@ fn only_the_last_attach_counts() {
     r.call_to("session.detach");
     r.answer(
         &two,
-        json!({"session": sessions(&[("block:1", true)])["sessions"][0]}),
+        json!({"session": sessions(&[("block:1", true)])["sessions"][0], "event_seq": 0}),
     );
     assert_eq!(r.engine.attached(), None);
 }
@@ -780,7 +897,7 @@ fn status_is_kept_while_connected() {
         json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
                "block": block, "state": "blocked",
                "changes": [{"id": id, "record": {"state": "blocked", "kind": "question",
-                                                "app": "agent", "msg": "ok?"}}]})
+                                                "app": "agent", "msg": "ok?", "seq": 1}}]})
     };
     r.event(status("block:1", "a/b"));
     // An id that isn't one changes nothing.
@@ -790,6 +907,8 @@ fn status_is_kept_while_connected() {
     let model = r.engine.status();
     assert_eq!(model.block_state(&b(1)), Some(StatusState::Blocked));
     assert_eq!(model.blocked_sessions(), 1);
+    // The server's record number, which a quick reply names.
+    assert_eq!(model.blocked_prompts()[0].seq, 1);
     let origin = |r: &Rig| r.engine.status().blocked_prompts()[0].origin.clone();
     assert!(origin(&r).contains("work"), "{}", origin(&r));
 
@@ -803,20 +922,66 @@ fn status_is_kept_while_connected() {
 
     r.event(status("block:2", ""));
     r.engine.take_events();
+    // A lost connection keeps status as it was ...
     r.engine.disconnected("gone".into());
-    assert_eq!(r.engine.status().blocked_sessions(), 0);
+    assert_eq!(r.engine.status().blocked_sessions(), 1);
     assert!(
-        r.engine
+        !r.engine
             .take_events()
             .iter()
-            .any(|e| matches!(e, Event::Status(u) if u.after.is_none()))
+            .any(|e| matches!(e, Event::Status(_)))
     );
-    // Sessions that come back the same still name what is reported next.
+    // ... until the list when it is back says otherwise.
     r.connect("a");
     let list = r.call_to("session.list");
     r.answer(&list, sessions(&[("block:2", true)]));
+    assert_eq!(r.engine.status().blocked_sessions(), 0);
+    // Sessions that come back the same still name what is reported next.
     r.event(status("block:2", ""));
     assert!(origin(&r).contains("work"), "{}", origin(&r));
+}
+
+#[test]
+fn lists_carry_status_and_titles() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let record = json!({"state": "blocked", "kind": "question", "msg": "ok?", "seq": 4});
+    let mut list = sessions(&[("block:1", true), ("block:2", true)]);
+    list["event_seq"] = json!(20);
+    list["sessions"][0]["windows"][0]["blocks"][0]["title"] = json!("vim");
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] =
+        json!({"state": "blocked", "records": [{"id": "", "record": record}]});
+    // An event from after the list was read, that came before it.
+    let working = |block: &str, seq: u64| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+               "block": block, "state": "working",
+               "changes": [{"id": "", "record": {"state": "working", "seq": seq}}]})
+    };
+    r.event_at(21, working("block:2", 9));
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    let status = r.engine.status();
+    assert_eq!(status.block_state(&b(1)), Some(StatusState::Blocked));
+    assert_eq!(status.blocked_prompts()[0].seq, 4);
+    // The list didn't undo what came after it.
+    assert_eq!(status.block_state(&b(2)), Some(StatusState::Working));
+    let (_, _, block) = r.engine.sessions().block(&b(1)).unwrap();
+    assert_eq!(block.title.as_deref(), Some("vim"));
+
+    // Events the list already has change nothing ...
+    r.engine.take_events();
+    r.event_at(19, working("block:1", 3));
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Blocked)
+    );
+    assert!(r.engine.take_events().is_empty());
+    // ... and newer ones apply.
+    r.event_at(22, working("block:1", 5));
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Working)
+    );
 }
 
 #[test]
@@ -872,7 +1037,7 @@ fn calls_get_one_answer_whatever_happens() {
     r.sent();
     ask(&mut r);
     let call = r.call_to("session.list");
-    r.answer(&call, json!({"sessions": []}));
+    r.answer(&call, json!({"sessions": [], "event_seq": 0}));
     assert!(matches!(log.take()[..], [Ok(_)]));
     ask(&mut r);
     let call = r.call_to("session.list");
@@ -959,4 +1124,115 @@ proptest! {
             r.engine.mouse(&b(1), &click());
         }
     }
+}
+
+#[test]
+fn a_list_keeps_newer_records_drops_old_ones_and_follows_moves() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let rec = |state: &str, seq: u64| json!({"state": state, "seq": seq});
+    let mut list = sessions(&[("block:1", true)]);
+    list["event_seq"] = json!(10);
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] = json!({"state": "blocked",
+        "records": [{"id": "a", "record": {"state": "blocked", "kind": "question",
+                                           "msg": "ok?", "seq": 1}},
+                    {"id": "b", "record": rec("working", 2)}]});
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    assert_eq!(r.engine.status().records(&b(1)).count(), 2);
+
+    // A block only an event named, which no list has.
+    let changed = |block: &str, id: &str, record: Value| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+               "block": block, "state": "working",
+               "changes": [{"id": id, "record": record}]})
+    };
+    r.event_at(11, changed("block:9", "", rec("working", 1)));
+    assert_eq!(
+        r.engine.status().block_state(&b(9)),
+        Some(StatusState::Working)
+    );
+
+    // Events were lost; while the list is asked for, "b" finishes. The
+    // list was read before that, after "a" was answered and the block
+    // moved to another window.
+    r.control(&json!({"jsonrpc": "2.0", "method": "events.lagged",
+                      "params": {"subscription": 1, "missed": 3}}));
+    let call = r.call_to("session.list");
+    r.event_at(13, changed("block:1", "b", rec("done", 3)));
+    let mut list = sessions(&[("block:1", true)]);
+    list["event_seq"] = json!(12);
+    list["sessions"][0]["active_window"] = json!("window:2");
+    list["sessions"][0]["windows"][0]["id"] = json!("window:2");
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] =
+        json!({"state": "working", "records": [{"id": "b", "record": rec("working", 2)}]});
+    r.answer(&call, list);
+    let status = r.engine.status();
+    let ids: Vec<String> = status
+        .records(&b(1))
+        .map(|(id, r)| format!("{}={:?}", id.as_str(), r.state))
+        .collect();
+    assert_eq!(ids, ["b=Done"]);
+    assert_eq!(
+        status.placement(&b(1)),
+        Some((&SessionId::from("session:1"), &WindowId::from("window:2")))
+    );
+    assert_eq!(status.block_state(&b(9)), None);
+}
+
+#[test]
+fn a_restarted_server_takes_the_old_status_along() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let mut list = sessions(&[("block:1", true)]);
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] = json!({"state": "working",
+        "records": [{"id": "", "record": {"state": "working", "seq": 1}}]});
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Working)
+    );
+    r.engine.disconnected("gone".into());
+    r.connect("b");
+    assert_eq!(r.engine.status().block_state(&b(1)), None);
+}
+
+#[test]
+fn input_the_server_dropped_is_told() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    r.frame(Frame::InputAck {
+        pane: pane(1),
+        offset: 1,
+        outcome: baud_proto::frame::InputOutcome::Dropped,
+    });
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert_eq!(r.engine.take_events(), [discarded]);
+}
+
+#[test]
+fn unacked_input_is_not_sent_again_by_a_device_that_may_only_watch() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    assert_eq!(r.typed(), "a");
+    r.engine.disconnected("gone".into());
+    r.wait(100);
+    if let Some(at) = r.engine.deadline() {
+        r.now = r.now.max(at);
+    }
+    r.wait(0);
+    assert!(r.engine.should_dial());
+    r.engine.connected(hello("a", "read-only"));
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe_input(&sub, 2, 100, false, 0);
+    assert_eq!(r.typed(), "");
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert!(r.engine.take_events().contains(&discarded));
 }

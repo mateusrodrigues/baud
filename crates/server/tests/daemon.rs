@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use baud_proto::frame::{self, Frame, FrameType, PaneHandle, SnapshotHeader};
+use baud_proto::frame::{self, Frame, FrameType, InputOutcome, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::{ScrollbackResult, SubscribeResult};
 use baud_proto::methods::session::{
     CellSize, Closed, SessionCreateResult, SessionInfo, SessionListResult,
@@ -402,6 +402,12 @@ fn creates_lists_and_closes_a_session() {
             "SessionCreated",
             "WindowCreated",
             "BlockCreated",
+            // The new session's first label, layout, focus and active
+            // window.
+            "LabelChanged",
+            "LayoutChanged",
+            "FocusChanged",
+            "ActiveWindowChanged",
             "BlockClosed",
             "WindowClosed",
             "SessionClosed",
@@ -731,7 +737,13 @@ fn restart_recovers_the_layout_without_processes() {
         "session.resize_block",
         json!({"block": s.block, "direction": "down", "delta": 0.25}),
     );
+    c.ok(
+        "session.set_window_label",
+        json!({"window": s.window, "label": "kept"}),
+    );
+    c.ok("session.focus_block", json!({"block": s.block}));
     let before = c.list();
+    assert_eq!(before.sessions[0].windows[0].focused, s.block);
     drop(c);
     server.stop();
     // Stopping removed the socket.
@@ -752,11 +764,12 @@ fn restart_recovers_the_layout_without_processes() {
     let mut c = Client::hello(&dirs.socket());
     let after = c.list();
 
-    // Same objects, same layout; nothing running.
+    // Same objects, same layout; nothing running, and a new run's events.
     let mut expected = before.clone();
     for b in expected.sessions[0].windows[0].blocks.iter_mut() {
         b.running = false;
     }
+    expected.event_seq = after.event_seq;
     assert_eq!(after, expected);
 
     // A restored block can be split, and its new half runs.
@@ -1205,6 +1218,8 @@ struct FrameClient {
     pending: std::collections::VecDeque<Frame>,
     /// Notifications read while waiting for a response.
     notes: std::collections::VecDeque<Value>,
+    /// Input acks, as they came: pane, offset, outcome.
+    acks: Vec<(PaneHandle, u64, InputOutcome)>,
 }
 
 impl FrameClient {
@@ -1221,6 +1236,7 @@ impl FrameClient {
             next_id: 1,
             pending: Default::default(),
             notes: Default::default(),
+            acks: Vec::new(),
         }
     }
 
@@ -1232,20 +1248,57 @@ impl FrameClient {
         self.writer.write_all(bytes).unwrap();
     }
 
-    /// The next frame from the server, or `None` at EOF.
+    /// The next frame from the server, or `None` at EOF. Input acks are
+    /// kept in `acks` instead.
     fn read(&mut self) -> Option<Frame> {
         if let Some(f) = self.pending.pop_front() {
             return Some(f);
         }
-        frame::read_frame(&mut self.reader).unwrap()
+        loop {
+            match frame::read_frame(&mut self.reader).unwrap()? {
+                Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                } => self.acks.push((pane, offset, outcome)),
+                f => return Some(f),
+            }
+        }
     }
 
-    /// The next control message, keeping other frames for [`read`].
+    /// The next control message, keeping other frames for [`read`] and
+    /// input acks in `acks`.
     fn read_control(&mut self) -> Option<Value> {
         loop {
             match frame::read_frame(&mut self.reader).unwrap()? {
                 Frame::Control(text) => return Some(serde_json::from_str(&text).unwrap()),
+                Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                } => self.acks.push((pane, offset, outcome)),
                 other => self.pending.push_back(other),
+            }
+        }
+    }
+
+    /// Reads until the server has acked `pane`'s input up to `offset`, and
+    /// returns that ack's outcome.
+    fn input_acked(&mut self, pane: PaneHandle, offset: u64) -> InputOutcome {
+        loop {
+            if let Some(&(_, _, outcome)) = self.acks.iter().find(|a| a.0 == pane && a.1 == offset)
+            {
+                return outcome;
+            }
+            // Calls nothing: a cheap way to read whatever comes first.
+            match frame::read_frame(&mut self.reader).unwrap() {
+                Some(Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                }) => self.acks.push((pane, offset, outcome)),
+                Some(other) => self.pending.push_back(other),
+                None => panic!("the connection closed before the ack"),
             }
         }
     }
@@ -1638,6 +1691,64 @@ fn typed_input_comes_back_as_acked_output_frames() {
     // Shutdown ends a framed connection like any other.
     server.stop();
     assert_eq!(c.read(), None);
+}
+
+/// Input is acked, and an input stream named at subscribe carries its
+/// offsets across connections: input sent again on a new connection is
+/// typed once.
+#[test]
+fn input_streams_type_what_is_sent_again_once() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let (r, _) = c.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r.input_offset, 0);
+    let pane = PaneHandle::new(r.pane).unwrap();
+    c.send(&input(pane, 0, b"one\n"));
+    assert_eq!(c.input_acked(pane, 4), InputOutcome::Taken);
+    // Each line's echo is read before the next is sent, so the terminal's
+    // echo of one line can't come between another's echo and cat's copy.
+    let mut out = c.read_output_until(pane, r.offset, "one\r\none\r\n");
+
+    // A second connection takes the stream over where the server stands,
+    // while the first one still sends.
+    let mut again = FrameClient::hello(&dirs.socket());
+    let (r2, _) = again.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r2.input_offset, 4);
+    let pane2 = PaneHandle::new(r2.pane).unwrap();
+    c.send(&input(pane, 4, b"two\n"));
+    assert_eq!(c.input_acked(pane, 8), InputOutcome::Taken);
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "two\r\ntwo\r\n"));
+    // It sends "two" again, not knowing the first connection got it in.
+    again.send(&input(pane2, 4, b"two\nthree\n"));
+    assert_eq!(again.input_acked(pane2, 14), InputOutcome::Taken);
+    let at = r.offset + out.len() as u64;
+    out.extend(c.read_output_until(pane, at, "three\r\nthree\r\n"));
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "one\r\none\r\ntwo\r\ntwo\r\nthree\r\nthree\r\n"
+    );
+
+    // Without a stream, offsets start at 0; a bad name is refused.
+    let mut third = FrameClient::hello(&dirs.socket());
+    let (r3, _) = third.attach(json!({"block": new.block}));
+    assert_eq!(r3.input_offset, 0);
+    let mut fourth = FrameClient::hello(&dirs.socket());
+    let (r4, _) = fourth.attach(json!({"block": new.block, "input_stream": "s-1"}));
+    assert_eq!(r4.input_offset, 14);
+    for bad in ["", "a b", &"x".repeat(65)] {
+        let mut c = FrameClient::hello(&dirs.socket());
+        assert_eq!(
+            c.err(
+                "block.subscribe",
+                json!({"block": new.block, "input_stream": bad})
+            ),
+            code(ErrorCode::InvalidParams)
+        );
+    }
 }
 
 #[test]
@@ -2036,6 +2147,11 @@ impl FrameClient {
                 {
                     frames.push(f)
                 }
+                Ok(Some(Frame::InputAck {
+                    pane,
+                    offset,
+                    outcome,
+                })) => self.acks.push((pane, offset, outcome)),
                 Ok(other) => panic!("expected output of {pane}, got {other:?}"),
                 // Frames are written whole, so a timeout falls between two.
                 Err(frame::ReadError::Io(e))
@@ -2291,6 +2407,196 @@ fn event_subscriptions_follow_a_block_to_its_exit() {
     );
     assert!(c.notes.is_empty(), "{:?}", c.notes);
     assert!(c.pending.is_empty(), "{:?}", c.pending);
+}
+
+/// A client that follows a session's events after reading it once ends up
+/// with what `session.list` says, through every call that changes the
+/// layout, the focus, the active window and labels, and through a program's
+/// exit and a client's resize.
+#[test]
+fn events_follow_layout_focus_and_labels() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let mut lines = Client::hello(&dirs.socket());
+    let s: SessionCreateResult =
+        serde_json::from_value(lines.ok("session.create", json!({"label": "work"}))).unwrap();
+
+    let mut c = FrameClient::hello(&dirs.socket());
+    c.ok(
+        "events.subscribe",
+        json!({"session": s.session, "kinds": ["layout_changed", "focus_changed",
+               "active_window_changed", "label_changed"]}),
+    );
+    let mut next = || {
+        let mut e = c.event()["event"].take();
+        assert_eq!(e["session"], json!(s.session), "{e}");
+        e.as_object_mut().unwrap().remove("session");
+        e
+    };
+    let area = |block: &str, col: u16, row: u16, cols: u16, rows: u16| json!({"block": block, "area": {"col": col, "row": row, "cols": cols, "rows": rows}});
+    let layout = |window: &str, blocks: Value| {
+        json!({"kind": "layout_changed", "window": window,
+               "size": {"cols": 80, "rows": 24},
+               "effective_size": {"cols": 80, "rows": 24}, "blocks": blocks})
+    };
+    let focus = |window: &str, block: &str| json!({"kind": "focus_changed", "window": window, "block": block});
+    let active = |window: &str| json!({"kind": "active_window_changed", "window": window});
+    let id = |v: &Value| v.as_str().unwrap().to_owned();
+
+    // A split: the new block's label, the window's whole layout, and the
+    // focus on the new block.
+    let r = lines.ok(
+        "session.new_split",
+        json!({"block": s.block, "direction": "right", "label": "side",
+               "command": ["sh", "-c", "read line"]}),
+    );
+    let side = id(&r["block"]);
+    assert_eq!(
+        next(),
+        json!({"kind": "label_changed", "object": side, "label": "side"})
+    );
+    assert_eq!(
+        next(),
+        layout(
+            &s.window,
+            json!([area(&s.block, 0, 0, 40, 24), area(&side, 40, 0, 40, 24)])
+        )
+    );
+    assert_eq!(next(), focus(&s.window, &side));
+
+    // A divider.
+    lines.ok(
+        "session.resize_block",
+        json!({"block": side, "direction": "left", "delta": 0.25}),
+    );
+    assert_eq!(
+        next(),
+        layout(
+            &s.window,
+            json!([area(&s.block, 0, 0, 20, 24), area(&side, 20, 0, 60, 24)])
+        )
+    );
+
+    // A second window becomes active; selecting the first goes back.
+    let w2 = lines.ok("session.new_window", json!({"session": "work"}));
+    let (window2, block2) = (id(&w2["window"]), id(&w2["block"]));
+    assert_eq!(
+        next(),
+        layout(&window2, json!([area(&block2, 0, 0, 80, 24)]))
+    );
+    assert_eq!(next(), focus(&window2, &block2));
+    assert_eq!(next(), active(&window2));
+    // Selecting it again changes nothing and sends nothing.
+    lines.ok("session.select_window", json!({"window": window2}));
+    let r = lines.ok("session.select_window", json!({"window": "1"}));
+    assert_eq!(r, json!({"session": s.session, "window": s.window}));
+    assert_eq!(next(), active(&s.window));
+
+    // Focusing a block makes its window active, too.
+    let r = lines.ok("session.focus_block", json!({"block": block2}));
+    assert_eq!(
+        r,
+        json!({"session": s.session, "window": window2, "block": block2})
+    );
+    assert_eq!(next(), active(&window2));
+    lines.ok("session.focus_block", json!({"block": s.block}));
+    assert_eq!(next(), focus(&s.window, &s.block));
+    assert_eq!(next(), active(&s.window));
+
+    // Labels: set, found by, cleared.
+    let label = |object: &str, label: Option<&str>| {
+        let mut e = json!({"kind": "label_changed", "object": object});
+        if let Some(l) = label {
+            e["label"] = json!(l);
+        }
+        e
+    };
+    let r = lines.ok(
+        "session.set_window_label",
+        json!({"window": window2, "label": "logs"}),
+    );
+    assert_eq!(r, json!({"window": window2}));
+    assert_eq!(next(), label(&window2, Some("logs")));
+    let r = lines.ok("block.set_label", json!({"block": block2, "label": "tail"}));
+    assert_eq!(r, json!({"block": block2}));
+    assert_eq!(next(), label(&block2, Some("tail")));
+    lines.ok("session.set_window_label", json!({"window": "logs"}));
+    assert_eq!(next(), label(&window2, None));
+    lines.ok("block.set_label", json!({"block": "tail"}));
+    assert_eq!(next(), label(&block2, None));
+    let r = lines.ok(
+        "session.set_label",
+        json!({"session": "work", "label": "play"}),
+    );
+    assert_eq!(r, json!({"session": s.session}));
+    assert_eq!(next(), label(&s.session, Some("play")));
+
+    // Bad targets and labels change nothing.
+    for (method, params, want) in [
+        (
+            "session.select_window",
+            json!({"window": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "session.focus_block",
+            json!({"block": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "session.set_label",
+            json!({"session": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "session.set_window_label",
+            json!({"window": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "block.set_label",
+            json!({"block": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "session.set_label",
+            json!({"session": "play", "label": "12"}),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "block.set_label",
+            json!({"block": block2, "label": "a b"}),
+            ErrorCode::InvalidParams,
+        ),
+    ] {
+        assert_eq!(lines.err(method, params), code(want), "{method}");
+    }
+
+    // A program's exit gives its room to its sibling.
+    lines.ok("block.send", json!({"block": side, "text": "go\n"}));
+    assert_eq!(
+        next(),
+        layout(&s.window, json!([area(&s.block, 0, 0, 80, 24)]))
+    );
+
+    // Closing the active window's last block makes the other one active.
+    lines.ok("session.close_block", json!({"block": s.block}));
+    assert_eq!(next(), active(&window2));
+
+    // A client's viewport lays the windows out again.
+    let mut desk = FrameClient::hello(&dirs.socket());
+    desk.send(&viewport(100, 30, true));
+    desk.ok("session.attach", json!({"session": s.session}));
+    let e = next();
+    assert_eq!(e["kind"], "layout_changed");
+    assert_eq!(e["size"], json!({"cols": 100, "rows": 30}));
+    assert_eq!(e["blocks"], json!([area(&block2, 0, 0, 100, 30)]));
+
+    let list = lines.list();
+    let session = &list.sessions[0];
+    assert_eq!(session.label.as_deref(), Some("play"));
+    assert_eq!(session.active_window, window2);
+    assert_eq!(session.windows[0].focused, block2);
 }
 
 /// `block.capture` reads the screen and the newest scrollback as text,

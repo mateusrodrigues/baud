@@ -3,6 +3,13 @@
   "title": "SessionListResult",
   "type": "object",
   "properties": {
+    "event_seq": {
+      "description": "The `seq` of the last event the server published before it read\nthese: a client that subscribed to events first can skip the ones at\nor below it, which the result already includes.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0
+    },
     "sessions": {
       "description": "Sessions in creation order.",
       "type": "array",
@@ -13,7 +20,8 @@
   },
   "additionalProperties": false,
   "required": [
-    "sessions"
+    "sessions",
+    "event_seq"
   ],
   "$defs": {
     "BlockInfo": {
@@ -22,6 +30,13 @@
         "area": {
           "description": "Where the block sits in its window, in the server's rounding: its\npane's size, within `effective_size`. Clients draw these rects\nrather than work out their own from the layout.",
           "$ref": "#/$defs/CellArea"
+        },
+        "cwd": {
+          "description": "Its working directory (OSC 7), when the server reports them and the\nprogram said. A path that isn't UTF-8 has U+FFFD in place of its bad\nbytes.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
@@ -35,6 +50,24 @@
         "running": {
           "description": "Whether a program runs in the block. Blocks restored after a server\nrestart are not running.",
           "type": "boolean"
+        },
+        "status": {
+          "description": "Its program status records (OSC 7501), left out when it has none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "description": "The terminal title (OSC 0 or 2), if its program set one. Program\ntext: show it sanitized.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -42,6 +75,37 @@
         "id",
         "area",
         "running"
+      ]
+    },
+    "BlockStatus": {
+      "description": "A block's whole program status table, as `status_changed` events build\nit up.",
+      "type": "object",
+      "properties": {
+        "records": {
+          "description": "Every record, in id order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusEntry"
+          }
+        },
+        "state": {
+          "description": "The block's rolled-up state: its most urgent record's.",
+          "$ref": "#/$defs/StatusState"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "records"
+      ]
+    },
+    "BlockedKind": {
+      "description": "What a `blocked` record waits for (OSC 7501 `kind`).",
+      "type": "string",
+      "enum": [
+        "permission",
+        "question",
+        "auth"
       ]
     },
     "CellArea": {
@@ -133,6 +197,94 @@
         "id",
         "active_window",
         "windows"
+      ]
+    },
+    "StatusEntry": {
+      "description": "One program status record and its id.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The record's id path, such as `build/test`; empty for the root\nrecord.",
+          "type": "string"
+        },
+        "record": {
+          "$ref": "#/$defs/StatusRecord"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "record"
+      ]
+    },
+    "StatusRecord": {
+      "description": "An OSC 7501 record. `title` and `msg` are program text, already decoded\nfrom base64: show them sanitized.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The record's own `app`, if it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockedKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "msg": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "progress": {
+          "description": "0 to 100; left out when indeterminate.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The record's number: every report that sets a record of the block\ngives it a higher one, so two reads with the same number saw the\nsame report. Numbers are the block's own and hold for one run of\nthe server (`instance` in `server.hello`). A blocked quick reply\nnames the record it answers by its number.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0
+        },
+        "state": {
+          "$ref": "#/$defs/StatusState"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "seq"
+      ]
+    },
+    "StatusState": {
+      "description": "An OSC 7501 state.",
+      "type": "string",
+      "enum": [
+        "idle",
+        "working",
+        "done",
+        "blocked",
+        "error"
       ]
     },
     "WindowInfo": {

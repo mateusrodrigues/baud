@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetLabelResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block `block` resolved to.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

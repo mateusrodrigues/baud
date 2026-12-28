@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetLabelParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Target: the block to label.",
+      "type": "string"
+    },
+    "label": {
+      "description": "The new label: 1 to 64 ASCII letters, digits, `-`, `_` and `.`,\nstarting with a letter, digit or `_`, and not all digits. Left out:\nclear it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

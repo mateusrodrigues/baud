@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FocusBlockResult",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "The block `block` resolved to.",
+      "type": "string"
+    },
+    "session": {
+      "description": "The block's session.",
+      "type": "string"
+    },
+    "window": {
+      "description": "The block's window, now active.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session",
+    "window",
+    "block"
+  ]
+}

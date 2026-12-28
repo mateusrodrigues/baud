@@ -7,7 +7,10 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use baud_vt::{Config, OscTerminator, Row, Size, Terminal};
+use baud_vt::{
+    Attrs, Color, Config, CursorShape, OscTerminator, Rgb, Row, Size, StyledRow, StyledScreen,
+    Terminal, Underline,
+};
 
 fn term<T: Terminal>(cols: u16, rows: u16) -> T {
     term_with(cols, rows, 100)
@@ -449,6 +452,165 @@ fn scrollback_vt_rebuilds_lines<T: Terminal>() {
     assert!(t.scrollback_vt(len..len + 5).is_empty());
 }
 
+/// Each row's cells as (text, width), trailing blanks dropped.
+fn styled_texts(screen: &StyledScreen) -> Vec<String> {
+    screen.rows.iter().map(styled_text).collect()
+}
+
+fn styled_text(row: &StyledRow) -> String {
+    let mut s = String::new();
+    for (i, cell) in row.cells.iter().enumerate() {
+        match (cell.width, row.cell_text(i)) {
+            (0, _) => {}
+            (_, "") => s.push(' '),
+            (_, t) => s.push_str(t),
+        }
+    }
+    s.truncate(s.trim_end_matches(' ').len());
+    s
+}
+
+/// Colors, attributes, underline styles and grapheme clusters, as a
+/// renderer reads them.
+fn styled_screen_has_styles<T: Terminal>() {
+    let mut t: T = term(20, 4);
+    t.feed(b"\x1b[1;31mA\x1b[0;3;38;5;200;48;2;1;2;3mB\x1b[0m");
+    t.feed(b"\x1b[2;7;8;9;53mC\x1b[0;4:3;58;5;12mD\x1b[0;4:2mE\x1b[0;4:4mF\x1b[0;4:5mG\x1b[0m");
+    t.feed("\r\n\u{4e2d}e\u{301}\x1b[44m\x1b[K\x1b[0m".as_bytes());
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    assert_eq!(s.size, Size::new(20, 4));
+    assert_eq!(s.rows.len(), 4);
+    assert_eq!(styled_texts(&s)[..2], ["ABCDEFG", "\u{4e2d}e\u{301}"]);
+    let row = &s.rows[0];
+    let a = row.cells[0].style;
+    assert_eq!(a.fg, Color::Indexed(1));
+    assert!(a.attrs.contains(Attrs::BOLD));
+    let b = row.cells[1].style;
+    assert_eq!(b.fg, Color::Indexed(200));
+    assert_eq!(b.bg, Color::Rgb(Rgb::new(1, 2, 3)));
+    assert!(b.attrs.contains(Attrs::ITALIC) && !b.attrs.contains(Attrs::BOLD));
+    let c = row.cells[2].style.attrs;
+    for attr in [
+        Attrs::FAINT,
+        Attrs::INVERSE,
+        Attrs::INVISIBLE,
+        Attrs::STRIKETHROUGH,
+    ] {
+        assert!(c.contains(attr), "{attr:?}");
+    }
+    let d = row.cells[3].style;
+    assert_eq!(d.underline, Underline::Curly);
+    assert_eq!(d.underline_color, Color::Indexed(12));
+    assert_eq!(row.cells[4].style.underline, Underline::Double);
+    assert_eq!(row.cells[5].style.underline, Underline::Dotted);
+    assert_eq!(row.cells[6].style.underline, Underline::Dashed);
+    assert_eq!(row.cells[7].style, Default::default());
+    // A wide character, its trailing half, and a cluster of two code
+    // points; then cells erased with a background color.
+    let row = &s.rows[1];
+    assert_eq!((row.cells[0].width, row.cells[1].width), (2, 0));
+    assert_eq!(row.cell_text(1), "");
+    assert_eq!(row.cell_text(2), "e\u{301}");
+    assert_eq!(row.cells[2].width, 1);
+    assert_eq!(row.cells[3].style.bg, Color::Indexed(4));
+    assert_eq!(row.cells[19].style.bg, Color::Indexed(4));
+    assert_eq!(row.cells.len(), 20);
+}
+
+fn styled_screen_has_the_cursor<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    let mut s = StyledScreen::default();
+    t.feed(b"ab");
+    t.styled_screen(0, &mut s);
+    assert_eq!((s.cursor.col, s.cursor.row, s.cursor.visible), (2, 0, true));
+    assert_eq!(s.cursor.shape, CursorShape::Block);
+    t.feed(b"\x1b[6 q");
+    t.styled_screen(0, &mut s);
+    assert_eq!(
+        (s.cursor.shape, s.cursor.blinking),
+        (CursorShape::Bar, false)
+    );
+    t.feed(b"\x1b[3 q");
+    t.styled_screen(0, &mut s);
+    assert_eq!(
+        (s.cursor.shape, s.cursor.blinking),
+        (CursorShape::Underline, true)
+    );
+    t.feed(b"\x1b[?25l");
+    t.styled_screen(0, &mut s);
+    assert!(!s.cursor.visible);
+    // On a wide character's trailing half, the cursor is on its leading
+    // half.
+    t.feed("\x1b[?25h\x1b[2;1H\u{4e2d}\x1b[D".as_bytes());
+    t.styled_screen(0, &mut s);
+    assert_eq!((s.cursor.col, s.cursor.row), (0, 1));
+}
+
+/// Scrolled back, the view shows scrollback over the top of the screen.
+fn styled_screen_scrolled_back<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    t.feed(&numbered(0..6));
+    t.feed(b"\x1b[32mx");
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    assert_eq!(styled_texts(&s), ["l4", "l5", "x"]);
+    assert_eq!(s.scroll, 0);
+    t.styled_screen(2, &mut s);
+    assert_eq!(styled_texts(&s), ["l2", "l3", "l4"]);
+    assert_eq!(s.scroll, 2);
+    assert!(!s.cursor.visible);
+    t.styled_screen(1, &mut s);
+    assert_eq!(styled_texts(&s), ["l3", "l4", "l5"]);
+    assert!(!s.cursor.visible);
+    // Past the oldest line, the view stops at it.
+    t.styled_screen(100, &mut s);
+    assert_eq!(s.scroll, 4);
+    assert_eq!(styled_texts(&s), ["l0", "l1", "l2"]);
+    // The cursor scrolls down with the screen while it's in view.
+    t.feed(b"\x1b[H");
+    t.styled_screen(2, &mut s);
+    assert_eq!((s.cursor.row, s.cursor.visible), (2, true));
+    t.feed(b"\x1b[3;1H");
+    t.styled_screen(0, &mut s);
+    assert_eq!(s.rows[2].cells[0].style.fg, Color::Indexed(2));
+    // The buffers are reused: a smaller terminal leaves no extra rows.
+    t.resize(Size::new(5, 2));
+    t.styled_screen(0, &mut s);
+    assert_eq!(s.rows.len(), 2);
+    assert!(s.rows.iter().all(|r| r.cells.len() == 5));
+}
+
+/// A long grapheme cluster comes through whole, on the screen and
+/// scrolled back.
+fn styled_screen_keeps_long_clusters<T: Terminal>() {
+    let mut t: T = term(10, 3);
+    let cluster: String = std::iter::once('e')
+        .chain(std::iter::repeat_n('\u{301}', 24))
+        .collect();
+    t.feed(cluster.as_bytes());
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    assert_eq!(s.rows[0].cell_text(0), cluster);
+    t.feed(b"\r\n\r\n\r\n");
+    t.styled_screen(1, &mut s);
+    assert_eq!(s.rows[0].cell_text(0), cluster);
+}
+
+/// The styled screen has the snapshot's text and soft wraps.
+fn styled_screen_matches_the_snapshot<T: Terminal>() {
+    let mut t: T = term(20, 5);
+    t.feed(&sample());
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    let snap = t.snapshot();
+    assert_eq!(styled_texts(&s), texts(&snap.rows));
+    assert_eq!(
+        s.rows.iter().map(|r| r.wrapped).collect::<Vec<_>>(),
+        wraps(&snap.rows)
+    );
+}
+
 macro_rules! suite {
     ($module:ident, $backend:ty) => {
         mod $module {
@@ -524,6 +686,26 @@ macro_rules! suite {
             fn scrollback_vt_rebuilds_lines() {
                 super::scrollback_vt_rebuilds_lines::<$backend>();
             }
+            #[test]
+            fn styled_screen_has_styles() {
+                super::styled_screen_has_styles::<$backend>();
+            }
+            #[test]
+            fn styled_screen_has_the_cursor() {
+                super::styled_screen_has_the_cursor::<$backend>();
+            }
+            #[test]
+            fn styled_screen_scrolled_back() {
+                super::styled_screen_scrolled_back::<$backend>();
+            }
+            #[test]
+            fn styled_screen_keeps_long_clusters() {
+                super::styled_screen_keeps_long_clusters::<$backend>();
+            }
+            #[test]
+            fn styled_screen_matches_the_snapshot() {
+                super::styled_screen_matches_the_snapshot::<$backend>();
+            }
         }
     };
 }
@@ -559,4 +741,26 @@ fn replays_load_across_backends() {
     }
     check::<AlacrittyTerminal, GhosttyTerminal>();
     check::<GhosttyTerminal, AlacrittyTerminal>();
+}
+
+/// Both backends read the same styled screen from the same output, apart
+/// from what only one of them has (reverse video).
+#[cfg(all(feature = "alacritty", feature = "ghostty"))]
+#[test]
+fn styled_screens_agree_across_backends() {
+    use baud_vt::{AlacrittyTerminal, GhosttyTerminal};
+
+    let mut a: AlacrittyTerminal = term(20, 5);
+    let mut g: GhosttyTerminal = term(20, 5);
+    for t in [&mut a as &mut dyn Terminal, &mut g] {
+        t.feed(&numbered(0..8));
+        t.feed(&sample());
+        t.feed(b"\x1b[1;4:3;58:2::9:8:7;38;5;99mstyled\x1b[0m \x1b[41m\x1b[K\x1b[5 q");
+    }
+    for scroll in [0, 3] {
+        let (mut sa, mut sg) = (StyledScreen::default(), StyledScreen::default());
+        a.styled_screen(scroll, &mut sa);
+        g.styled_screen(scroll, &mut sg);
+        assert_eq!(sa, sg, "scrolled back {scroll}");
+    }
 }
