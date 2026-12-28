@@ -74,6 +74,7 @@ impl TerminalView {
             pressed: HashSet::new(),
             held: None,
             scroll_left: 0.0,
+            pointer: (0.0, 0.0),
             im: im.clone(),
             error: None,
         });
@@ -127,17 +128,17 @@ impl TerminalView {
 
     /// Switches fonts (at a scale factor of 1; the widget's own is applied).
     pub fn set_font(&self, font: FontConfig) {
-        self.with(|i| {
+        let changed = self.with(|i| {
             i.font = font;
             let config = FontConfig {
                 scale: i.scale as f32,
                 ..i.font.clone()
             };
-            if let Err(e) = i.renderer.set_font(config) {
-                i.error = Some(e.to_string());
-            }
+            let r = i.renderer.set_font(config).map_err(|e| e.to_string());
             i.render = true;
+            i.note(r)
         });
+        self.error_changed(changed);
         self.update_grid();
         self.queue_resize();
         self.queue_draw();
@@ -184,20 +185,19 @@ impl TerminalView {
         let scale = self.surface_scale();
         let changed = self.with(|i| {
             if (i.scale - scale).abs() < f64::EPSILON {
-                return false;
+                return None;
             }
             i.scale = scale;
             let config = FontConfig {
                 scale: scale as f32,
                 ..i.font.clone()
             };
-            if let Err(e) = i.renderer.set_font(config) {
-                i.error = Some(e.to_string());
-            }
+            let r = i.renderer.set_font(config).map_err(|e| e.to_string());
             i.render = true;
-            true
+            Some(i.note(r))
         });
-        if changed {
+        if let Some(error_changed) = changed {
+            self.error_changed(error_changed);
             self.update_grid();
         }
     }
@@ -257,6 +257,7 @@ impl TerminalView {
         }
         let focused = self.has_focus();
         let (w, h) = (self.width(), self.height());
+        let mut error_changed = false;
         self.with(|i| {
             if i.render || i.texture.is_none() {
                 i.render = false;
@@ -277,10 +278,9 @@ impl TerminalView {
                     cursor_blink_on: i.blink_on,
                     selection: None,
                 };
-                match gpu::Target::draw(&mut i.target, &i.gpu, &mut i.renderer, &view) {
-                    Ok(t) => i.texture = Some(t),
-                    Err(e) => i.error = Some(e),
-                }
+                let r = gpu::Target::draw(&mut i.target, &i.gpu, &mut i.renderer, &view)
+                    .map(|t| i.texture = Some(t));
+                error_changed = i.note(r);
             }
             if let Some(t) = &i.texture {
                 let rect = graphene::Rect::new(
@@ -290,6 +290,29 @@ impl TerminalView {
                     (f64::from(t.height()) / i.scale) as f32,
                 );
                 snapshot.append_texture(t, &rect);
+            }
+        });
+        self.error_changed(error_changed);
+    }
+
+    /// Calls `f` (on the main loop, not during drawing) whenever the
+    /// pane's drawing failure starts, changes or ends: see [`error`].
+    ///
+    /// [`error`]: Self::error
+    pub fn connect_error_changed(&self, f: impl Fn(&Self) + 'static) {
+        self.imp().on_error.replace(Some(Box::new(f)));
+    }
+
+    fn error_changed(&self, changed: bool) {
+        if !changed {
+            return;
+        }
+        let view = self.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(view) = view.upgrade()
+                && let Some(f) = view.imp().on_error.borrow().as_ref()
+            {
+                f(&view);
             }
         });
     }
@@ -385,6 +408,12 @@ impl TerminalView {
 
         let motion = gtk::EventControllerMotion::new();
         let view = self.downgrade();
+        motion.connect_enter(move |_, x, y| {
+            if let Some(view) = view.upgrade() {
+                view.with(|i| i.pointer = (x, y));
+            }
+        });
+        let view = self.downgrade();
         motion.connect_motion(move |c, x, y| {
             if let Some(view) = view.upgrade() {
                 view.motion(c, x, y);
@@ -419,6 +448,11 @@ impl TerminalView {
             return glib::Propagation::Proceed;
         };
         let mods = keys::mods(state, num_lock(&event));
+        // A release goes where its press went: not to the program if the
+        // app took the press, or it came before the pane had focus.
+        if !pressed && !self.with(|i| i.pressed.remove(&keycode)) {
+            return glib::Propagation::Stop;
+        }
         // The app's own shortcuts, as GNOME's terminals have them.
         if pressed && mods.ctrl && mods.shift && !mods.alt && !mods.logo {
             match keyval.to_lower() {
@@ -435,6 +469,8 @@ impl TerminalView {
         if pressed
             && mods.shift
             && !mods.ctrl
+            && !mods.alt
+            && !mods.logo
             && matches!(keyval, gdk::Key::Page_Up | gdk::Key::Page_Down)
         {
             let rows = self.with(|i| i.grid.map_or(1, |g| usize::from(g.rows.max(2)) - 1));
@@ -458,7 +494,6 @@ impl TerminalView {
         key = keys::keypad_navigation(key, keyval);
         let action = self.with(|i| {
             if !pressed {
-                i.pressed.remove(&keycode);
                 KeyAction::Release
             } else if i.pressed.insert(keycode) {
                 KeyAction::Press
@@ -500,11 +535,16 @@ impl TerminalView {
     }
 
     fn focus_changed(&self, focused: bool) {
+        // Outside the borrow: an input method may commit what it was
+        // composing as it loses focus.
+        let im = self.with(|i| i.im.clone());
+        if focused {
+            im.focus_in();
+        } else {
+            im.focus_out();
+        }
         self.with(|i| {
-            if focused {
-                i.im.focus_in();
-            } else {
-                i.im.focus_out();
+            if !focused {
                 i.pressed.clear();
             }
             if let Some(b) = &i.block {
@@ -598,7 +638,10 @@ impl TerminalView {
     }
 
     fn motion(&self, controller: &gtk::EventControllerMotion, x: f64, y: f64) {
-        let (mouse, held) = self.with(|i| (i.modes.mouse, i.held));
+        let (mouse, held) = self.with(|i| {
+            i.pointer = (x, y);
+            (i.modes.mouse, i.held)
+        });
         if !mouse {
             return;
         }
@@ -635,10 +678,9 @@ impl TerminalView {
             } else {
                 MouseButton::WheelDown
             };
-            let (x, y) = controller
-                .current_event()
-                .and_then(|e| e.position())
-                .unwrap_or((0.0, 0.0));
+            // The event's position is the surface's: the pointer's over
+            // this widget is the one the motion controller saw last.
+            let (x, y) = self.with(|i| i.pointer);
             let state = controller.current_event_state();
             for _ in 0..steps.unsigned_abs() {
                 if let Some((block, ev)) =
@@ -684,6 +726,17 @@ fn num_lock(event: &gdk::KeyEvent) -> bool {
     event.device().is_some_and(|d| d.is_num_locked())
 }
 
+impl Inner {
+    /// Keeps the outcome of drawing or of a font change: the error, or
+    /// none once one succeeds. Returns whether that changed.
+    fn note(&mut self, r: Result<(), String>) -> bool {
+        let error = r.err();
+        let changed = self.error != error;
+        self.error = error;
+        changed
+    }
+}
+
 /// A pane's state on the main thread.
 pub struct Inner {
     client: Rc<Client>,
@@ -715,6 +768,8 @@ pub struct Inner {
     held: Option<MouseButton>,
     /// Smooth scrolling not yet a whole step.
     scroll_left: f64,
+    /// Where the pointer is over the widget, in logical pixels.
+    pointer: (f64, f64),
     im: gtk::IMMulticontext,
     /// The last drawing failure, for the app to show.
     error: Option<String>,
@@ -722,6 +777,8 @@ pub struct Inner {
 
 mod imp {
     use super::*;
+
+    pub type ErrorHandler = Box<dyn Fn(&super::TerminalView)>;
 
     #[derive(Default)]
     pub struct TerminalView {
@@ -731,6 +788,8 @@ mod imp {
         pub in_filter: Cell<bool>,
         /// What the input method committed while it was.
         pub committed: RefCell<Option<String>>,
+        /// Told when the drawing failure changes.
+        pub on_error: RefCell<Option<ErrorHandler>>,
     }
 
     #[glib::object_subclass]

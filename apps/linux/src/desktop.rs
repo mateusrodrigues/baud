@@ -19,8 +19,8 @@ pub fn interface_settings() -> Option<gio::Settings> {
 }
 
 /// Calls `f` when the desktop's monospace font changes.
-pub fn on_font_changed(settings: &gio::Settings, f: impl Fn() + 'static) {
-    settings.connect_changed(Some(MONOSPACE_KEY), move |_, _| f());
+pub fn on_font_changed(settings: &gio::Settings, f: impl Fn(&gio::Settings) + 'static) {
+    settings.connect_changed(Some(MONOSPACE_KEY), move |s, _| f(s));
 }
 
 /// The screen's resolution for text, in dots per inch: GTK's Xft DPI, which

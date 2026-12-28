@@ -279,17 +279,41 @@ impl AppWindow {
 
         let c = Rc::clone(&client);
         win.banner.connect_button_clicked(move |_| c.retry_now());
-        let v = view.clone();
-        style.connect_dark_notify(move |s| v.set_theme(desktop::theme(s.is_dark())));
+        let w = Rc::downgrade(&win);
+        view.connect_error_changed(move |_| {
+            if let Some(win) = w.upgrade() {
+                win.update_notice();
+            }
+        });
+
+        // Handlers on the app-wide style and GTK settings hold the view
+        // weakly, and go when the window does.
+        let mut globals: Vec<(glib::Object, glib::SignalHandlerId)> = Vec::new();
+        let v = view.downgrade();
+        let id = style.connect_dark_notify(move |s| {
+            if let Some(v) = v.upgrade() {
+                v.set_theme(desktop::theme(s.is_dark()));
+            }
+        });
+        globals.push((style.upcast(), id));
         if let Some(settings) = &interface {
-            let v = view.clone();
-            let s = settings.clone();
-            desktop::on_font_changed(settings, move || v.set_font(desktop::font(Some(&s))));
+            let v = view.downgrade();
+            desktop::on_font_changed(settings, move |s| {
+                if let Some(v) = v.upgrade() {
+                    v.set_font(desktop::font(Some(s)));
+                }
+            });
         }
-        if let Some(settings) = gtk::Settings::default() {
-            let v = view.clone();
-            let s = interface.clone();
-            settings.connect_gtk_xft_dpi_notify(move |_| v.set_font(desktop::font(s.as_ref())));
+        if let Some(gtk_settings) = gtk::Settings::default() {
+            let v = view.downgrade();
+            let s = interface.as_ref().map(|i| i.downgrade());
+            let id = gtk_settings.connect_gtk_xft_dpi_notify(move |_| {
+                if let Some(v) = v.upgrade() {
+                    let s = s.as_ref().and_then(|s| s.upgrade());
+                    v.set_font(desktop::font(s.as_ref()));
+                }
+            });
+            globals.push((gtk_settings.upcast(), id));
         }
 
         let w = Rc::downgrade(&win);
@@ -301,9 +325,13 @@ impl AppWindow {
         });
         // The window owns the controller from here on; closing it drops
         // the client, which sends what was typed and hangs up.
-        let keep = RefCell::new(Some(win));
+        let keep = RefCell::new(Some((win, globals)));
         window.connect_close_request(move |_| {
-            keep.take();
+            if let Some((_win, globals)) = keep.take() {
+                for (object, id) in globals {
+                    object.disconnect(id);
+                }
+            }
             glib::Propagation::Proceed
         });
         view.grab_focus();
@@ -514,6 +542,10 @@ impl AppWindow {
         let Ok(text) = String::from_utf8(data) else {
             return;
         };
+        // Nor can it hold a NUL: GLib would cut the text there.
+        if text.contains('\0') {
+            return;
+        }
         let display = WidgetExt::display(&self.window);
         for selection in &p.selections {
             let clipboard = match selection {

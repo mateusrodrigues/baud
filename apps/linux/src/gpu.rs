@@ -93,17 +93,44 @@ impl Target {
             target_size: (width, height),
             ..*view
         };
-        renderer.draw(&gpu.device, &gpu.queue, &t.view, &view);
+        let read = t.read(gpu, renderer, &view);
+        let stride = t.stride;
+        match read {
+            Ok(bytes) => Ok(gdk::MemoryTexture::new(
+                width as i32,
+                height as i32,
+                GDK_FORMAT,
+                &bytes,
+                stride as usize,
+            )),
+            Err(e) => {
+                // Its buffer may be left mapped, or waiting to be: the next
+                // frame starts with a new one.
+                *target = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Draws `view` and reads the pixels back, rows `stride` bytes apart.
+    fn read(
+        &self,
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        view: &View<'_>,
+    ) -> Result<glib::Bytes, String> {
+        let (width, height) = (self.width, self.height);
+        renderer.draw(&gpu.device, &gpu.queue, &self.view, view);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
-            t.texture.as_image_copy(),
+            self.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &t.buffer,
+                buffer: &self.buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(t.stride),
+                    bytes_per_row: Some(self.stride),
                     rows_per_image: Some(height),
                 },
             },
@@ -114,7 +141,7 @@ impl Target {
             },
         );
         gpu.queue.submit([encoder.finish()]);
-        let slice = t.buffer.slice(..);
+        let slice = self.buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -131,14 +158,8 @@ impl Target {
                 .map_err(|e| format!("reading the pane back from the GPU: {e}"))?;
             glib::Bytes::from(&data[..])
         };
-        t.buffer.unmap();
-        Ok(gdk::MemoryTexture::new(
-            width as i32,
-            height as i32,
-            GDK_FORMAT,
-            &bytes,
-            t.stride as usize,
-        ))
+        self.buffer.unmap();
+        Ok(bytes)
     }
 }
 
