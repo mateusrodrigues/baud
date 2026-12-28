@@ -1,21 +1,17 @@
 //! The local socket: a server on this machine, run by this user.
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use baud_proto::methods::{Framing, Hello, HelloParams, HelloResult, Software};
-use baud_proto::version::SUPPORTED;
-use baud_proto::{ErrorCode, ErrorObject, Message, Outcome, Request, Response};
+use baud_proto::ErrorObject;
+use baud_proto::methods::{Framing, HelloResult, Software};
 
-use super::{Dial, Link, StreamSink, StreamSource};
+use super::{Dial, HelloError, Link, StreamSink, StreamSource, hello};
 use crate::connection::DialError;
-
-/// The longest handshake answer read: as long as a control message may be.
-const MAX_HELLO: u64 = 1 << 20;
 
 /// How long [`LocalDialer`] waits for the handshake's answer. A server that
 /// is there but stuck must not look like one that is slow forever.
@@ -68,6 +64,20 @@ impl From<ConnectError> for DialError {
     }
 }
 
+/// Connects to the socket at `path` and checks that this user runs the
+/// server behind it, and nothing more: the caller does the handshake, or
+/// passes the bytes on for someone else to (`baud proxy`).
+pub fn open(path: &Path) -> Result<UnixStream, ConnectError> {
+    let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            ConnectError::NotListening(path.into())
+        }
+        _ => ConnectError::Io(path.into(), e),
+    })?;
+    check_peer(&stream, path)?;
+    Ok(stream)
+}
+
 /// Connects to the socket at `path`, checks that this user runs the server
 /// behind it, and does the handshake as `client`, asking for `framing`.
 /// Both sides use it from the next byte on. With a `timeout`, a read of the
@@ -78,54 +88,15 @@ pub fn connect(
     framing: Framing,
     timeout: Option<Duration>,
 ) -> Result<(BufReader<UnixStream>, HelloResult), ConnectError> {
-    let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            ConnectError::NotListening(path.into())
-        }
-        _ => ConnectError::Io(path.into(), e),
-    })?;
-    check_peer(&stream, path)?;
-    let failed = |e: String| ConnectError::Handshake(path.into(), e);
-    let io_failed = |e: io::Error| failed(e.to_string());
+    let stream = open(path)?;
+    let io_failed = |e: io::Error| ConnectError::Handshake(path.into(), e.to_string());
     stream.set_read_timeout(timeout).map_err(io_failed)?;
-
-    // The handshake is a line each way, whatever comes after it.
-    let request = Request::call::<Hello>(
-        0,
-        &HelloParams {
-            protocol: SUPPORTED,
-            client,
-            framing,
-        },
-    );
-    let mut line = serde_json::to_string(&request).expect("a request serializes to JSON");
-    line.push('\n');
-    (&stream).write_all(line.as_bytes()).map_err(io_failed)?;
+    let mut writer = stream.try_clone().map_err(io_failed)?;
     let mut reader = BufReader::new(stream);
-    let mut answer = String::new();
-    (&mut reader)
-        .take(MAX_HELLO)
-        .read_line(&mut answer)
-        .map_err(io_failed)?;
-    if !answer.ends_with('\n') {
-        return Err(failed(
-            "the server closed the connection without answering".into(),
-        ));
-    }
-    let response = match Message::parse(&answer) {
-        Ok(Message::Response(r)) => r,
-        Ok(_) => return Err(failed("the answer isn't a response".into())),
-        Err((_, e)) => return Err(failed(format!("a bad message: {}", e.message))),
-    };
-    let hello = match response {
-        Response {
-            outcome: Outcome::Error(e),
-            ..
-        } if e.code == ErrorCode::UnsupportedVersion => return Err(ConnectError::Unsupported(e)),
-        r => r
-            .into_result::<Hello>()
-            .map_err(|e| failed(format!("{} ({})", e.message, e.code.name())))?,
-    };
+    let hello = hello(&mut reader, &mut writer, client, framing).map_err(|e| match e {
+        HelloError::Unsupported(e) => ConnectError::Unsupported(e),
+        e => ConnectError::Handshake(path.into(), e.to_string()),
+    })?;
     reader.get_ref().set_read_timeout(None).map_err(io_failed)?;
     Ok((reader, hello))
 }
@@ -205,6 +176,8 @@ impl Dial for LocalDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baud_proto::ErrorCode;
+    use std::io::{BufRead, Read, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;

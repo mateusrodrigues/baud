@@ -1,13 +1,14 @@
 # baud-cli
 
-The `baud` command: a client of a local Baud server's control plane, for
+The `baud` command: a client of a Baud server's control plane, for
 people and for scripts and agents, and a terminal client (`baud attach`)
 until the native shells land.
 
 Every verb connects to the server's Unix socket,
 `<runtime dir>/baud/<name>.sock`, checks that the server runs as the same
 user, does the `server.hello` handshake and makes its control plane calls
-(see `spec/control-plane.md`).
+(see `spec/control-plane.md`). With `--host`, it reaches a server on
+another machine through ssh instead (see [Other machines](#other-machines)).
 
 For scripts and agents:
 
@@ -71,6 +72,43 @@ Options for every verb:
   `<state dir>/hosts/<machine key>/run`, or
   `~/Library/Application Support/baud/run` on macOS, as the server picks
   it; see `baud_proto::local`).
+- `--host TARGET`, `-H`: the server on another machine, through ssh (see
+  below). `--remote-command COMMAND` goes with it.
+
+## Other machines
+
+`--host` runs every verb, `attach` included, against a server on another
+machine, through your own ssh:
+
+```sh
+baud --host me@build-box session list
+baud -H ssh://me@build-box:2222 attach work
+baud -H build-box --server work run -- make test     # a named server there
+baud -H build-box --remote-command ~/.cargo/bin/baud session list
+```
+
+`TARGET` is `ssh://[user@]host[:port]` or `[user@]host`, where `host` may be
+a `Host` alias from `~/.ssh/config`. baud runs `ssh -T ... -- TARGET 'baud
+proxy'`, and `baud proxy` on the other machine passes the bytes to its local
+server; that server sees a local client of whoever ssh logged in as. ssh
+does all the authenticating, with your keys, agent and config, and may ask
+for a password or passphrase on the terminal. Nothing needs pairing.
+
+- baud must be on the PATH of non-interactive shells there (or name it with
+  `--remote-command`), and a server must be running there (its systemd
+  socket unit starts one on demand).
+- ssh gets `-o ConnectTimeout=10 -o ServerAliveInterval=10 -o
+  ServerAliveCountMax=3`, so a dead link is noticed within about 30 s;
+  these override `~/.ssh/config`. `BAUD_SSH` names another ssh program.
+- `--runtime-dir` is refused with `--host`: baud there finds its own.
+- A shell startup file that prints to stdout there breaks the stream;
+  baud says so.
+- Any failure to reach the server, ssh's own included, exits 4, with ssh's
+  or the proxy's last line of stderr in the message.
+
+`baud proxy` is that other end: it connects to the local server's socket and
+passes stdin and stdout through, unread, until the server closes the
+connection. It isn't meant to be run by hand.
 
 ## Attaching
 

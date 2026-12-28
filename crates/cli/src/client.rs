@@ -1,5 +1,6 @@
-//! A control plane connection to a local server: connect to its socket,
-//! check who is on the other end, do the handshake, then make calls.
+//! A control plane connection to a server: connect to its local socket and
+//! check who is on the other end, or run `ssh host baud proxy` for one on
+//! another machine; do the handshake, then make calls.
 //!
 //! Most verbs keep to one JSON text per line. Verbs that follow events
 //! (`wait`, `events`, `run --wait`) ask for frames in the handshake, since
@@ -8,11 +9,13 @@
 //! CLI subscribes to no pane, so no other frame comes.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::io::{BufRead, Write};
+use std::net::Shutdown;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use baud_client_core::link::local::{self, ConnectError};
+use baud_client_core::link::local;
+use baud_client_core::link::ssh::{self, SshTarget};
 use baud_proto::frame::{self, Frame, ReadError};
 use baud_proto::methods::{Framing, HelloResult, Method, Software};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
@@ -23,9 +26,30 @@ use crate::failure::Failure;
 /// The name the CLI gives in the handshake.
 const CLIENT_NAME: &str = "baud";
 
+/// Where the server is.
+pub enum Target {
+    /// On this machine, at this socket.
+    Local(PathBuf),
+    /// On another machine, through ssh.
+    Ssh(SshTarget),
+}
+
+/// A connection past its handshake, whatever it runs on.
+pub struct Opened {
+    /// The server's bytes: it may hold some that came right behind the
+    /// handshake's answer.
+    pub reader: Box<dyn BufRead + Send>,
+    pub writer: Box<dyn Write + Send>,
+    /// Ends the connection from any thread: a read blocked on it fails.
+    pub stop: Arc<dyn Fn() + Send + Sync>,
+    pub hello: HelloResult,
+}
+
 pub struct Client {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: Box<dyn BufRead + Send>,
+    writer: Box<dyn Write + Send>,
+    /// Ends the connection when the client is dropped (ssh is waited for).
+    _stop: Arc<dyn Fn() + Send + Sync>,
     next_id: i64,
     /// Whether messages go in control frames (after the handshake).
     frames: bool,
@@ -34,20 +58,22 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects to the socket at `path` and does the handshake, asking for
-    /// `framing`. Anything that goes wrong before the handshake succeeds
-    /// counts as an unreachable server, except a server that answers
+    /// Connects to `target` and does the handshake, asking for `framing`.
+    /// Anything that goes wrong before the handshake succeeds counts as an
+    /// unreachable server, except a server that answers
     /// `unsupported_version` (it shares no protocol version with this
     /// build).
-    pub fn connect(path: &Path, framing: Framing) -> Result<(Self, HelloResult), Failure> {
-        let (reader, hello) = connect(path, framing)?;
-        let writer = reader
-            .get_ref()
-            .try_clone()
-            .map_err(|e| Failure::Unreachable(format!("cannot use {}: {e}", path.display())))?;
+    pub fn connect(target: &Target, framing: Framing) -> Result<(Self, HelloResult), Failure> {
+        let Opened {
+            reader,
+            writer,
+            stop,
+            hello,
+        } = connect(target, framing)?;
         let client = Client {
             reader,
             writer,
+            _stop: stop,
             next_id: 1,
             // Both sides switch right after the handshake's response line.
             frames: framing == Framing::Frames,
@@ -205,21 +231,52 @@ impl Client {
     }
 }
 
-/// Connects to the server on the socket at `path` as this CLI, once it is
-/// known to run as this user, and does the handshake.
-pub(crate) fn connect(
-    path: &Path,
-    framing: Framing,
-) -> Result<(BufReader<UnixStream>, HelloResult), Failure> {
+/// Connects to the server at `target` as this CLI and does the handshake:
+/// on the local socket once the server is known to run as this user, or
+/// through ssh, which may ask for a password on the terminal.
+pub(crate) fn connect(target: &Target, framing: Framing) -> Result<Opened, Failure> {
     let me = Software {
         name: CLIENT_NAME.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    local::connect(path, me, framing, None).map_err(|e| match e {
-        // The server is there and works, but can't be used by this build:
-        // restarting it won't help, so this isn't "unreachable".
-        ConnectError::Unsupported(e) => Failure::Rpc(e),
-        // Anything else means no usable server.
-        e => Failure::Unreachable(e.to_string()),
-    })
+    match target {
+        Target::Local(path) => {
+            let (reader, hello) = local::connect(path, me, framing, None).map_err(|e| match e {
+                // The server is there and works, but can't be used by this
+                // build: restarting it won't help, so this isn't
+                // "unreachable".
+                local::ConnectError::Unsupported(e) => Failure::Rpc(e),
+                // Anything else means no usable server.
+                e => Failure::Unreachable(e.to_string()),
+            })?;
+            let clone = || {
+                reader.get_ref().try_clone().map_err(|e| {
+                    Failure::Unreachable(format!("cannot use {}: {e}", path.display()))
+                })
+            };
+            let (writer, stop) = (clone()?, clone()?);
+            Ok(Opened {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                stop: Arc::new(move || {
+                    let _ = stop.shutdown(Shutdown::Both);
+                }),
+                hello,
+            })
+        }
+        Target::Ssh(target) => {
+            let opened = ssh::connect(target, me, framing, None).map_err(|e| match e {
+                ssh::ConnectError::Unsupported(e) => Failure::Rpc(e),
+                ssh::ConnectError::Target(e) => Failure::Usage(e.to_string()),
+                e => Failure::Unreachable(e.to_string()),
+            })?;
+            let process = opened.process;
+            Ok(Opened {
+                reader: Box::new(opened.reader),
+                writer: Box::new(opened.writer),
+                stop: Arc::new(move || process.stop()),
+                hello: opened.hello,
+            })
+        }
+    }
 }

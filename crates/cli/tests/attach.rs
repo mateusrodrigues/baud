@@ -4,7 +4,7 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -104,6 +104,36 @@ impl Server {
             out,
             seen: Vec::new(),
         }
+    }
+
+    /// Starts `baud --json --host far-away attach args...` in a terminal
+    /// of `size`, with a stand-in for ssh that runs the remote command
+    /// here.
+    fn attach_over_ssh(&self, size: PtySize, args: &[&str]) -> Attached {
+        let ssh = self.root.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexec sh -c \"exec $3\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = PtyCommand::new(env!("CARGO_BIN_EXE_baud"));
+        cmd.args(["--host", "far-away", "--remote-command"])
+            .arg(env!("CARGO_BIN_EXE_baud"))
+            .arg("--json")
+            .arg("attach")
+            .args(args)
+            .env("BAUD_SSH", &ssh)
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            .size(size);
+        let (pty, out) = Pty::spawn(&cmd).unwrap();
+        let mut a = Attached {
+            pty,
+            out,
+            seen: Vec::new(),
+        };
+        a.expect("\x1b[!p");
+        a
     }
 
     /// Starts `baud attach` and waits until it drew the block: the
@@ -218,6 +248,20 @@ fn attach_types_resizes_and_detaches() {
     );
     let list = server.ok(&["session", "list"]);
     assert_eq!(list["sessions"][0]["id"], json!(session));
+}
+
+#[test]
+fn attach_through_ssh() {
+    let server = Server::start();
+    server.ok(&["session", "create"]);
+    let mut a = server.attach_over_ssh(PtySize::new(100, 30), &[]);
+    server.wait_for_size(json!({"cols": 100, "rows": 30}));
+    a.type_(b"far\r");
+    a.expect("far\r\nfar\r\n");
+    a.type_(b"\x1c");
+    let (code, out) = a.wait();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(summary(&out)["ended"], json!("detached"));
 }
 
 #[test]

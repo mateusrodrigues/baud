@@ -22,10 +22,8 @@ mod tty;
 mod view;
 
 use std::collections::VecDeque;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, Write};
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -41,7 +39,7 @@ use baud_proto::methods::{Framing, Method, NoParams};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Outcome, Request, Response};
 use serde::Serialize;
 
-use crate::client::connect;
+use crate::client::{Opened, Target, connect};
 use crate::failure::Failure;
 
 use view::Event;
@@ -118,13 +116,13 @@ struct Summary {
 
 /// Runs `baud attach` and returns what goes on stdout once the terminal is
 /// back to normal.
-pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failure> {
+pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Failure> {
     if !tty::is_terminal() {
         return Err(Failure::Usage(
             "baud attach needs a terminal: run it with stdin and stdout on one".into(),
         ));
     }
-    let mut conn = Conn::connect(socket)?;
+    let mut conn = Conn::connect(target)?;
     let session = match args.session {
         Some(s) => s,
         None => only_session(&conn.call::<SessionList>(&NoParams {})?)?,
@@ -174,7 +172,7 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
         thread::spawn(move || view::run(render_rx, tty_now, slot, hint, io::stdout()))
     };
     let writer = conn.writer.clone();
-    let stream = lock(&writer).try_clone();
+    let stop = conn.stop.clone();
     let reader = {
         let shared = shared.clone();
         let wake = wake.clone();
@@ -203,10 +201,8 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
         args.detach_key,
     );
     shared.finish(end);
-    // Stop the reader: shutting the socket ends its read.
-    if let Ok(s) = &stream {
-        let _ = s.shutdown(std::net::Shutdown::Both);
-    }
+    // Stop the reader: ending the connection ends its read.
+    stop();
     let _ = reader.join();
     drop(render_tx);
     let _ = render.join();
@@ -249,7 +245,7 @@ pub fn run(socket: &Path, json: bool, args: AttachArgs) -> Result<String, Failur
 /// attachment.
 fn input_loop(
     shared: &Shared,
-    writer: &Mutex<UnixStream>,
+    writer: &Mutex<Writer>,
     signals: &tty::Signals,
     wake: &tty::Pipe,
     (render, tty_slot): (&SyncSender<Event>, &view::TerminalSize),
@@ -594,7 +590,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn send(writer: &Mutex<UnixStream>, frame: &Frame) -> Result<(), Failure> {
+fn send(writer: &Mutex<Writer>, frame: &Frame) -> Result<(), Failure> {
     let bytes = frame
         .to_bytes()
         .map_err(|e| Failure::Failed(format!("cannot encode a frame: {e:?}")))?;
@@ -603,25 +599,31 @@ fn send(writer: &Mutex<UnixStream>, frame: &Frame) -> Result<(), Failure> {
         .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))
 }
 
+type Writer = Box<dyn Write + Send>;
+
 /// A frames connection to the server.
 struct Conn {
-    reader: BufReader<UnixStream>,
-    writer: Arc<Mutex<UnixStream>>,
+    reader: Box<dyn BufRead + Send>,
+    writer: Arc<Mutex<Writer>>,
+    /// Ends the connection, from any thread.
+    stop: Arc<dyn Fn() + Send + Sync>,
     next_id: i64,
     /// Frames that came while a setup call waited for its response.
     pending: VecDeque<Frame>,
 }
 
 impl Conn {
-    fn connect(path: &Path) -> Result<Self, Failure> {
-        let (reader, _) = connect(path, Framing::Frames)?;
-        let writer = reader
-            .get_ref()
-            .try_clone()
-            .map_err(|e| Failure::Unreachable(format!("cannot use {}: {e}", path.display())))?;
+    fn connect(target: &Target) -> Result<Self, Failure> {
+        let Opened {
+            reader,
+            writer,
+            stop,
+            ..
+        } = connect(target, Framing::Frames)?;
         Ok(Self {
             reader,
             writer: Arc::new(Mutex::new(writer)),
+            stop,
             next_id: 1,
             pending: VecDeque::new(),
         })
