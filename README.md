@@ -40,6 +40,9 @@ cargo run --release -p baud-netsim --example sync_bench
 cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
 ```
 
+Static Linux builds for trying Baud (tarball, deb, rpm), how to verify their
+signatures, and how to build them yourself: [packaging/linux](packaging/linux).
+
 ## License
 
 [MIT](LICENSE)

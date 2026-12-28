@@ -1,0 +1,125 @@
+name: dist
+
+# Linux dogfood artifacts (packaging/linux/): static musl baud-server and
+# baud on libghostty-vt, deb and rpm packages and CycloneDX SBOMs, for
+# x86_64 and aarch64, each built natively on its own runner and
+# smoke-tested from the tarball, the installed deb (Ubuntu) and the
+# installed rpm (Fedora, in a container). Uploaded as the artifacts
+# dist-x86_64 and dist-aarch64.
+#
+# Reusable only: ci.yml calls it when packaging changes and on every push to
+# main (unsigned artifacts, kept 14 days), and release.yml on a server-v*
+# tag, which signs what it builds and publishes a prerelease.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Package version; empty for the crates' own
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Bump these together with their pins in packaging/linux/README.md.
+  CARGO_ZIGBUILD: 0.25.1
+  CARGO_CYCLONEDX: 0.5.10
+  NFPM: 2.49.2
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            nfpm_asset: Linux_x86_64
+            # From nfpm's checksums.txt for the release above.
+            nfpm_sha256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            nfpm_asset: Linux_arm64
+            nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target "$TARGET" --no-self-update
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      # As in ci.yml's ghostty jobs: use Zig's default global cache, which
+      # the cache step below saves.
+      - run: echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/vt/Cargo.toml') }}
+          restore-keys: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-
+      # Also caches ~/.cargo/bin, so the cargo installs below are skipped
+      # when the pinned versions are already there.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The tools' versions too: rust-cache keys on Cargo.lock, not on
+          # what's in ~/.cargo/bin.
+          key: dist-${{ matrix.arch }}-${{ env.CARGO_ZIGBUILD }}-${{ env.CARGO_CYCLONEDX }}
+      - run: |
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD" --locked
+          cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX" --locked
+      - name: Install nfpm
+        env:
+          ASSET: nfpm_${{ env.NFPM }}_${{ matrix.nfpm_asset }}.tar.gz
+          SHA256: ${{ matrix.nfpm_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/$ASSET" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM/$ASSET"
+          echo "$SHA256  $RUNNER_TEMP/$ASSET" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$ASSET" -C "$RUNNER_TEMP/bin" nfpm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build
+        env:
+          BAUD_VERSION: ${{ inputs.version }}
+        run: packaging/linux/build.sh "${{ matrix.arch }}"
+      - name: Smoke-test the tarball
+        run: |
+          mkdir "$RUNNER_TEMP/tarball"
+          tar -xzf target/dist/baud-*-"$TARGET".tar.gz -C "$RUNNER_TEMP/tarball"
+          packaging/linux/smoke-test.sh "$RUNNER_TEMP"/tarball/baud-*
+      - name: Smoke-test the deb
+        run: |
+          sudo apt-get install -y ./target/dist/baud_*.deb
+          dpkg -L baud
+          packaging/linux/smoke-test.sh
+          sudo apt-get remove -y baud
+          test ! -e /usr/bin/baud-server
+      # Fedora's image is multi-arch, so this runs natively on both runners.
+      # The rpm has no dependencies, so no repository is needed. dnf
+      # installs a local package without an OpenPGP signature (with a
+      # warning); plain `rpm -i` refuses it on Fedora 45's rpm unless given
+      # --nosignature.
+      - name: Smoke-test the rpm
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src fedora:latest sh -ec '
+            cat /etc/fedora-release
+            dnf install -y --disablerepo="*" target/dist/baud-*.rpm
+            rpm -ql baud
+            packaging/linux/smoke-test.sh
+            rpm -e baud
+            test ! -e /usr/bin/baud-server
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 14
