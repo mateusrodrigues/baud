@@ -1125,3 +1125,114 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_list_keeps_newer_records_drops_old_ones_and_follows_moves() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let rec = |state: &str, seq: u64| json!({"state": state, "seq": seq});
+    let mut list = sessions(&[("block:1", true)]);
+    list["event_seq"] = json!(10);
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] = json!({"state": "blocked",
+        "records": [{"id": "a", "record": {"state": "blocked", "kind": "question",
+                                           "msg": "ok?", "seq": 1}},
+                    {"id": "b", "record": rec("working", 2)}]});
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    assert_eq!(r.engine.status().records(&b(1)).count(), 2);
+
+    // A block only an event named, which no list has.
+    let changed = |block: &str, id: &str, record: Value| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+               "block": block, "state": "working",
+               "changes": [{"id": id, "record": record}]})
+    };
+    r.event_at(11, changed("block:9", "", rec("working", 1)));
+    assert_eq!(
+        r.engine.status().block_state(&b(9)),
+        Some(StatusState::Working)
+    );
+
+    // Events were lost; while the list is asked for, "b" finishes. The
+    // list was read before that, after "a" was answered and the block
+    // moved to another window.
+    r.control(&json!({"jsonrpc": "2.0", "method": "events.lagged",
+                      "params": {"subscription": 1, "missed": 3}}));
+    let call = r.call_to("session.list");
+    r.event_at(13, changed("block:1", "b", rec("done", 3)));
+    let mut list = sessions(&[("block:1", true)]);
+    list["event_seq"] = json!(12);
+    list["sessions"][0]["active_window"] = json!("window:2");
+    list["sessions"][0]["windows"][0]["id"] = json!("window:2");
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] =
+        json!({"state": "working", "records": [{"id": "b", "record": rec("working", 2)}]});
+    r.answer(&call, list);
+    let status = r.engine.status();
+    let ids: Vec<String> = status
+        .records(&b(1))
+        .map(|(id, r)| format!("{}={:?}", id.as_str(), r.state))
+        .collect();
+    assert_eq!(ids, ["b=Done"]);
+    assert_eq!(
+        status.placement(&b(1)),
+        Some((&SessionId::from("session:1"), &WindowId::from("window:2")))
+    );
+    assert_eq!(status.block_state(&b(9)), None);
+}
+
+#[test]
+fn a_restarted_server_takes_the_old_status_along() {
+    let mut r = Rig::new();
+    r.connect("a");
+    let mut list = sessions(&[("block:1", true)]);
+    list["sessions"][0]["windows"][0]["blocks"][0]["status"] = json!({"state": "working",
+        "records": [{"id": "", "record": {"state": "working", "seq": 1}}]});
+    let call = r.call_to("session.list");
+    r.answer(&call, list);
+    assert_eq!(
+        r.engine.status().block_state(&b(1)),
+        Some(StatusState::Working)
+    );
+    r.engine.disconnected("gone".into());
+    r.connect("b");
+    assert_eq!(r.engine.status().block_state(&b(1)), None);
+}
+
+#[test]
+fn input_the_server_dropped_is_told() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    r.frame(Frame::InputAck {
+        pane: pane(1),
+        offset: 1,
+        outcome: baud_proto::frame::InputOutcome::Dropped,
+    });
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert_eq!(r.engine.take_events(), [discarded]);
+}
+
+#[test]
+fn unacked_input_is_not_sent_again_by_a_device_that_may_only_watch() {
+    let mut r = Rig::live("$ ");
+    r.engine.input(&b(1), key('a')).unwrap();
+    assert_eq!(r.typed(), "a");
+    r.engine.disconnected("gone".into());
+    r.wait(100);
+    if let Some(at) = r.engine.deadline() {
+        r.now = r.now.max(at);
+    }
+    r.wait(0);
+    assert!(r.engine.should_dial());
+    r.engine.connected(hello("a", "read-only"));
+    let sub = r.call_to("block.subscribe");
+    r.answer_subscribe_input(&sub, 2, 100, false, 0);
+    assert_eq!(r.typed(), "");
+    let discarded = Event::InputDiscarded {
+        block: b(1),
+        count: 1,
+    };
+    assert!(r.engine.take_events().contains(&discarded));
+}

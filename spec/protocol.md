@@ -93,10 +93,7 @@ and on loopback unless given an address.
   Clients send nothing but the resync request early. A replayed resync is
   harmless: `server.hello` and `block.subscribe` only add state to their
   connection, which a replay never completes, and change no pane, session
-  or size. An `input_stream` is only read; at most it puts the stream's
-  name in the pane's table of recent streams, as any subscribe naming it
-  does, and a stream pushed out of that table means input not sent again,
-  never input typed twice
+  or size. An `input_stream` is only read: only input makes a stream
   ([data-plane.md](data-plane.md#input-acks)). Besides, the server hands each ticket out once for early data.
 - **Streams**: the client opens one bidirectional stream, the control
   stream: the handshake as a line each way, then control frames both ways

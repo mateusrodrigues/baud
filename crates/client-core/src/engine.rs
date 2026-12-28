@@ -37,7 +37,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use baud_proto::frame::{Frame, PaneHandle};
+use baud_proto::frame::{Frame, InputOutcome, PaneHandle};
 use baud_proto::methods::block::{self, SubscribeResult};
 use baud_proto::methods::client::{
     HostKeyRotated, HostKeyRotatedParams, SetClipboard, SetClipboardParams,
@@ -305,9 +305,9 @@ pub struct Engine {
     listing: bool,
     stale: bool,
     status: StatusModel,
-    /// The `seq` of the last status event applied to each block on this
-    /// connection: a list from before it doesn't undo it.
-    status_seq: HashMap<BlockId, u64>,
+    /// The `seq` of the last status event that changed each record on
+    /// this connection: a list from before it doesn't undo it.
+    status_seq: HashMap<BlockId, HashMap<IdPath, u64>>,
     /// What this engine's input stream names start with: random, so they
     /// don't meet another client's.
     input_prefix: String,
@@ -394,6 +394,9 @@ impl Engine {
         self.hello = Some(hello);
         if restarted {
             self.sessions.forget_programs();
+            // What the programs of the last run reported is over with them.
+            let gone = self.status.clear();
+            self.status_changed(gone);
             let blocks: Vec<BlockId> = self.panes.keys().cloned().collect();
             for block in blocks {
                 self.discard_held(&block);
@@ -479,10 +482,18 @@ impl Engine {
         let Some(stream) = pane.stream.as_mut() else {
             return Ok(());
         };
-        if let Frame::InputAck { offset, .. } = frame {
-            return stream
+        if let Frame::InputAck {
+            offset, outcome, ..
+        } = frame
+        {
+            stream
                 .input_acked(offset)
-                .map_err(|e| ProtocolError(e.to_string()));
+                .map_err(|e| ProtocolError(e.to_string()))?;
+            // The program's input queue was full: what it held is lost.
+            if outcome == InputOutcome::Dropped {
+                self.events.push(Event::InputDiscarded { block, count: 1 });
+            }
+            return Ok(());
         }
         let Applied { update, ack } = stream
             .apply(frame)
@@ -970,7 +981,10 @@ impl Engine {
                 let changes: Vec<StatusChange> =
                     changes.into_iter().filter_map(status_change).collect();
                 let block = BlockId::from(block);
-                self.status_seq.insert(block.clone(), seq);
+                let touched = self.status_seq.entry(block.clone()).or_default();
+                for c in &changes {
+                    touched.insert(c.id.clone(), seq);
+                }
                 let update = self
                     .status
                     .apply(session.into(), window.into(), block, changes);
@@ -1051,8 +1065,16 @@ impl Engine {
         self.label_status();
         if current {
             let have = self.block_ids();
-            let gone: Vec<StatusUpdate> = had
-                .difference(&have)
+            // Blocks gone since the last list, and blocks only status
+            // events ever named.
+            let gone: Vec<BlockId> = had
+                .iter()
+                .chain(self.status.blocks())
+                .filter(|b| !have.contains(*b))
+                .cloned()
+                .collect();
+            let gone: Vec<StatusUpdate> = gone
+                .iter()
                 .filter_map(|b| self.status.remove_block(b))
                 .collect();
             self.status_changed(gone);
@@ -1093,18 +1115,24 @@ impl Engine {
     }
 
     /// Tells the status model what sessions and windows are called.
-    /// Each listed block's status table, where it differs from the model's
-    /// and no status event since the list changed it.
+    /// Each listed block's status table and place, where they differ from
+    /// the model's. A record a status event changed since the list stays
+    /// as that event left it.
     fn listed_status(&mut self, list: &[SessionInfo], event_seq: u64) -> Vec<StatusUpdate> {
         let mut updates = Vec::new();
         for s in list {
             for w in &s.windows {
                 for b in &w.blocks {
                     let block = BlockId::from(b.id.as_str());
-                    if self.status_seq.get(&block).is_some_and(|&n| n > event_seq) {
-                        continue;
-                    }
-                    let records: Vec<(IdPath, StatusRecord)> = b
+                    let newer: HashSet<&IdPath> = self
+                        .status_seq
+                        .get(&block)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&(_, &n)| n > event_seq)
+                        .map(|(id, _)| id)
+                        .collect();
+                    let mut records: Vec<(IdPath, StatusRecord)> = b
                         .status
                         .iter()
                         .flat_map(|st| &st.records)
@@ -1115,18 +1143,24 @@ impl Engine {
                             })?;
                             Some((c.id, c.record?))
                         })
+                        .filter(|(id, _)| !newer.contains(id))
                         .collect();
-                    let same = records.len() == self.status.records(&block).count()
+                    records.extend(
+                        self.status
+                            .records(&block)
+                            .filter(|(id, _)| newer.contains(id))
+                            .map(|(id, r)| (id.clone(), r.clone())),
+                    );
+                    let session = SessionId::from(s.id.as_str());
+                    let window = WindowId::from(w.id.as_str());
+                    let same = (records.is_empty()
+                        || self.status.placement(&block) == Some((&session, &window)))
+                        && records.len() == self.status.records(&block).count()
                         && records
                             .iter()
                             .all(|(id, r)| self.status.record(&block, id) == Some(r));
                     if !same {
-                        updates.push(self.status.replace_block(
-                            SessionId::from(s.id.as_str()),
-                            WindowId::from(w.id.as_str()),
-                            block,
-                            records,
-                        ));
+                        updates.push(self.status.replace_block(session, window, block, records));
                     }
                 }
             }
@@ -1233,6 +1267,7 @@ impl Engine {
         resumed: bool,
         result: Result<SubscribeResult, ErrorObject>,
     ) -> Result<(), ProtocolError> {
+        let may_type = self.may_type().is_ok();
         let Some(pane) = self.panes.get_mut(&block).filter(|p| p.number == number) else {
             // Not watched any more.
             if let Ok(r) = result
@@ -1259,8 +1294,14 @@ impl Engine {
                 }
                 self.handles.insert(stream.handle(), block.clone());
                 let mut stream = stream;
-                // Ahead of input held meanwhile, which goes once live.
-                let (frames, lost) = stream.resend(std::mem::take(&mut pane.unacked));
+                // Ahead of input held meanwhile, which goes once live; a
+                // device that may only watch now sends none of it.
+                let unacked = std::mem::take(&mut pane.unacked);
+                let (frames, lost) = if unacked.is_empty() || may_type {
+                    stream.resend(unacked)
+                } else {
+                    (Vec::new(), true)
+                };
                 self.out.extend(frames);
                 pane.stream = Some(stream);
                 if lost {

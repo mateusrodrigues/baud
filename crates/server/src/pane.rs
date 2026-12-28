@@ -615,10 +615,11 @@ impl PaneInput {
     /// How many bytes of input stream `stream` the pane has dealt with
     /// (queued, dropped or refused): where a client that names it resumes.
     /// 0 for a stream it hasn't seen, or has forgotten (it keeps the
-    /// [`MAX_INPUT_STREAMS`] used last).
+    /// [`MAX_INPUT_STREAMS`] used last). Only input makes a stream, so
+    /// watching never pushes another one out.
     pub fn stream_offset(&self, stream: &str) -> u64 {
         let mut state = self.0.lock();
-        state.stream(stream).done
+        state.known_stream(stream).map_or(0, |s| s.done)
     }
 
     /// Writes the bytes at input offset `offset` of `stream` that the pane
@@ -646,11 +647,13 @@ impl PaneInput {
     }
 
     /// Counts input of `stream` up to `end` dealt with without writing it:
-    /// input the connection may not send.
+    /// input the connection may not send. A stream the pane doesn't know
+    /// isn't made for it, so refused input pushes no other stream out.
     pub fn skip_stream(&self, stream: &str, end: u64) {
         let mut state = self.0.lock();
-        let entry = state.stream(stream);
-        entry.done = entry.done.max(end);
+        if let Some(entry) = state.known_stream(stream) {
+            entry.done = entry.done.max(end);
+        }
     }
 }
 
@@ -740,6 +743,14 @@ struct InputStream {
 }
 
 impl InputState {
+    /// The stream named `name`, if the pane knows it, marked used.
+    fn known_stream(&mut self, name: &str) -> Option<&mut InputStream> {
+        let entry = self.streams.get_mut(name)?;
+        self.uses += 1;
+        entry.used = self.uses;
+        Some(entry)
+    }
+
     /// The stream named `name`, made if it is new.
     fn stream(&mut self, name: &str) -> &mut InputStream {
         self.uses += 1;
@@ -1063,5 +1074,30 @@ impl Drop for PaneState {
         // Runs before the fields drop (and so before the `Pty` kills the
         // program), on a normal stop and while unwinding from a panic alike.
         self.input.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_input_makes_streams_or_pushes_them_out() {
+        let mut state = InputState::default();
+        state.stream("typed").done = 5;
+        // Looking streams up, as subscribes and refused input do, makes
+        // none, so however many there are, "typed" stays.
+        for i in 0..MAX_INPUT_STREAMS * 2 {
+            assert!(state.known_stream(&format!("watch-{i}")).is_none());
+        }
+        assert_eq!(state.streams.len(), 1);
+        assert_eq!(state.known_stream("typed").map(|s| s.done), Some(5));
+        // Input to as many other streams pushes the one used least
+        // recently out.
+        for i in 0..MAX_INPUT_STREAMS {
+            state.stream(&format!("other-{i}"));
+        }
+        assert_eq!(state.streams.len(), MAX_INPUT_STREAMS);
+        assert!(state.known_stream("typed").is_none());
     }
 }

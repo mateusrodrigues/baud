@@ -41,13 +41,10 @@
 //!   and sends the snapshot or the output since `resume`. It writes nothing
 //!   to the pane, resizes nothing and changes no session.
 //! - `input_stream` only reads where the pane stands in that input stream
-//!   (`spec/data-plane.md`, Input acks). The one thing it leaves behind is
-//!   the stream's name in the pane's table of recently used streams, which
-//!   any subscribe naming it would leave too. A replay names the same
-//!   stream as the original, so it can push at most one other stream out
-//!   of the table, and a forgotten stream only means the client sends its
-//!   unacked input to it none of it again: never typed twice. Input itself
-//!   waits for the handshake, which a replay never completes.
+//!   (`spec/data-plane.md`, Input acks): only input makes a stream, so a
+//!   subscribe adds none to the pane's table of recent streams and pushes
+//!   none out. Input itself waits for the handshake, which a replay never
+//!   completes.
 //!
 //! What the server sends back is encrypted with keys that only the client
 //! that made the key share can derive, and a replayed connection never

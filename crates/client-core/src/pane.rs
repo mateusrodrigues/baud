@@ -97,6 +97,10 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+/// The largest input offset a subscription may start at: 2^63 bytes, more
+/// than any stream reaches, so adding input to it never overflows.
+const MAX_INPUT_OFFSET: u64 = 1 << 63;
+
 /// One subscription to a pane.
 #[derive(Debug)]
 pub struct PaneStream {
@@ -118,6 +122,13 @@ impl PaneStream {
     pub fn new(subscribed: &SubscribeResult) -> Result<Self, StreamError> {
         let handle = PaneHandle::new(subscribed.pane)
             .ok_or_else(|| StreamError("the server gave pane handle 0".into()))?;
+        // No stream gets this far, and below it input offsets can't wrap.
+        if subscribed.input_offset > MAX_INPUT_OFFSET {
+            return Err(StreamError(format!(
+                "the server put input at offset {}",
+                subscribed.input_offset
+            )));
+        }
         Ok(Self {
             handle,
             offset: subscribed.offset,
@@ -498,6 +509,22 @@ mod tests {
                 f => panic!("not input: {f:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn input_offsets_that_could_wrap_are_refused() {
+        let at = |input_offset| {
+            PaneStream::new(&SubscribeResult {
+                block: "block:1".into(),
+                pane: 7,
+                offset: 0,
+                snapshot: true,
+                input_offset,
+            })
+        };
+        assert!(at(MAX_INPUT_OFFSET).is_ok());
+        assert!(at(MAX_INPUT_OFFSET + 1).is_err());
+        assert!(at(u64::MAX).is_err());
     }
 
     #[test]

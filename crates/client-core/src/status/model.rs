@@ -428,6 +428,11 @@ impl StatusModel {
         self.session_summary(session).map(|s| s.state)
     }
 
+    /// The blocks with records.
+    pub fn blocks(&self) -> impl Iterator<Item = &BlockId> {
+        self.blocks.keys()
+    }
+
     /// Where the block is, if it has records.
     pub fn placement(&self, block: &BlockId) -> Option<(&SessionId, &WindowId)> {
         self.blocks.get(block).map(|e| (&e.session, &e.window))

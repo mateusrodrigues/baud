@@ -139,9 +139,11 @@ dropped or refused), and the result's `input_offset` says where this
 subscription starts. The client sends again what it sent from there on,
 then what it held while disconnected. The server skips input of a stream it
 has dealt with already, so input that a dropped connection did deliver
-isn't typed twice, even if the old connection is still sending. A pane
-remembers its 64 most recently used streams; a stream it forgot starts
-again at 0. A client that gets an `input_offset` below the input it still
+isn't typed twice, even if the old connection is still sending. A stream
+starts with the first input to it that the connection may type: naming it
+in a subscribe, or input that is refused, makes none, so watching never
+pushes another client's stream out. A pane remembers its 64 most recently
+used streams; a stream it forgot starts again at 0. A client that gets an `input_offset` below the input it still
 holds can't tell what reached the program, and sends none of it again
 rather than risk typing it twice. Streams live as long as the server's
 run: after a restart (another `instance`), every stream starts at 0, and
