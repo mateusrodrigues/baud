@@ -184,7 +184,9 @@ impl SshTarget {
             if !local::is_valid_server_name(server) {
                 return Err(TargetError(format!("invalid server name {server:?}")));
             }
-            command.push_str(" --server ");
+            // One word with its option, so a name that starts with `-`
+            // isn't read as an option of its own.
+            command.push_str(" --server=");
             command.push_str(&shell_quote(server));
         }
         Ok(command)
@@ -229,6 +231,7 @@ fn check_destination(destination: &str) -> Result<(), TargetError> {
         return bad("a host can't hold spaces or control characters");
     }
     match destination.rsplit_once('@') {
+        Some(("", _)) => return bad("an empty user name"),
         Some((_, "")) => return bad("no host after the user name"),
         Some((_, host)) if host.starts_with('-') => return bad("a host can't start with '-'"),
         _ => {}
@@ -593,6 +596,7 @@ mod tests {
             "ssh://-oProxyCommand=evil",
             "ssh://@host",
             "me@",
+            "@host",
             "me@-oProxyCommand=evil",
             "ssh://host:0",
             "ssh://host:99999",
@@ -623,7 +627,7 @@ mod tests {
         t.batch = true;
         let args = args(&t);
         let end = args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(args[end + 1..], ["me@host", "baud proxy --server 'work'"]);
+        assert_eq!(args[end + 1..], ["me@host", "baud proxy --server='work'"]);
         assert!(args[..end].windows(2).any(|w| w == ["-p", "2222"]));
         assert!(args[..end].windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
         assert!(args.contains(&"-T".to_owned()));
@@ -634,6 +638,11 @@ mod tests {
         let mut t = SshTarget::new("host").unwrap();
         t.remote_command = "~/.cargo/bin/baud".into();
         assert_eq!(args(&t).last().unwrap(), "~/.cargo/bin/baud proxy");
+        t.server = Some("-work".into());
+        assert_eq!(
+            args(&t).last().unwrap(),
+            "~/.cargo/bin/baud proxy --server='-work'"
+        );
         t.server = Some("x'; rm -rf ~".into());
         assert!(t.command().is_err());
         t.server = None;

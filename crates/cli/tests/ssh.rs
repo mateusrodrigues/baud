@@ -215,7 +215,7 @@ fn a_named_server_is_asked_for_by_name() {
     assert!(stderr.contains("baud proxy failed"), "{stderr}");
     assert!(stderr.contains("work.sock"), "{stderr}");
     let args = std::fs::read_to_string(&log).unwrap();
-    assert!(args.ends_with(" proxy --server 'work'\n"), "{args}");
+    assert!(args.ends_with(" proxy --server='work'\n"), "{args}");
 }
 
 #[test]

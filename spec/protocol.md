@@ -203,7 +203,7 @@ bytes.
 A client reaches a server on another machine through the user's own ssh: it
 runs `ssh [options] -- [user@]host '<command> proxy'`, where `<command>`
 starts Baud's CLI there (`baud` unless the client is told otherwise), with
-`--server NAME` added for a server other than `default`. `baud proxy`
+`--server=NAME` added for a server other than `default`. `baud proxy`
 connects to that machine's local socket, checks the server's uid as any
 local client does, and passes bytes between it and its own stdin and stdout,
 both ways, without reading them. The client then does the version handshake
