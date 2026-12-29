@@ -782,7 +782,20 @@ impl Engine {
 
     /// The pointer was dragged to `to` ([`Terminal::extend_selection`]).
     pub fn extend_selection(&mut self, block: &BlockId, to: ViewPoint) {
-        self.change_selection(block, |t| t.extend_selection(to));
+        self.change_selection(block, |t| {
+            t.extend_selection(to);
+        });
+    }
+
+    /// A Shift+click: moves the end of the selection to `at`, also of one
+    /// that is out of view or that nothing is selected in yet, or starts one
+    /// there by cell if there is none.
+    pub fn extend_or_select(&mut self, block: &BlockId, at: ViewPoint, rectangular: bool) {
+        self.change_selection(block, |t| {
+            if !t.extend_selection(at) {
+                t.select(at, SelectBy::Cell, rectangular);
+            }
+        });
     }
 
     pub fn clear_selection(&mut self, block: &BlockId) {

@@ -236,8 +236,8 @@ pub trait Terminal {
     fn select(&mut self, at: ViewPoint, by: SelectBy, rectangular: bool);
 
     /// Moves the end of the selection to `to`: the pointer was dragged
-    /// there. Does nothing if there is no selection.
-    fn extend_selection(&mut self, to: ViewPoint);
+    /// there. Does nothing, and returns false, if there is no selection.
+    fn extend_selection(&mut self, to: ViewPoint) -> bool;
 
     fn clear_selection(&mut self);
 

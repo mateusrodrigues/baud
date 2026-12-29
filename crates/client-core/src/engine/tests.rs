@@ -391,6 +391,15 @@ fn selecting_text_is_drawn_and_copied() {
     assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
     assert_eq!(r.engine.selection_text(&b(1)), None);
 
+    // Shift+click starts one if there is none, and grows one that has only
+    // been started.
+    r.engine.extend_or_select(&b(1), at(4, false), false);
+    assert_eq!(r.engine.selection_text(&b(1)), None);
+    r.engine.extend_or_select(&b(1), at(6, true), false);
+    assert_eq!(r.engine.selection_text(&b(1)).as_deref(), Some("two"));
+    r.engine.clear_selection(&b(1));
+    r.engine.take_events();
+
     // Nothing to select in a pane that isn't there.
     r.engine.select(&b(9), at(0, false), SelectBy::Line, false);
     assert_eq!(r.engine.take_events(), []);

@@ -102,13 +102,14 @@ pub(crate) fn start(t: &mut impl Lines, at: ViewPoint, by: SelectBy, rectangular
     }
 }
 
-/// Moves the end of the selection to `to`.
-pub(crate) fn extend(t: &mut impl Lines, to: ViewPoint) {
+/// Moves the end of the selection to `to`, if there is one.
+pub(crate) fn extend(t: &mut impl Lines, to: ViewPoint) -> bool {
     let Some((anchor, _)) = t.tracked() else {
-        return clear(t);
+        clear(t);
+        return false;
     };
     let Some(s) = t.selecting().clone() else {
-        return;
+        return false;
     };
     let head = position(t, to);
     let (cells, right) = match s.by {
@@ -151,10 +152,7 @@ pub(crate) fn extend(t: &mut impl Lines, to: ViewPoint) {
                 right,
                 ..s
             });
-            let seen = on_screen(t);
-            if let Some(s) = t.selecting() {
-                s.seen = seen;
-            }
+            see(t);
         }
         None => {
             t.track(Some((anchor, anchor)), s.rectangular);
@@ -165,11 +163,22 @@ pub(crate) fn extend(t: &mut impl Lines, to: ViewPoint) {
             });
         }
     }
+    true
 }
 
 pub(crate) fn clear(t: &mut impl Lines) {
     if t.selecting().take().is_some() {
         t.track(None, false);
+    }
+}
+
+/// Remembers the selected text on the screen: after the selection changed,
+/// or the screen's height did, which moves lines between it and the
+/// scrollback. [`check`] first for that one.
+pub(crate) fn see(t: &mut impl Lines) {
+    let seen = on_screen(t);
+    if let Some(s) = t.selecting() {
+        s.seen = seen;
     }
 }
 
@@ -240,7 +249,7 @@ pub(crate) fn text(t: &mut impl Lines) -> Option<String> {
             if next.as_ref().is_some_and(|n| ends_in_spacer(&row, n)) {
                 text.pop();
             }
-        } else if row.cells.iter().skip(usize::from(to) + 1).all(blank) {
+        } else if row.cells.iter().skip(usize::from(to) + 1).all(spaces) {
             text.truncate(text.trim_end_matches(' ').len());
         }
         out.push_str(&text);
@@ -373,6 +382,12 @@ fn selected(row: &Row, (from, to): (u16, u16)) -> String {
 
 fn blank(cell: &Cell) -> bool {
     cell.text.is_empty()
+}
+
+/// Whether a cell shows nothing: blank, or a space the program printed,
+/// which not every backend tells apart.
+fn spaces(cell: &Cell) -> bool {
+    blank(cell) || cell.text == " "
 }
 
 /// Whether `row`, which soft-wraps into `next`, ends in the blank cell a

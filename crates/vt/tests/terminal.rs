@@ -690,8 +690,24 @@ fn selects_between_cell_edges<T: Terminal>() {
     );
     t.clear_selection();
     assert_eq!(t.selection_text(), None);
-    t.extend_selection(at(3, 0));
+    assert!(!t.extend_selection(at(3, 0)));
     assert_eq!(t.selection_text(), None);
+    // One that has only been started can be grown.
+    t.select(at(0, 0), SelectBy::Cell, false);
+    assert!(t.extend_selection(at(5, 0)));
+    assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    // Printed spaces after a line's text are left out like blanks, also
+    // when some of them aren't selected.
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(0, 1), at(8, 1)).as_deref(),
+        Some("second")
+    );
+    assert_eq!(drag(&mut t, SelectBy::Cell, at(6, 1), at(8, 1)), None);
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(0, 0), at(6, 0)).as_deref(),
+        Some("hello "),
+        "text follows"
+    );
 }
 
 fn selects_words_and_lines<T: Terminal>() {
@@ -837,6 +853,21 @@ fn a_selection_ends_when_its_text_changes<T: Terminal>() {
     select(&mut t);
     t.resize(Size::new(21, 6));
     assert_eq!(t.selection_text(), None);
+
+    // Scrollback doesn't change, but a taller screen takes lines back.
+    let mut t: T = term_with(10, 3, 1000);
+    t.feed(b"one\r\ntwo\r\nthree");
+    t.select(at(0, 0), SelectBy::Line, false);
+    t.feed(b"\r\nfour\r\nfive");
+    assert_eq!(t.selection_text().as_deref(), Some("one"));
+    t.resize(Size::new(10, 5));
+    assert_eq!(t.selection_text().as_deref(), Some("one"));
+    assert_eq!(
+        highlighted(&mut t, 0),
+        Some((CellPoint::new(0, 0), CellPoint::new(9, 0)))
+    );
+    t.feed(b"\x1b[Hsix");
+    assert_eq!(t.selection_text(), None);
 }
 
 fn a_selection_outlives_trimmed_scrollback<T: Terminal>() {
@@ -851,6 +882,19 @@ fn a_selection_outlives_trimmed_scrollback<T: Terminal>() {
     // Until they do.
     t.feed(&numbered(60..5000));
     assert_eq!(t.selection_text(), None);
+
+    // One whose first line went keeps the rest, from the oldest line left,
+    // also when a backend drops many lines at once (see above).
+    let mut t: T = term_with(10, 3, 50);
+    t.feed(b"top\r\n");
+    t.select(at(1, 0), SelectBy::Cell, false);
+    for n in 0..5000 {
+        t.feed(&numbered(n..n + 1));
+        assert!(t.extend_selection(past(9, 1)), "{n}");
+    }
+    let mut left = texts(&t.scrollback(0..50));
+    left.extend(["l4998".into(), "l4999".into()]);
+    assert_eq!(t.selection_text(), Some(left.join("\n")));
 }
 
 macro_rules! suite {

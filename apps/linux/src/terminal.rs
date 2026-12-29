@@ -680,11 +680,12 @@ impl TerminalView {
                 self.with(|i| {
                     let Some(block) = i.block.clone() else { return };
                     i.selecting = true;
-                    let selected = i.screen.as_ref().is_some_and(|s| s.selection.is_some());
-                    if shift && clicks == 1 && selected {
-                        i.client.extend_selection(block, at);
+                    let block_of_cells = state.contains(gdk::ModifierType::CONTROL_MASK);
+                    // In a program that takes the mouse, Shift is how to
+                    // select at all.
+                    if shift && clicks == 1 && !i.modes.mouse {
+                        i.client.extend_or_select(block, at, block_of_cells);
                     } else {
-                        let block_of_cells = state.contains(gdk::ModifierType::CONTROL_MASK);
                         i.client.select(block, at, by, block_of_cells);
                     }
                 });

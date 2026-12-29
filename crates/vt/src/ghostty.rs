@@ -113,9 +113,12 @@ impl Lines for GhosttyTerminal {
         }
         let hidden = self.scrollback_window().1;
         let pos = |r: &TrackedGridRef<'_>| {
-            let at = r.point(Space::Screen).ok()??;
+            // Trimmed since, with its page or not yet: what is left of the
+            // selection starts at the oldest line.
+            let Some(at) = r.point(Space::Screen).ok()? else {
+                return Some((false, Pos::new(0, 0)));
+            };
             let line = usize::try_from(at.y).ok()?.checked_sub(hidden);
-            // Trimmed since: what is left starts at the oldest line.
             Some((
                 line.is_some(),
                 line.map_or(Pos::new(0, 0), |l| Pos::new(l, at.x)),
@@ -496,9 +499,11 @@ impl Terminal for GhosttyTerminal {
         if size.cols != self.size().cols {
             select::clear(self);
         }
+        select::check(self);
         // Pixel sizes only matter for image protocols and size reports; the
         // client supplies real ones once it has a renderer.
         let _ = self.term.resize(size.cols, size.rows, 0, 0);
+        select::see(self);
     }
 
     fn size(&self) -> Size {
@@ -654,8 +659,8 @@ impl Terminal for GhosttyTerminal {
         select::start(self, at, by, rectangular);
     }
 
-    fn extend_selection(&mut self, to: ViewPoint) {
-        select::extend(self, to);
+    fn extend_selection(&mut self, to: ViewPoint) -> bool {
+        select::extend(self, to)
     }
 
     fn clear_selection(&mut self) {

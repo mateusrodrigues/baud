@@ -17,7 +17,8 @@ start of #43: one window, one pane.
   the input method (IBus, Fcitx, dead keys).
 - Selects text with the pointer: a drag by character, a double click by
   word, a triple click by line, with Ctrl a rectangle, and Shift+click
-  moves the end of the selection. Dragging past the top or bottom scrolls.
+  selects from the last click or moves the end of the selection. Dragging
+  past the top or bottom scrolls.
   The selection follows its text and goes when a program writes over it.
   Ctrl+Shift+C copies it and Ctrl+Shift+V pastes; a middle click pastes
   what was last selected, unless the desktop turns that off.

@@ -156,6 +156,11 @@ impl Client {
         self.post(move |e| e.extend_selection(&block, to));
     }
 
+    /// [`Engine::extend_or_select`].
+    pub fn extend_or_select(&self, block: BlockId, at: ViewPoint, rectangular: bool) {
+        self.post(move |e| e.extend_or_select(&block, at, rectangular));
+    }
+
     /// [`Engine::focus`].
     pub fn focus(&self, block: BlockId, focused: bool) {
         self.post(move |e| e.focus(&block, focused));

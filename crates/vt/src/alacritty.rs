@@ -421,8 +421,10 @@ impl Terminal for AlacrittyTerminal {
         if size.cols != self.size.cols {
             select::clear(self);
         }
+        select::check(self);
         self.term.resize(Dims(size));
         self.size = size;
+        select::see(self);
     }
 
     fn size(&self) -> Size {
@@ -490,8 +492,8 @@ impl Terminal for AlacrittyTerminal {
         select::start(self, at, by, rectangular);
     }
 
-    fn extend_selection(&mut self, to: ViewPoint) {
-        select::extend(self, to);
+    fn extend_selection(&mut self, to: ViewPoint) -> bool {
+        select::extend(self, to)
     }
 
     fn clear_selection(&mut self) {
