@@ -103,9 +103,12 @@ Push relay and distro packaging live in separate repos.
   roll-ups behind badges, blocked prompts), the blocked notification policy
   and rate limiter (`Notifier`), when a pane counts as viewed
   (`ViewTracker`) and sanitizing program text; the engine runs both and
-  tells the server what was viewed. `pairing` pairs this device
-  with a server from its link or words, and `servers` keeps this device's
-  key and the servers it has paired with (0600 files in the per-machine
+  tells the server what was viewed. `preedit` lays the text an input method
+  is composing over a pane's screen, and `reading` is the screen as a
+  screen reader reads it: its text, the units it is read in, and the edits
+  from one screen to the next; every shell maps both to its platform.
+  `pairing` pairs this device with a server from its link or words, and
+  `servers` keeps this device's key and the servers it has paired with (0600 files in the per-machine
   state directory). Its tests run a client
   against a daemon started in the test process. Feature `ghostty` switches
   it to libghostty-vt.
@@ -207,9 +210,10 @@ Outside the crates:
   each session of the local server it is asked to show, with a tab for each
   of the session's windows (`app`), which shows the window's panes where
   the server has them and the dividers to drag (`panes`, over the pixel
-  geometry in `layout`), a pane being the terminal widget (`terminal`: keys from scan codes (`keys`), the input
-  method, the mouse, and selecting, copying and pasting), drawn offscreen
-  with one `baud-render` renderer per window (`canvas`) and handed to GTK
+  geometry in `layout`), a pane being the terminal widget (`terminal`: keys
+  from scan codes (`keys`), the input method and the text it is composing
+  (`compose`), the text screen readers read over AT-SPI (`reader`), the
+  mouse, and selecting, copying and pasting), drawn offscreen with one `baud-render` renderer per window (`canvas`) and handed to GTK
   as a texture (`gpu`), the actions with their shortcuts and menus
   (`menus`), and the desktop's monospace font and dark style (`desktop`).
   Program status shows on the tabs (`badge`; the icons and styles are in

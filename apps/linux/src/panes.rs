@@ -12,6 +12,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 
+use crate::app::pane_title;
 use crate::canvas::{Canvas, PaneEvent};
 use crate::layout::{self, Axis, Divider, PADDING};
 use crate::terminal::TerminalView;
@@ -87,6 +88,10 @@ impl PaneGrid {
                 let above = imp.handles.borrow().first().map(|h| h.widget.clone());
                 pane.holder.insert_before(self, above.as_ref());
                 imp.panes.borrow_mut().push(pane);
+            }
+            if let Some(view) = self.view(&b.id) {
+                let title = pane_title(b);
+                view.update_property(&[gtk::accessible::Property::Label(&title)]);
             }
         }
         self.update_handles(layout::dividers(

@@ -21,6 +21,9 @@ baud-proto = { path = "../proto" }
 baud-vt = { path = "../vt" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# How many cells each character of a preedit takes, as alacritty_terminal
+# counts them.
+unicode-width = "0.2.3"
 
 # Checking that the server on the other end of the local socket runs as this
 # user: SO_PEERCRED on Linux, getpeereid on macOS and the BSDs.

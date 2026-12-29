@@ -44,7 +44,7 @@ use crate::notify::{self, Notifications};
 use crate::panes::{self, Area, PaneGrid};
 use crate::settings::{self, Settings};
 use crate::terminal::TerminalView;
-use crate::{desktop, layout};
+use crate::{compose, desktop, layout};
 
 /// The longest title shown, in characters.
 const MAX_TITLE: usize = 200;
@@ -275,6 +275,13 @@ pub fn title(session: Option<&Session>, block: Option<&Block>) -> String {
     )
 }
 
+/// What a pane is called to those who can't see where it is: its
+/// program's title, else its label.
+pub fn pane_title(block: &Block) -> String {
+    let names = [block.title.as_deref(), block.label.as_deref(), None];
+    shown_name(names, "Terminal")
+}
+
 /// A tab's title: the label a person gave it, else what its focused pane
 /// is called.
 pub fn window_title(window: &Window) -> String {
@@ -503,6 +510,7 @@ impl AppWindow {
             .application(&app.app)
             .title("Baud")
             .build();
+        compose::prepare(&window);
         match Self::build(app, &window, options) {
             Ok(win) => app.windows.borrow_mut().push(Rc::downgrade(&win)),
             Err(e) => {
