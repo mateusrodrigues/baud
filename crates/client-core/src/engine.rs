@@ -58,7 +58,8 @@ use crate::ids::{BlockId, SessionId, WindowId};
 use crate::pane::{Applied, PaneStream, Unacked, Update};
 use crate::session::{Change, Session, SessionModel};
 use crate::status::{
-    App, IdPath, Kind, StatusChange, StatusModel, StatusRecord, StatusState, StatusUpdate,
+    App, IdPath, Kind, Notifier, NotifyAction, NotifyPolicy, StatusChange, StatusModel,
+    StatusRecord, StatusState, StatusUpdate, ViewTracker,
 };
 
 /// How much input a pane holds while it can't be sent, about, in bytes.
@@ -157,9 +158,11 @@ pub enum Event {
     Attached(Option<SessionId>),
     /// The server couldn't attach it as asked.
     AttachFailed(ErrorObject),
-    /// A block's program status changed: for badges, and for
-    /// [`Notifier::on_update`](crate::status::Notifier::on_update).
+    /// A block's program status changed: for badges.
     Status(StatusUpdate),
+    /// Show a desktop notification or take one down
+    /// ([`Engine::set_notify`]).
+    Notify(NotifyAction),
     Pane {
         block: BlockId,
         state: PaneState,
@@ -305,6 +308,8 @@ pub struct Engine {
     listing: bool,
     stale: bool,
     status: StatusModel,
+    notifier: Option<Notifier>,
+    view: ViewTracker,
     /// The `seq` of the last status event that changed each record on
     /// this connection: a list from before it doesn't undo it.
     status_seq: HashMap<BlockId, HashMap<IdPath, u64>>,
@@ -345,6 +350,8 @@ impl Engine {
             listing: false,
             stale: false,
             status: StatusModel::new(),
+            notifier: None,
+            view: ViewTracker::default(),
             status_seq: HashMap::new(),
             input_prefix: random_name(),
             listed_seq: 0,
@@ -366,12 +373,14 @@ impl Engine {
         self.now = self.now.max(now);
         self.connection.tick(self.now);
         self.connection_changed();
+        self.mark_viewed();
     }
 
     /// When to call [`advance`](Self::advance) and
     /// [`should_dial`](Self::should_dial) next, if nothing else happens.
     pub fn deadline(&self) -> Option<Duration> {
-        self.connection.deadline()
+        let viewed = self.view.deadline().filter(|_| self.is_connected());
+        self.connection.deadline().into_iter().chain(viewed).min()
     }
 
     /// Whether to dial now. After a yes, the driver reports
@@ -855,6 +864,37 @@ impl Engine {
         self.events.push(Event::InputRefused { block, why });
     }
 
+    /// Decides which status changes become desktop notifications, in every
+    /// session of the server, by `policy`: they come as
+    /// [`Event::Notify`]. `None`, as at first, decides nothing.
+    ///
+    /// An app with several clients of one server turns this on in one of
+    /// them, or each notification would come once per client.
+    pub fn set_notify(&mut self, policy: Option<NotifyPolicy>) {
+        match (policy, &mut self.notifier) {
+            (Some(p), Some(n)) => n.set_policy(p),
+            (Some(p), none) => {
+                let mut n = Notifier::new(p);
+                n.set_viewing(self.view.current().cloned());
+                *none = Some(n);
+            }
+            (None, n) => {
+                let gone = n.take().map(|mut n| n.clear());
+                self.notify(gone.unwrap_or_default());
+            }
+        }
+    }
+
+    /// The pane the person is looking at: focused, in a visible, active
+    /// window; `None` when there is none. It doesn't notify, and once it
+    /// has been in view for [`VIEWED_AFTER`](crate::status::VIEWED_AFTER)
+    /// the server drops its done and error records.
+    pub fn set_viewing(&mut self, block: Option<BlockId>) {
+        self.view.set(self.now, block.clone());
+        let gone = self.notifier.as_mut().map(|n| n.set_viewing(block));
+        self.notify(gone.unwrap_or_default());
+    }
+
     // ---- Calls ----
 
     fn send<M: Method>(&mut self, params: &M::Params, pending: Pending) {
@@ -1243,12 +1283,45 @@ impl Engine {
     }
 
     fn status_changed(&mut self, updates: impl IntoIterator<Item = StatusUpdate>) {
-        self.events.extend(
-            updates
-                .into_iter()
-                .filter(|u| !u.is_empty())
-                .map(Event::Status),
-        );
+        for update in updates.into_iter().filter(|u| !u.is_empty()) {
+            self.view.on_update(self.now, &self.status, &update);
+            let actions = self
+                .notifier
+                .as_mut()
+                .map(|n| n.on_update(self.now, &self.status, &update));
+            self.events.push(Event::Status(update));
+            self.notify(actions.unwrap_or_default());
+        }
+    }
+
+    fn notify(&mut self, actions: Vec<NotifyAction>) {
+        self.events.extend(actions.into_iter().map(Event::Notify));
+    }
+
+    /// Tells the server once the pane in view counts as viewed, if that
+    /// changes anything there. Without a connection it waits for one.
+    fn mark_viewed(&mut self) {
+        if !self.is_connected() {
+            return;
+        }
+        let Some(block) = self.view.poll(self.now) else {
+            return;
+        };
+        let lasting = self
+            .status
+            .records(&block)
+            .any(|(_, r)| matches!(r.state, StatusState::Done | StatusState::Error));
+        if lasting {
+            let params = block::MarkViewedParams {
+                block: block.to_string(),
+            };
+            // A device that may only watch can't, and needn't hear of it.
+            self.send::<block::MarkViewed>(&params, Pending::Ignored);
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connection.is_connected()
     }
 
     fn send_attach(&mut self) {

@@ -115,10 +115,10 @@ struct Tracked {
 
 /// Decides which status changes become desktop notifications.
 ///
-/// The shell feeds it every [`StatusUpdate`] the [`StatusModel`] returns
-/// ([`on_update`](Self::on_update)) and the pane the person is looking at
-/// ([`set_viewing`](Self::set_viewing)), and carries out the
-/// [`NotifyAction`]s it returns. It holds no timers: time is passed in, and
+/// The [`Engine`](crate::engine::Engine) feeds it every [`StatusUpdate`] the
+/// [`StatusModel`] returns ([`on_update`](Self::on_update)) and the pane the
+/// person is looking at ([`set_viewing`](Self::set_viewing)), and the shell
+/// carries out the [`NotifyAction`]s it returns. It holds no timers: time is passed in, and
 /// nothing is ever shown later than the update that caused it.
 ///
 /// # Policy

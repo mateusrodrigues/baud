@@ -1053,6 +1053,100 @@ fn lists_carry_status_and_titles() {
 }
 
 #[test]
+fn a_blocked_program_notifies_until_its_pane_is_seen() {
+    let mut r = Rig::live("");
+    let status = |state: &str| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+            "block": "block:2", "changes": [{"id": "", "record": {"state": state,
+            "app": "codex", "seq": 1}}]})
+    };
+    let notified = |r: &mut Rig| -> Vec<NotifyAction> {
+        let events = r.engine.take_events().into_iter();
+        events
+            .filter_map(|e| match e {
+                Event::Notify(a) => Some(a),
+                _ => None,
+            })
+            .collect()
+    };
+    // Off until asked for.
+    r.event(status("blocked"));
+    r.event(status("working"));
+    assert_eq!(notified(&mut r), []);
+
+    r.engine.set_notify(Some(NotifyPolicy::default()));
+    r.engine.set_viewing(Some(b(1)));
+    r.event(status("blocked"));
+    let shown = notified(&mut r);
+    let [NotifyAction::Show(n)] = shown.as_slice() else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(n.headline, "codex needs you");
+    assert_eq!(n.record.block, b(2));
+
+    r.engine.set_viewing(Some(b(2)));
+    assert_eq!(notified(&mut r), [NotifyAction::Withdraw(n.id.clone())]);
+
+    // Off again takes down what is up.
+    r.engine.set_viewing(None);
+    r.event(status("working"));
+    r.wait(120_000);
+    r.event(status("blocked"));
+    assert!(matches!(
+        notified(&mut r).as_slice(),
+        [NotifyAction::Show(_)]
+    ));
+    r.engine.set_notify(None);
+    assert!(matches!(
+        notified(&mut r).as_slice(),
+        [NotifyAction::Withdraw(_)]
+    ));
+}
+
+#[test]
+fn a_viewed_pane_is_told_to_the_server_when_that_clears_something() {
+    let mut r = Rig::live("");
+    let status = |state: &str| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+            "block": "block:1", "changes": [{"id": "", "record": {"state": state, "seq": 1}}]})
+    };
+    let told = |r: &mut Rig| -> Vec<Value> {
+        let calls = r.calls().into_iter();
+        calls
+            .filter(|c| c.method == "block.mark_viewed")
+            .map(|c| c.params)
+            .collect()
+    };
+    r.event(status("working"));
+    r.engine.set_viewing(Some(b(1)));
+    let due = r.now + crate::status::VIEWED_AFTER;
+    assert_eq!(r.engine.deadline(), Some(due));
+    r.wait(1000);
+    assert_eq!(told(&mut r), [] as [Value; 0], "nothing to clear");
+
+    // Done while the person watches: cleared a second later.
+    r.event(status("done"));
+    r.wait(999);
+    assert_eq!(told(&mut r), [] as [Value; 0]);
+    r.wait(1);
+    assert_eq!(told(&mut r), [json!({"block": "block:1"})]);
+    r.wait(5000);
+    assert_eq!(told(&mut r), [] as [Value; 0]);
+
+    // Seen while the connection is away: told once it's back.
+    r.event(status("error"));
+    let due = r.now + crate::status::VIEWED_AFTER;
+    r.engine.disconnected("cut".into());
+    r.sent();
+    assert_ne!(r.engine.deadline(), Some(due), "it can't be told now");
+    r.wait(2000);
+    assert_eq!(told(&mut r), [] as [Value; 0]);
+    r.connect("a");
+    r.wait(0);
+    assert_eq!(told(&mut r), [json!({"block": "block:1"})]);
+}
+
+#[test]
 fn what_the_server_says_out_of_turn() {
     let mut r = Rig::live("");
     r.control(&json!({"jsonrpc": "2.0", "id": null,

@@ -1,13 +1,19 @@
-//! The application and its window: a header bar, the connection shown in
-//! place, and a tab for each window of the attached session, with its panes.
+//! The application and its windows: each has a header bar, the connection
+//! shown in place, and a tab for each window of the session it is attached
+//! to, with its panes and what their programs report.
+//!
+//! One process has every window: launching the app again opens another
+//! there. What the windows share, a server's notifications above all, is
+//! there once.
 //!
 //! Which tab is active and which pane has focus are the server's, shared by
 //! every client of the session. Going somewhere shows it at once and tells
 //! the server; going there from elsewhere shows it here.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +23,7 @@ use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event, Refused};
 use baud_client_core::link::local::LocalDialer;
 use baud_client_core::session::{Block, Session, Window};
-use baud_client_core::status::sanitize;
+use baud_client_core::status::{Summary, sanitize};
 use baud_client_core::{BlockId, SessionId, WindowId};
 use baud_proto::ErrorCode;
 use baud_proto::local;
@@ -30,10 +36,13 @@ use baud_proto::methods::session::{
 use baud_proto::methods::{Method, NoParams, Software};
 use gtk::{gdk, gio, glib};
 
+use crate::badge::Badge;
 use crate::canvas::{Canvas, PaneEvent};
 use crate::gpu::Gpu;
 use crate::menus::{self, Action};
+use crate::notify::{self, Notifications};
 use crate::panes::{self, Area, PaneGrid};
+use crate::settings::{self, Settings};
 use crate::terminal::TerminalView;
 use crate::{desktop, layout};
 
@@ -56,7 +65,7 @@ Usage: baud-gtk [--server NAME] [SESSION]
 
 Opens a window on a session of the Baud server on this computer: SESSION
 (an ID, label or position), or else the first session, or a new one if
-there is none.
+there is none. If the app is running already, the window opens there.
 
 Options:
   --server NAME   The local server to connect to (default: default)
@@ -95,17 +104,134 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Optio
     Ok(Some(Options { server, session }))
 }
 
-/// Runs the app until its last window closes.
-pub fn run(options: Options) -> glib::ExitCode {
+/// Runs the app until its last window closes, or, when it is running
+/// already, has that one open the window. The arguments have been checked
+/// with [`parse_args`].
+pub fn run(args: &[String]) -> glib::ExitCode {
+    gio::resources_register_include!("baud.gresource").expect("the resources built in are good");
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        // Each launch is its own window on its own connection, for now.
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
-    app.connect_startup(menus::set_shortcuts);
-    app.connect_activate(move |app| AppWindow::open(app, &options));
-    // The command line was read already.
-    app.run_with_args::<&str>(&[])
+    let baud = Rc::new(App {
+        app: app.clone(),
+        windows: RefCell::default(),
+        notifications: RefCell::default(),
+        settings: Cell::new(Settings::load(&settings::path())),
+    });
+    let b = Rc::clone(&baud);
+    app.connect_startup(move |app| {
+        menus::set_shortcuts(app);
+        b.add_actions();
+    });
+    let b = Rc::clone(&baud);
+    app.connect_command_line(move |_, line| {
+        let args = line.arguments().into_iter().skip(1);
+        match parse_args(args.map(|a| a.to_string_lossy().into_owned())) {
+            Ok(Some(options)) => {
+                AppWindow::open(&b, &options);
+                glib::ExitCode::SUCCESS
+            }
+            Ok(None) | Err(_) => glib::ExitCode::FAILURE,
+        }
+    });
+    app.run_with_args(args)
+}
+
+/// The application: what its windows share.
+struct App {
+    app: adw::Application,
+    windows: RefCell<Vec<Weak<AppWindow>>>,
+    /// By server name; each lives as long as a window on that server does.
+    notifications: RefCell<HashMap<String, Weak<Notifications>>>,
+    settings: Cell<Settings>,
+}
+
+impl App {
+    fn windows(&self) -> Vec<Rc<AppWindow>> {
+        let mut windows = self.windows.borrow_mut();
+        windows.retain(|w| w.strong_count() > 0);
+        windows.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// A server's notifications, started with the first window on it.
+    fn notifications(&self, server: &str, dialer: LocalDialer) -> Rc<Notifications> {
+        let mut all = self.notifications.borrow_mut();
+        if let Some(n) = all.get(server).and_then(Weak::upgrade) {
+            return n;
+        }
+        let finished = self.settings.get().notify_finished;
+        let n = Notifications::start(&self.app, server, dialer, finished);
+        all.insert(server.to_owned(), Rc::downgrade(&n));
+        n
+    }
+
+    fn add_actions(self: &Rc<Self>) {
+        // Behind a notification.
+        let kind = <(String, String, String)>::static_variant_type();
+        let open = gio::SimpleAction::new(notify::OPEN, Some(&kind));
+        let app = Rc::downgrade(self);
+        open.connect_activate(move |_, target| {
+            let target = target.and_then(<(String, String, String)>::from_variant);
+            if let (Some(app), Some((server, session, block))) = (app.upgrade(), target) {
+                app.open_pane(server, session, &block);
+            }
+        });
+        self.app.add_action(&open);
+
+        let on = self.settings.get().notify_finished.to_variant();
+        let finished = gio::SimpleAction::new_stateful(menus::NOTIFY_FINISHED, None, &on);
+        let app = Rc::downgrade(self);
+        finished.connect_change_state(move |action, state| {
+            let (Some(app), Some(on)) = (app.upgrade(), state.and_then(|s| s.get::<bool>())) else {
+                return;
+            };
+            action.set_state(&on.to_variant());
+            app.set_notify_finished(on);
+        });
+        self.app.add_action(&finished);
+    }
+
+    /// Shows a pane, in the window its session has or else in a new one.
+    fn open_pane(self: &Rc<Self>, server: String, session: String, block: &str) {
+        let windows = self.windows();
+        let there = windows.iter().find(|w| {
+            let attached = w.state.borrow().attached.clone();
+            w.notifications.server() == server && attached.is_some_and(|s| s.as_str() == session)
+        });
+        // The session goes to the pane, and its windows with it.
+        let live = self.notifications.borrow().get(&server).cloned();
+        if let Some(n) = live.and_then(|n| n.upgrade()) {
+            n.go_to(block);
+        }
+        match there {
+            Some(w) => w.window.present(),
+            None => AppWindow::open(
+                self,
+                &Options {
+                    server,
+                    session: Some(session),
+                },
+            ),
+        }
+    }
+
+    fn set_notify_finished(&self, on: bool) {
+        let settings = Settings {
+            notify_finished: on,
+        };
+        self.settings.set(settings);
+        for n in self.notifications.borrow().values() {
+            if let Some(n) = n.upgrade() {
+                n.set_finished(on);
+            }
+        }
+        if let Err(e) = settings.save(&settings::path())
+            && let Some(w) = self.windows().iter().find(|w| w.window.is_active())
+        {
+            w.toast(&format!("Can't save your choice: {e}"));
+        }
+    }
 }
 
 /// What the client's thread and the calls tell the window.
@@ -204,8 +330,11 @@ struct AppWindow {
     area: Area,
     canvas: Rc<Canvas>,
     client: Rc<Client>,
+    notifications: Rc<Notifications>,
     tx: async_channel::Sender<Msg>,
     state: RefCell<State>,
+    /// The tabs' badges will be brought up to date.
+    badges_due: Cell<bool>,
     /// The tabs are being made to match the session: what they say
     /// meanwhile isn't the person's doing.
     updating: Cell<bool>,
@@ -245,6 +374,8 @@ struct Page {
     window: WindowId,
     tab: adw::TabPage,
     grid: PaneGrid,
+    /// The program status in it.
+    status: Option<Summary>,
 }
 
 /// The place of a divider being dragged: one call at a time, then one for
@@ -352,13 +483,13 @@ impl<T: PartialEq> Wish<T> {
 }
 
 impl AppWindow {
-    fn open(app: &adw::Application, options: &Options) {
+    fn open(app: &Rc<App>, options: &Options) {
         let window = adw::ApplicationWindow::builder()
-            .application(app)
+            .application(&app.app)
             .title("Baud")
             .build();
-        match Self::build(&window, options) {
-            Ok(()) => {}
+        match Self::build(app, &window, options) {
+            Ok(win) => app.windows.borrow_mut().push(Rc::downgrade(&win)),
             Err(e) => {
                 let page = adw::StatusPage::builder()
                     .icon_name("dialog-error-symbolic")
@@ -375,8 +506,18 @@ impl AppWindow {
         window.present();
     }
 
-    fn build(window: &adw::ApplicationWindow, options: &Options) -> Result<(), String> {
-        let socket = socket_path(&options.server)?;
+    fn build(
+        app: &App,
+        window: &adw::ApplicationWindow,
+        options: &Options,
+    ) -> Result<Rc<Self>, String> {
+        let dialer = LocalDialer {
+            path: socket_path(&options.server)?,
+            client: Software {
+                name: CLIENT_NAME.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        };
         let gpu = Rc::new(Gpu::new().map_err(|e| e.to_string())?);
         let interface = desktop::interface_settings();
         let style = adw::StyleManager::default();
@@ -390,19 +531,9 @@ impl AppWindow {
                 .unwrap_or(u32::MAX),
             ..EngineConfig::default()
         };
-        let client = Rc::new(Client::start(
-            LocalDialer {
-                path: socket,
-                client: Software {
-                    name: CLIENT_NAME.to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                },
-            },
-            config,
-            move |e| {
-                let _ = events.send_blocking(Msg::Core(e));
-            },
-        ));
+        let client = Rc::new(Client::start(dialer.clone(), config, move |e| {
+            let _ = events.send_blocking(Msg::Core(e));
+        }));
         let canvas = Canvas::new(
             Rc::clone(&client),
             gpu,
@@ -475,11 +606,13 @@ impl AppWindow {
             area,
             canvas: Rc::clone(&canvas),
             client: Rc::clone(&client),
+            notifications: app.notifications(&options.server, dialer),
             tx,
             state: RefCell::new(State {
                 wanted: options.session.clone(),
                 ..State::default()
             }),
+            badges_due: Cell::new(false),
             updating: Cell::new(false),
             settling: RefCell::default(),
             toast: Rc::default(),
@@ -500,6 +633,14 @@ impl AppWindow {
         });
         win.connect_tabs();
         win.add_actions();
+        for signal in ["is-active", "suspended"] {
+            let w = Rc::downgrade(&win);
+            window.connect_notify_local(Some(signal), move |_, _| {
+                if let Some(win) = w.upgrade() {
+                    win.update_viewing();
+                }
+            });
+        }
         if let Some(menu) = main_menu.popover() {
             let w = Rc::downgrade(&win);
             menu.connect_closed(move |_| {
@@ -552,16 +693,17 @@ impl AppWindow {
         });
         // The window owns the controller from here on; closing it drops
         // the client, which sends what was typed and hangs up.
-        let keep = RefCell::new(Some((win, globals)));
-        window.connect_close_request(move |_| {
-            if let Some((_win, globals)) = keep.take() {
+        let keep = RefCell::new(Some((Rc::clone(&win), globals)));
+        window.connect_close_request(move |window| {
+            if let Some((win, globals)) = keep.take() {
+                win.notifications.set_viewing(window.id(), None);
                 for (object, id) in globals {
                     object.disconnect(id);
                 }
             }
             glib::Propagation::Proceed
         });
-        Ok(())
+        Ok(win)
     }
 
     fn set_font(&self, settings: Option<&gio::Settings>) {
@@ -579,7 +721,7 @@ impl AppWindow {
         }
     }
 
-    fn handle(&self, msg: Msg) {
+    fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::Core(e) => self.event(e),
             Msg::Listed(Ok(ids)) => match ids.first() {
@@ -630,14 +772,14 @@ impl AppWindow {
 
     /// After a call that moved the view failed: back to where the server
     /// is.
-    fn refused(&self, r: Result<(), CallError>) {
+    fn refused(self: &Rc<Self>, r: Result<(), CallError>) {
         if let Err(e) = r {
             self.toast(&call_error_text(&e));
             self.update_session(true);
         }
     }
 
-    fn event(&self, event: Event) {
+    fn event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Connection(state) => {
                 let connected = state == ConnectionState::Connected;
@@ -693,9 +835,21 @@ impl AppWindow {
                 if count == 1 { "input" } else { "inputs" }
             )),
             Event::ServerError(e) => self.toast(&e.message),
-            // Program status (badges, notifications) and host keys come
-            // with later work.
-            Event::Status(_) | Event::Exited { .. } | Event::HostKeyRotated(_) => {}
+            Event::Status(update) => {
+                let ours = {
+                    let s = self.state.borrow();
+                    let from = update.moved_from.as_ref().map(|(s, _)| s);
+                    s.attached.is_some()
+                        && (s.attached.as_ref() == Some(&update.session)
+                            || s.attached.as_ref() == from)
+                };
+                if ours {
+                    self.badges_soon();
+                }
+            }
+            // Notifications have a client of their own (`notify`); host
+            // keys come with remote servers.
+            Event::Notify(_) | Event::Exited { .. } | Event::HostKeyRotated(_) => {}
         }
     }
 
@@ -728,7 +882,7 @@ impl AppWindow {
     /// Makes the tabs and the panes what the session has. `take_focus` puts
     /// the keyboard in the focused pane wherever it is now; otherwise only
     /// if it is in a pane already, or nowhere.
-    fn update_session(&self, take_focus: bool) {
+    fn update_session(self: &Rc<Self>, take_focus: bool) {
         let (session, shown) = {
             let s = self.state.borrow();
             let Some(session) = s.session() else { return };
@@ -751,16 +905,17 @@ impl AppWindow {
             let page = match at {
                 Some(at) => pages.remove(at),
                 None => {
+                    self.badges_soon();
                     let grid = PaneGrid::new(Rc::clone(&self.canvas));
                     Page {
                         window: w.id.clone(),
                         tab: self.tabs.append(&grid),
                         grid,
+                        status: None,
                     }
                 }
             };
             self.tabs.reorder_page(&page.tab, i as i32);
-            page.tab.set_title(&window_title(w));
             // A tab's panes are watched from the first time it is shown,
             // and stay watched: going back to it is instant, and keeps
             // where it was scrolled to.
@@ -774,6 +929,9 @@ impl AppWindow {
             }
             pages.insert(i, page);
         }
+        for (page, w) in pages.iter().zip(&session.windows) {
+            Badge::new(page.status.as_ref()).show(&page.tab, &window_title(w));
+        }
         self.state.borrow_mut().pages = pages;
         self.updating.set(false);
 
@@ -785,9 +943,56 @@ impl AppWindow {
         self.window.set_title(Some(&title));
         self.report_viewport();
         self.update_notice();
+        self.update_viewing();
         if take_focus {
             self.focus_pane();
         }
+    }
+
+    /// Brings the tabs' badges up to date, once for the many changes that
+    /// may come together.
+    fn badges_soon(self: &Rc<Self>) {
+        if self.badges_due.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(win) = w.upgrade() {
+                win.badges_due.set(false);
+                win.update_badges();
+            }
+        });
+    }
+
+    fn update_badges(&self) {
+        let shown: Vec<WindowId> = {
+            let s = self.state.borrow();
+            s.pages.iter().map(|p| p.window.clone()).collect()
+        };
+        let status: Vec<Option<Summary>> = self
+            .client
+            .with(move |e| shown.iter().map(|w| e.status().window_summary(w)).collect());
+        let mut s = self.state.borrow_mut();
+        let sessions = Arc::clone(&s.sessions);
+        let windows = || sessions.iter().flat_map(|s| &s.windows);
+        for (page, status) in s.pages.iter_mut().zip(status) {
+            page.status = status;
+            if let Some(w) = windows().find(|w| w.id == page.window) {
+                Badge::new(page.status.as_ref()).show(&page.tab, &window_title(w));
+            }
+        }
+    }
+
+    /// Says which pane the person looks at: the one with the focus, while
+    /// the window is active and can be seen. Its programs needn't notify,
+    /// and what they finished has been seen.
+    fn update_viewing(&self) {
+        let looking = self.window.is_active() && !self.window.is_suspended();
+        let block = {
+            let s = self.state.borrow();
+            s.block().filter(|_| looking).map(|b| b.id.clone())
+        };
+        self.notifications.set_viewing(self.window.id(), block);
     }
 
     /// Puts the keyboard in the pane that has the window's focus.
@@ -855,7 +1060,7 @@ impl AppWindow {
     }
 
     /// Shows a tab, for every client of the session.
-    fn go_to_window(&self, window: WindowId) {
+    fn go_to_window(self: &Rc<Self>, window: WindowId) {
         {
             let mut s = self.state.borrow_mut();
             if s.window().is_some_and(|w| w.id == window) {
@@ -876,7 +1081,7 @@ impl AppWindow {
 
     /// Focuses a pane of the window on screen, for every client of the
     /// session.
-    fn go_to_block(&self, block: BlockId) {
+    fn go_to_block(self: &Rc<Self>, block: BlockId) {
         {
             let mut s = self.state.borrow_mut();
             let here = s
@@ -987,7 +1192,7 @@ impl AppWindow {
         }
     }
 
-    fn act(&self, action: Action) {
+    fn act(self: &Rc<Self>, action: Action) {
         let (session, window, block) = {
             let s = self.state.borrow();
             (

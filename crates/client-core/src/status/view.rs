@@ -16,9 +16,9 @@ pub const VIEWED_AFTER: Duration = Duration::from_secs(1);
 /// its done and error records on the server (`block.mark_viewed`), so a glance
 /// while switching tabs doesn't.
 ///
-/// The shell calls [`set`](Self::set) whenever focus or visibility changes,
-/// arms a timer for [`deadline`](Self::deadline), and calls
-/// [`poll`](Self::poll) when it fires. Each stretch of viewing reports its
+/// The [`Engine`](crate::engine::Engine) calls [`set`](Self::set) when the
+/// shell says focus or visibility changed, and [`poll`](Self::poll) at the
+/// [`deadline`](Self::deadline). Each stretch of viewing reports its
 /// block once, and again after each [`StatusUpdate`] that sets a done or
 /// error record in it, passed to [`on_update`](Self::on_update): those
 /// records last until the pane is viewed, so one that appears while the

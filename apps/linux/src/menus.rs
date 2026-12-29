@@ -140,6 +140,9 @@ const TEXT: &[Entry] = &[
 
 const ABOUT: Entry = entry(Action::About, "about", "About Baud", "");
 
+/// The app's switch for notifications from programs that finish or fail.
+pub const NOTIFY_FINISHED: &str = "notify-finished";
+
 /// The window's own shortcuts dialog, which GTK gives an action.
 const SHORTCUTS: (&str, &str) = ("Keyboard Shortcuts", "win.show-help-overlay");
 
@@ -171,6 +174,12 @@ pub fn main_menu() -> gio::Menu {
         &[NewTab, Split(Direction::Right), Split(Direction::Down)],
         &[ClosePane, CloseTab],
     ]);
+    let options = gio::Menu::new();
+    options.append(
+        Some("Notify When Programs Finish"),
+        Some(&format!("app.{NOTIFY_FINISHED}")),
+    );
+    menu.append_section(None, &options);
     let help = gio::Menu::new();
     help.append(Some(SHORTCUTS.0), Some(SHORTCUTS.1));
     append(&help, About);
@@ -271,7 +280,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [3, 2, 2]);
+        assert_eq!(count(main_menu()), [3, 2, 1, 2]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }
