@@ -160,6 +160,12 @@ pub enum Event {
         session: SessionId,
         window: WindowId,
     },
+    /// The session's windows changed places: all of them, in tab order. A
+    /// window made or closed alone doesn't count.
+    WindowOrderChanged {
+        session: SessionId,
+        windows: Vec<WindowId>,
+    },
 
     // Pane state, reported by the block's terminal. Each names the block's
     // session and window as of the publish (see the module docs).
@@ -256,6 +262,7 @@ pub enum EventKind {
     LayoutChanged,
     FocusChanged,
     ActiveWindowChanged,
+    WindowOrderChanged,
     TitleChanged,
     StatusChanged,
     ResumeChanged,
@@ -352,6 +359,7 @@ impl Event {
             Self::LayoutChanged { .. } => EventKind::LayoutChanged,
             Self::FocusChanged { .. } => EventKind::FocusChanged,
             Self::ActiveWindowChanged { .. } => EventKind::ActiveWindowChanged,
+            Self::WindowOrderChanged { .. } => EventKind::WindowOrderChanged,
             Self::TitleChanged { .. } => EventKind::TitleChanged,
             Self::StatusChanged { .. } => EventKind::StatusChanged,
             Self::ResumeChanged { .. } => EventKind::ResumeChanged,
@@ -370,9 +378,9 @@ impl Event {
     /// layout names its window, not every block in it.
     pub fn objects(&self) -> impl Iterator<Item = ObjectId> {
         let ids = match *self {
-            Self::SessionCreated { session } | Self::SessionClosed { session } => {
-                pad([session.into()])
-            }
+            Self::SessionCreated { session }
+            | Self::SessionClosed { session }
+            | Self::WindowOrderChanged { session, .. } => pad([session.into()]),
             Self::WindowCreated { session, window }
             | Self::WindowClosed { session, window }
             | Self::ActiveWindowChanged { session, window }

@@ -130,6 +130,7 @@ pub(super) enum Call {
     NewWindow(proto::NewWindowParams),
     NewSplit(proto::NewSplitParams),
     ResizeBlock(proto::ResizeBlockParams),
+    MoveWindow(proto::MoveWindowParams),
     CloseBlock(proto::CloseBlockParams),
     /// Within `reach`, like `Attach`.
     SelectWindow(proto::SelectWindowParams, Reach),
@@ -558,6 +559,22 @@ impl Core {
                 let session = self.session_of(block);
                 let removed = self.model.close_block(block).map_err(model_error)?;
                 self.closed(session, removed)
+            }
+            Call::MoveWindow(p) => {
+                let window = self.resolve_window_within(&p.window, Reach::All)?;
+                let to = p.to.checked_sub(1).ok_or_else(|| {
+                    ErrorObject::new(ErrorCode::InvalidParams, "`to` counts from 1")
+                })?;
+                self.model
+                    .move_window(window, usize::try_from(to).unwrap_or(usize::MAX))
+                    .map_err(model_error)?;
+                self.commit(Vec::new());
+                let session = self.model.window(window).expect("resolved").session();
+                let windows = self.model.session(session).expect("exists").windows();
+                json(&proto::MoveWindowResult {
+                    session: session.to_string(),
+                    windows: windows.iter().map(ToString::to_string).collect(),
+                })
             }
             Call::SelectWindow(p, reach) => {
                 let window = self.resolve_window_within(&p.window, reach)?;

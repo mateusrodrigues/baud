@@ -604,6 +604,7 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
             json!({"block": "no-such-block", "direction": "right", "delta": 0.1})
         }
         "session.close_block" => json!({"block": "no-such-block"}),
+        "session.move_window" => json!({"window": "no-such-window", "to": 1}),
         // The granted session's one window, already active.
         "session.select_window" => json!({"window": "1"}),
         "session.focus_block" => json!({"block": block}),

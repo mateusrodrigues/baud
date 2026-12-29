@@ -498,6 +498,10 @@ fn server_notifications_validate_and_round_trip() {
         &file,
         &event(json!({"kind": "active_window_changed", "session": "s", "window": "w"})),
     );
+    assert_valid(
+        &file,
+        &event(json!({"kind": "window_order_changed", "session": "s", "windows": ["w", "v"]})),
+    );
     assert_invalid(
         &file,
         &event(json!({"kind": "process_exited", "session": "s"})),

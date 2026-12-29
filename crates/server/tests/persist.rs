@@ -524,6 +524,7 @@ fn random_operations_survive_restarts() {
                     if let Some(w) = rng.pick(&windows) {
                         m.select_window(w).unwrap();
                         let _ = m.focus_direction(w, d);
+                        m.move_window(w, rng.below(4)).unwrap();
                     }
                 }
                 _ => {

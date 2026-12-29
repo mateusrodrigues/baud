@@ -1101,6 +1101,7 @@ impl Engine {
                     | events::Event::LayoutChanged { .. }
                     | events::Event::FocusChanged { .. }
                     | events::Event::ActiveWindowChanged { .. }
+                    | events::Event::WindowOrderChanged { .. }
             )
         {
             self.stale = true;
