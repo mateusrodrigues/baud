@@ -248,6 +248,7 @@ enum Pending {
         number: u64,
         resumed: bool,
     },
+    MarkViewed(BlockId),
     /// Only whether it failed matters, and not much.
     Ignored,
     Caller(Answer),
@@ -463,8 +464,12 @@ impl Engine {
         // Program status stays as it was: the list when the connection is
         // back brings it up to date.
         for (_, pending) in std::mem::take(&mut self.pending) {
-            if let Pending::Caller(answer) = pending {
-                answer(Err(CallError::Disconnected));
+            match pending {
+                Pending::Caller(answer) => answer(Err(CallError::Disconnected)),
+                // The server may not have heard, and the list won't say
+                // anything new that would have it told again.
+                Pending::MarkViewed(block) => self.view.report_again(self.now, &block),
+                _ => {}
             }
         }
     }
@@ -866,15 +871,17 @@ impl Engine {
 
     /// Decides which status changes become desktop notifications, in every
     /// session of the server, by `policy`: they come as
-    /// [`Event::Notify`]. `None`, as at first, decides nothing.
+    /// [`Event::Notify`]. `None`, as at first, decides nothing. What
+    /// programs said before a policy covered it isn't news.
     ///
     /// An app with several clients of one server turns this on in one of
     /// them, or each notification would come once per client.
     pub fn set_notify(&mut self, policy: Option<NotifyPolicy>) {
         match (policy, &mut self.notifier) {
-            (Some(p), Some(n)) => n.set_policy(p),
+            (Some(p), Some(n)) => n.set_policy(p, &self.status),
             (Some(p), none) => {
-                let mut n = Notifier::new(p);
+                let mut n = Notifier::default();
+                n.set_policy(p, &self.status);
                 n.set_viewing(self.view.current().cloned());
                 *none = Some(n);
             }
@@ -963,7 +970,8 @@ impl Engine {
                 Outcome::Result(v) => Ok(v),
                 Outcome::Error(e) => Err(CallError::Server(e)),
             }),
-            Pending::Ignored => {}
+            // A device that may only watch can't, and needn't hear of it.
+            Pending::MarkViewed(_) | Pending::Ignored => {}
             Pending::Events => {
                 if let Outcome::Error(e) = r.outcome {
                     self.events.push(Event::ServerError(e));
@@ -1315,8 +1323,7 @@ impl Engine {
             let params = block::MarkViewedParams {
                 block: block.to_string(),
             };
-            // A device that may only watch can't, and needn't hear of it.
-            self.send::<block::MarkViewed>(&params, Pending::Ignored);
+            self.send::<block::MarkViewed>(&params, Pending::MarkViewed(block));
         }
     }
 

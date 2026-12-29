@@ -78,6 +78,12 @@ impl Notifications {
         &self.server
     }
 
+    /// Tries to connect again, if it isn't connected: there is no banner of
+    /// its own to say so, nor to press Retry Now in.
+    pub fn retry_now(&self) {
+        self.client.retry_now();
+    }
+
     /// Whether programs that finish or fail notify too.
     pub fn set_finished(&self, on: bool) {
         self.client.set_notify(Some(policy(on)));

@@ -80,6 +80,15 @@ pub struct Options {
     pub session: Option<String>,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            server: local::DEFAULT_SERVER.to_owned(),
+            session: None,
+        }
+    }
+}
+
 /// Reads the command line (without the program name). `Ok(None)` means
 /// help or the version was asked for.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
@@ -134,6 +143,12 @@ pub fn run(args: &[String]) -> glib::ExitCode {
             }
             Ok(None) | Err(_) => glib::ExitCode::FAILURE,
         }
+    });
+    // From the desktop, which starts no process of ours for it: go to the
+    // app, whatever it shows.
+    app.connect_activate(move |app| match app.active_window() {
+        Some(window) => window.present(),
+        None => AppWindow::open(&baud, &Options::default()),
     });
     app.run_with_args(args)
 }
@@ -623,8 +638,13 @@ impl AppWindow {
             client.attach(session.clone());
         }
 
-        let c = Rc::clone(&client);
-        win.banner.connect_button_clicked(move |_| c.retry_now());
+        let w = Rc::downgrade(&win);
+        win.banner.connect_button_clicked(move |_| {
+            if let Some(win) = w.upgrade() {
+                win.client.retry_now();
+                win.notifications.retry_now();
+            }
+        });
         let w = Rc::downgrade(&win);
         canvas.connect(move |e| {
             if let Some(win) = w.upgrade() {
@@ -786,6 +806,8 @@ impl AppWindow {
                 self.state.borrow_mut().connection = Some(state);
                 self.update_connection();
                 if connected {
+                    // What works here may do so there again too.
+                    self.notifications.retry_now();
                     self.choose_session();
                 }
             }

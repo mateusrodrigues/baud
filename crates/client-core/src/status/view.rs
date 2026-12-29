@@ -76,6 +76,14 @@ impl ViewTracker {
         }
     }
 
+    /// The report of `block` may have been lost: while it is still the one
+    /// in view, it will be reported again.
+    pub fn report_again(&mut self, now: Duration, block: &BlockId) {
+        if self.current.as_ref() == Some(block) && self.pending.is_none() {
+            self.pending = Some((block.clone(), now));
+        }
+    }
+
     /// The block in view, if any.
     pub fn current(&self) -> Option<&BlockId> {
         self.current.as_ref()

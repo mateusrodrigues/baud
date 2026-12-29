@@ -1144,6 +1144,71 @@ fn a_viewed_pane_is_told_to_the_server_when_that_clears_something() {
     r.connect("a");
     r.wait(0);
     assert_eq!(told(&mut r), [json!({"block": "block:1"})]);
+
+    // Told, but the connection went before the server answered: again.
+    r.engine.disconnected("cut".into());
+    r.connect("a");
+    r.wait(1000);
+    let calls = r.calls();
+    let again: Vec<_> = calls
+        .iter()
+        .filter(|c| c.method == "block.mark_viewed")
+        .collect();
+    let [again] = again.as_slice() else {
+        panic!("{calls:?}");
+    };
+    // Once it has answered, that is that.
+    r.answer(again, json!({}));
+    r.engine.disconnected("cut".into());
+    r.connect("a");
+    r.wait(1000);
+    assert_eq!(told(&mut r), [] as [Value; 0]);
+
+    // Nor again once the person looks elsewhere.
+    r.event(status("done"));
+    r.wait(1000);
+    assert_eq!(told(&mut r).len(), 1);
+    r.engine.set_viewing(None);
+    r.engine.disconnected("cut".into());
+    r.connect("a");
+    r.wait(1000);
+    assert_eq!(told(&mut r), [] as [Value; 0]);
+}
+
+#[test]
+fn what_was_there_before_notifications_were_on_is_not_news() {
+    let mut r = Rig::live("");
+    let status = |block: &str, state: &str, seq: u64| {
+        json!({"kind": "status_changed", "session": "session:1", "window": "window:1",
+            "block": block, "changes": [{"id": "", "record": {"state": state,
+            "app": "codex", "seq": seq}}]})
+    };
+    let notified = |r: &mut Rig| {
+        let events = r.engine.take_events();
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Notify(NotifyAction::Show(_))))
+            .count()
+    };
+    r.event(status("block:1", "blocked", 1));
+    r.event(status("block:2", "done", 1));
+    r.engine.set_notify(Some(NotifyPolicy::default()));
+    r.event(status("block:1", "blocked", 2));
+    assert_eq!(notified(&mut r), 0, "blocked since before");
+
+    // The same for what the person turns on later.
+    r.engine.set_notify(Some(NotifyPolicy {
+        done: true,
+        ..NotifyPolicy::default()
+    }));
+    r.event(status("block:2", "done", 2));
+    assert_eq!(notified(&mut r), 0, "done since before");
+
+    r.event(status("block:1", "working", 3));
+    r.event(status("block:1", "blocked", 4));
+    r.event(status("block:2", "working", 3));
+    r.event(status("block:2", "done", 4));
+    assert_eq!(notified(&mut r), 2);
 }
 
 #[test]
