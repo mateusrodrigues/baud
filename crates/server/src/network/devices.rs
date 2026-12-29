@@ -26,6 +26,7 @@
 //! from the new file if someone did, so a hand edit made meanwhile is kept
 //! (unless it lands in the instant between that check and the rename).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Metadata, OpenOptions};
@@ -252,26 +253,19 @@ impl Devices {
         }
     }
 
-    /// The valid entry of the device with `key`.
-    pub fn entry(&self, key: &PublicKey) -> Option<Entry> {
-        self.loaded()
-            .entries
-            .iter()
-            .find(|e| e.key == *key)
-            .cloned()
-    }
-
     /// Trusts a device that paired. One that is trusted already gets the
     /// new scope (its connections are closed if that changes it) and keeps
     /// its label and the rest of its line. Returns its entry as it is now.
-    pub fn enroll(&self, entry: Entry) -> Result<Entry, ChangeError> {
-        let Some(mut known) = self.entry(&entry.key) else {
-            self.add(&entry)?;
-            return Ok(entry);
-        };
-        self.set_scope(&known.key, entry.scope)?;
-        known.scope = entry.scope;
-        Ok(known)
+    pub fn enroll(&self, entry: &Entry) -> Result<Entry, ChangeError> {
+        // Decided on the file as it is, not on the table, which may be
+        // behind it.
+        let now = RefCell::new(None);
+        self.change(|bytes| {
+            let (new, entry) = edit::enroll(bytes, entry)?;
+            now.replace(Some(entry));
+            Ok(new)
+        })?;
+        Ok(now.into_inner().expect("the edit was made"))
     }
 
     /// Trusts `entry`'s key, appending its line to the file. A key the

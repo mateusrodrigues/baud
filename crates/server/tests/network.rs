@@ -3182,6 +3182,37 @@ async fn a_device_pairs_once_with_a_code() {
     net.stop();
 }
 
+/// Whether a device that pairs is new is decided by the file as it is, not
+/// by the table the server last read from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_goes_by_the_file_as_it_is() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let phone = key(KeyAlgorithm::P256);
+    let both = [(laptop.public_key(), "full"), (phone.public_key(), "input")];
+    let net = Net::start_with(&both, no_poll);
+
+    // Taken out by hand since: it is added again.
+    write_devices(&net.devices, &both[..1]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "input"})).await;
+    let paired = join(&phone, &host.link).await.unwrap();
+    assert_eq!(paired.label.as_str(), "phone");
+    assert_eq!(host.ended().await["outcome"], "paired");
+    let file = std::fs::read_to_string(&net.devices).unwrap();
+    assert!(file.contains(&phone.public_key().to_openssh()), "{file}");
+
+    // Put in by hand since: it gets the new scope, and keeps its label.
+    let tablet = key(KeyAlgorithm::Ed25519);
+    write_devices(&net.devices, &[both[0], (tablet.public_key(), "read-only")]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "input"})).await;
+    let paired = join(&tablet, &host.link).await.unwrap();
+    assert_eq!(
+        (paired.label.as_str(), paired.scope),
+        ("device 1", Scope::Input)
+    );
+    assert_eq!(host.ended().await["outcome"], "paired");
+    net.stop();
+}
+
 /// Five wrong codes end the pairing, and then the right one is no use.
 #[tokio::test(flavor = "multi_thread")]
 async fn five_wrong_codes_end_a_pairing() {

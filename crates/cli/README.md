@@ -105,8 +105,9 @@ used the code: revoke it with the command `baud pair` prints.
   `<state dir>/hosts/<machine key>/client/` (`device_key`, `servers.json`).
   `--name` chooses what the server is called there (default: its host
   name), `--label` what the server calls this machine.
-- Pairing again with a server replaces what was saved for it, which is the
-  way back after its host key changed.
+- Pairing again with a server replaces what was saved for it. After its
+  host key changed, pass `--name NAME` with the name it has here: without
+  it, the new key is saved as another server, such as `NAME-2`.
 - With `--json`, `baud pair` prints two lines: the pairing's link and
   words at once, and how it ended.
 

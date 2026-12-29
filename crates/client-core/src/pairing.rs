@@ -11,7 +11,7 @@ use baud_auth::authorized_devices::Label;
 use baud_transport::pairing as wire;
 
 pub use baud_auth::pairing::{
-    Address, AddressError, Code, Confirmation, Link, LinkError, WORDS, WordsError,
+    Address, AddressError, Code, Confirmation, Link, LinkError, WORDS, WordsError, count_words,
 };
 pub use baud_transport::pairing::{ConnectFailure, Invitation, PairError, Paired};
 

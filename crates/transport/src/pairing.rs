@@ -126,7 +126,8 @@ impl std::error::Error for ExportError {}
 /// its verifier lets through.
 ///
 /// `sessions` is the normal config's session cache, so that devices
-/// connecting meanwhile still resume.
+/// connecting meanwhile still resume. A pairing connection neither puts a
+/// session in it nor resumes one.
 pub fn server_config(
     host: Arc<dyn KeySigner>,
     devices: Arc<dyn DeviceLookup>,
@@ -137,12 +138,48 @@ pub fn server_config(
         Arc::new(PairingDeviceVerifier::new(devices, Arc::clone(&pairing))),
         Arc::new(NotingResolver {
             host: certified_key(host),
-            pairing,
+            pairing: Arc::clone(&pairing),
         }),
     )?;
     config.alpn_protocols = vec![ALPN.to_vec(), PAIR_ALPN.to_vec()];
-    config.session_storage = sessions;
+    config.session_storage = Arc::new(NormalSessions { sessions, pairing });
     Ok(config)
+}
+
+/// The normal session cache, closed to a pairing connection: a session of
+/// a key nobody trusts must not be there to resume, nor push out those of
+/// trusted devices.
+#[derive(Debug)]
+struct NormalSessions {
+    sessions: Arc<dyn StoresServerSessions>,
+    /// Set by [`NotingResolver`], which rustls asks for the host key before
+    /// it looks at any ticket.
+    pairing: Arc<AtomicBool>,
+}
+
+impl NormalSessions {
+    fn open(&self) -> bool {
+        !self.pairing.load(Ordering::SeqCst)
+    }
+}
+
+impl StoresServerSessions for NormalSessions {
+    /// False makes rustls issue no ticket.
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.open() && self.sessions.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.open().then(|| self.sessions.get(key)).flatten()
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.open().then(|| self.sessions.take(key)).flatten()
+    }
+
+    fn can_cache(&self) -> bool {
+        self.open() && self.sessions.can_cache()
+    }
 }
 
 /// Presents the host key, and notes for the verifier whether the client

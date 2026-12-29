@@ -205,7 +205,7 @@ impl Code {
     pub fn from_words(text: &str) -> Result<Self, WordsError> {
         let list = word_list();
         let words: Vec<Zeroizing<String>> = text
-            .split(|c: char| c.is_whitespace() || c == '-' || c == ',')
+            .split(between_words)
             .filter(|w| !w.is_empty())
             .map(|w| Zeroizing::new(w.to_ascii_lowercase()))
             .take(WORDS + 1)
@@ -238,6 +238,15 @@ impl Code {
         }
         Ok(code)
     }
+}
+
+/// How many words [`Code::from_words`] finds in `text`.
+pub fn count_words(text: &str) -> usize {
+    text.split(between_words).filter(|w| !w.is_empty()).count()
+}
+
+fn between_words(c: char) -> bool {
+    c.is_whitespace() || c == '-' || c == ','
 }
 
 /// The `i`th group of 11 bits.

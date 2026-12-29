@@ -121,8 +121,14 @@ impl Pairing {
     /// [`expire`](Self::expire), or `None` if one is open already.
     pub(crate) fn open(&self, offer: Offer, expires: Instant, now: Instant) -> Option<u64> {
         // One that is past its time, but whose timer hasn't run yet, is
-        // over.
+        // over, and so is one whose owner may no longer pair, but hasn't
+        // disconnected yet.
         self.expire_if(|open| open.expires <= now);
+        self.end_if(
+            |open| !(open.offer.allowed)(),
+            PairingOutcome::Cancelled,
+            None,
+        );
         let mut state = self.lock();
         if state.open.is_some() {
             return None;
@@ -462,6 +468,16 @@ mod tests {
         assert!(!o.pairing.expire(o.id) && id != o.id);
         assert!(o.pairing.is_open(late));
         assert!(reports.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_owner_that_may_no_longer_pair_makes_way() {
+        let o = open();
+        o.allowed.store(false, Ordering::SeqCst);
+        let (next, _, _reports) = offer(&o.code, ClientId::new());
+        assert!(o.pairing.open(next, o.start + LIFETIME, o.start).is_some());
+        assert_eq!(o.ended(), [PairingOutcome::Cancelled]);
+        assert!(o.pairing.is_open(o.start));
     }
 
     #[test]

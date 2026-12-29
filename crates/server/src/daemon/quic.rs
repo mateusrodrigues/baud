@@ -799,7 +799,7 @@ fn enroll(
     };
     // Writes a small file. The runtime has another thread for the
     // connections meanwhile.
-    let enrolled = tokio::task::block_in_place(|| ctx.devices.enroll(entry));
+    let enrolled = tokio::task::block_in_place(|| ctx.devices.enroll(&entry));
     let entry = match enrolled {
         Ok(entry) => entry,
         Err(e) => {

@@ -367,7 +367,7 @@ fn read_invitation(
         let n = io::Read::take(&mut *input, 4096)
             .read_line(&mut text)
             .map_err(|e| Failure::Usage(format!("cannot read from stdin: {e}")))?;
-        let words = text.split_whitespace().count();
+        let words = pairing::count_words(&text);
         // The words may come on several lines.
         if n == 0 || Link::looks_like(&text) || (address.is_none() && words > 0) || words >= WORDS {
             break;
@@ -458,8 +458,15 @@ mod tests {
         let i = read(Some("desk"), LINK).unwrap();
         assert_eq!(i.addresses[0].to_string(), "desk:19200");
         assert_eq!(i.addresses.len(), 2);
-        // On one line, or one word a line.
-        for words in [TWELVE.to_owned(), TWELVE.replace(' ', "\n")] {
+        // On one line, or one word a line. It stops at the twelfth, which
+        // on a terminal is all that comes.
+        for words in [
+            TWELVE.to_owned(),
+            TWELVE.replace(' ', "\n"),
+            format!("{TWELVE}\nmore"),
+            format!("{}\nmore", TWELVE.replace(' ', "-")),
+            format!("{}\nmore", TWELVE.replace(' ', ", ")),
+        ] {
             let i = read(Some("desk"), &words).unwrap();
             assert!(i.host.is_none());
             assert_eq!(i.code.to_words().as_str(), TWELVE);

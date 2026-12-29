@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 
 use baud_auth::{KeyAlgorithm, SigningKey};
 use baud_proto::Response;
@@ -232,4 +233,93 @@ async fn a_server_without_the_code_is_not_trusted() {
     let device = signer(KeyAlgorithm::Ed25519);
     let (failed, ()) = tokio::join!(pair(device, &invitation, "phone"), served);
     assert!(matches!(failed, Err(PairError::Impostor)), "{failed:?}");
+}
+
+/// A session cache that counts what is put in it and what is asked of it.
+#[derive(Debug)]
+struct Counting {
+    sessions: Arc<dyn StoresServerSessions>,
+    put: AtomicUsize,
+    asked: AtomicUsize,
+}
+
+impl Counting {
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.put.load(Ordering::SeqCst),
+            self.asked.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl StoresServerSessions for Counting {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.put.fetch_add(1, Ordering::SeqCst);
+        self.sessions.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.sessions.get(key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.sessions.take(key)
+    }
+
+    fn can_cache(&self) -> bool {
+        true
+    }
+}
+
+/// A pairing connection gets no session ticket and can't resume one, even
+/// for a client that wants to; a normal connection made while the server is
+/// pairing does both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_connection_has_no_session_to_resume() {
+    let known = signer(KeyAlgorithm::Ed25519);
+    let mut server = Server::new(vec![known.public_key().clone()]);
+    let counting = Arc::new(Counting {
+        sessions: Arc::clone(&server.sessions),
+        put: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
+    });
+    server.sessions = Arc::clone(&counting) as _;
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let addr = server.endpoint.local_addr().unwrap();
+    let mut tls = normal_client_config(known, vec![server.host.public_key().clone()]).unwrap();
+    let connect = async |tls: &rustls::ClientConfig| {
+        let crypto = quic_client_crypto(tls.clone()).unwrap();
+        let config = quinn::ClientConfig::new(Arc::new(crypto));
+        let connecting = endpoint.connect_with(config, addr, SERVER_NAME).unwrap();
+        let (client, served) = tokio::join!(connecting, server.accept());
+        let (client, served) = (client.unwrap(), served.unwrap());
+        // Tickets come before anything the server sends after them.
+        served
+            .open_uni()
+            .await
+            .unwrap()
+            .write_all(b"x")
+            .await
+            .unwrap();
+        client.accept_uni().await.unwrap();
+        crate::alpn(&served)
+    };
+
+    assert_eq!(connect(&tls).await.as_deref(), Some(ALPN));
+    let (put, asked) = counting.counts();
+    assert!(put > 0);
+    assert_eq!(asked, 0);
+
+    // The client has a ticket now, and offers it (its cache is shared).
+    tls.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+    assert_eq!(connect(&tls).await.as_deref(), Some(PAIR_ALPN));
+    assert_eq!(counting.counts(), (put, 0));
+
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    assert_eq!(connect(&tls).await.as_deref(), Some(ALPN));
+    let (put_after, asked) = counting.counts();
+    assert!(put_after > put);
+    assert_eq!(asked, 1);
 }
