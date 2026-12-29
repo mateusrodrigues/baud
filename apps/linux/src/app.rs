@@ -516,7 +516,8 @@ impl State {
     }
 
     fn arrived(&mut self, at: SessionId) {
-        if self.going.as_ref() == Some(&at) {
+        // It may have left again since, if this is from an earlier trip.
+        if self.asked == self.trips && self.going.as_ref() == Some(&at) {
             self.going = None;
         }
         self.attached = Some(at);
@@ -2022,6 +2023,21 @@ mod tests {
         assert_eq!(s.left(), None);
         s.asked(second, false);
         assert_eq!(s.shown(), Some(&"c".into()));
+    }
+
+    #[test]
+    fn arriving_on_an_earlier_trip_does_not_end_the_last() {
+        // To `b`, to `c`, which was refused, and to `b` again.
+        let mut s = state();
+        let trips = ["b", "c", "b"].map(|to| s.set_off(to.into()));
+        s.asked(trips[0], false);
+        s.arrived("b".into());
+        s.asked(trips[1], false);
+        assert_eq!(s.turned_away(), Refusal::Old);
+        assert_eq!(s.left(), None, "it didn't close");
+        s.asked(trips[2], false);
+        s.arrived("b".into());
+        assert_eq!((s.shown(), &s.going), (Some(&"b".into()), &None));
     }
 
     #[test]
