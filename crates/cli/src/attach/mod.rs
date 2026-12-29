@@ -27,6 +27,7 @@ use std::os::fd::AsFd;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use baud_client_core::link::{FrameSink, FrameSource};
 use baud_client_core::pane::{Applied, PaneStream, Update};
@@ -51,6 +52,10 @@ const FALLBACK_SIZE: CellSize = CellSize { cols: 80, rows: 24 };
 /// How many render events may wait before the reader stops reading (and
 /// so stops acking).
 const RENDER_QUEUE: usize = 64;
+
+/// How long detaching may wait for the server to have the last keys, the
+/// writer included. Longer than a sink takes when it is the only one.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(clap::Args)]
 pub struct AttachArgs {
@@ -202,8 +207,11 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
         args.detach_key,
     );
     shared.finish(end);
-    // What was typed just before the detach key goes out first.
-    lock(&writer).finish();
+    // What was typed just before the detach key goes out first. After a
+    // signal or a failure there is nothing to wait for.
+    if matches!(*lock(&shared.end), Some(End::Detached)) {
+        finish(writer, FINISH_TIMEOUT);
+    }
     // Stop the reader: ending the connection ends its read.
     stop();
     let _ = reader.join();
@@ -593,6 +601,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Waits until the server has what was written, for up to `limit`. On a
+/// thread, as the reader may hold the writer, stuck on a dead connection
+/// until that is stopped.
+fn finish(writer: Arc<Mutex<Writer>>, limit: Duration) {
+    let (done, finished) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        lock(&writer).finish();
+        drop(done);
+    });
+    let _ = finished.recv_timeout(limit);
+}
+
 fn send(writer: &Mutex<Writer>, frame: &Frame) -> Result<(), Failure> {
     lock(writer)
         .write(std::slice::from_ref(frame))
@@ -732,5 +752,27 @@ mod tests {
             data: "aGk=\x07\x1b".into(),
         };
         assert_eq!(osc52(&p), b"\x1b]52;cp;aGk=\x1b\\");
+    }
+
+    #[test]
+    fn a_stuck_writer_does_not_hold_the_detach() {
+        struct Sink(mpsc::Sender<()>);
+        impl FrameSink for Sink {
+            fn write(&mut self, _: &[Frame]) -> io::Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, finished) = mpsc::channel();
+        let writer: Arc<Mutex<Writer>> = Arc::new(Mutex::new(Box::new(Sink(tx))));
+        finish(writer.clone(), Duration::from_secs(60));
+        finished.try_recv().expect("it waited for the sink");
+        // As the reader does while a write of its own hangs.
+        let held = lock(&writer);
+        finish(writer.clone(), Duration::from_millis(20));
+        assert!(finished.try_recv().is_err());
+        drop(held);
     }
 }

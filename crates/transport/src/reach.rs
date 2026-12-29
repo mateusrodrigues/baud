@@ -12,6 +12,7 @@ use baud_auth::Fingerprint;
 use baud_auth::pairing::Address;
 use quinn::{ConnectionError, TransportErrorCode};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::SERVER_NAME;
 use crate::verify::refused_key;
@@ -145,13 +146,8 @@ pub(crate) async fn first(
             let (endpoints, config) = (endpoints.clone(), config.clone());
             let (i, address) = (next, addresses[next].clone());
             attempts.spawn(async move {
-                let reached = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    connect_one(&endpoints, &config, &address),
-                )
-                .await
-                .unwrap_or(Err(Unreached::Timeout));
-                (i, reached)
+                let reached = connect_one(&endpoints, &config, &address, CONNECT_TIMEOUT);
+                (i, reached.await)
             });
             next += 1;
             if head_start.is_zero() && next < addresses.len() {
@@ -188,16 +184,33 @@ pub(crate) async fn first(
     }
 }
 
-/// Connects to one address: to every IP address its name has, at once.
+/// Connects to one address, within `limit`: to every IP address its name
+/// has, at once.
 async fn connect_one(
     endpoints: &Endpoints,
     config: &quinn::ClientConfig,
     address: &Address,
+    limit: Duration,
 ) -> Result<quinn::Connection, Unreached> {
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((address.host(), address.port()))
+    let deadline = Instant::now() + limit;
+    let lookup = tokio::net::lookup_host((address.host(), address.port()));
+    let found: Vec<SocketAddr> = tokio::time::timeout_at(deadline, lookup)
         .await
+        .map_err(|_| Unreached::Timeout)?
         .map_err(|e| Unreached::Other(format!("cannot look it up: {e}")))?
         .collect();
+    connect_any(endpoints, config, found, deadline).await
+}
+
+/// Connects to the first of `found` that completes a handshake. If none
+/// does, says why for the last to fail, unless another host answered at one
+/// of them: that says more than silence at the others, whichever came first.
+async fn connect_any(
+    endpoints: &Endpoints,
+    config: &quinn::ClientConfig,
+    found: Vec<SocketAddr>,
+    deadline: Instant,
+) -> Result<quinn::Connection, Unreached> {
     let mut failure = Unreached::Other("the name has no address".into());
     let mut attempts = JoinSet::new();
     for addr in found {
@@ -211,12 +224,77 @@ async fn connect_one(
             Err(e) => failure = Unreached::Other(e),
         }
     }
-    while let Some(done) = attempts.join_next().await {
-        match done {
-            Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(e)) => failure = e.into(),
-            Err(e) => failure = Unreached::Other(e.to_string()),
+    loop {
+        let done = tokio::time::timeout_at(deadline, attempts.join_next()).await;
+        let (why, last) = match done {
+            Ok(None) => return Err(failure),
+            Ok(Some(Ok(Ok(connection)))) => return Ok(connection),
+            Ok(Some(Ok(Err(e)))) => (e.into(), false),
+            Ok(Some(Err(e))) => (Unreached::Other(e.to_string()), false),
+            Err(_) => (Unreached::Timeout, true),
+        };
+        if !matches!(failure, Unreached::OtherHost(_)) {
+            failure = why;
+        }
+        if last {
+            return Err(failure);
         }
     }
-    Err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
+
+    use super::*;
+    use crate::{DeviceLookup, KeySigner, client_config, quic_client_crypto, quic_server_crypto};
+
+    fn signer() -> Arc<dyn KeySigner> {
+        Arc::new(SigningKey::generate(KeyAlgorithm::Ed25519).unwrap())
+    }
+
+    #[derive(Debug)]
+    struct Nobody;
+
+    impl DeviceLookup for Nobody {
+        fn is_authorized(&self, _: &PublicKey) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silence_at_one_address_does_not_hide_another_host_at_the_other() {
+        let host = signer();
+        let key = host.public_key().fingerprint();
+        let tls = crate::server_config(host, Arc::new(Nobody)).unwrap();
+        let config = quinn::ServerConfig::with_crypto(Arc::new(quic_server_crypto(tls).unwrap()));
+        let server = quinn::Endpoint::server(config, (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let other = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let _ = incoming.await;
+            }
+        });
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let silent = socket.local_addr().unwrap();
+
+        let pinned = signer().public_key().clone();
+        let tls = client_config(signer(), vec![pinned]).unwrap();
+        let config = quinn::ClientConfig::new(Arc::new(quic_client_crypto(tls).unwrap()));
+        let endpoints = Endpoints::bind().unwrap();
+        let reach = async |found: Vec<SocketAddr>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            connect_any(&endpoints, &config, found, deadline)
+                .await
+                .expect_err("connected")
+        };
+        for found in [vec![silent, other], vec![other, silent]] {
+            let why = reach(found).await;
+            assert!(
+                matches!(&why, Unreached::OtherHost(Some(k)) if *k == key),
+                "{why}"
+            );
+        }
+        assert!(matches!(reach(vec![silent]).await, Unreached::Timeout));
+    }
 }

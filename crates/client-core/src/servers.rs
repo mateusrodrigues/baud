@@ -37,6 +37,9 @@ const LOCK: &str = "servers.lock";
 const VERSION: u32 = 1;
 /// The port an address without one gets.
 const DEFAULT_PORT: u16 = baud_transport::DEFAULT_PORT;
+/// The most host keys kept for a server. It has more than one only if it
+/// rotates its key several times before the client connects again.
+const MAX_KEYS: usize = 8;
 /// The largest `servers.json` read.
 const MAX_LEN: u64 = 1 << 20;
 
@@ -211,7 +214,8 @@ impl Servers {
 
     /// A server said that it replaced its host key. Trusts the new key too,
     /// if a key saved for that server signed the change. False, with
-    /// nothing changed, if not.
+    /// nothing changed, if not. Only the newest [`MAX_KEYS`] are kept, so a
+    /// server can't fill the file it shares with the others.
     pub fn rotated(&self, rotation: &Rotation) -> Result<bool, StoreError> {
         let _lock = self.lock()?;
         let mut servers = self.list()?;
@@ -223,6 +227,8 @@ impl Servers {
         };
         if !server.keys.contains(&rotation.key) {
             server.keys.push(rotation.key.clone());
+            let old = server.keys.len().saturating_sub(MAX_KEYS);
+            server.keys.drain(..old);
             self.write(&servers)?;
         }
         Ok(true)
@@ -602,6 +608,17 @@ mod tests {
         assert_eq!(desk().keys, all);
         servers.reached(&desk(), &all[2], address).unwrap();
         assert_eq!(desk().keys, all[2..]);
+        assert_eq!(servers.get("other").unwrap(), other);
+
+        // A server that rotates on and on only pushes its own keys out.
+        let mut newest = c;
+        for _ in 0..MAX_KEYS + 3 {
+            let next = generate();
+            assert!(servers.rotated(&rotation(&newest, &next).unwrap()).unwrap());
+            newest = next;
+        }
+        assert_eq!(desk().keys.len(), MAX_KEYS);
+        assert_eq!(desk().keys.last(), Some(newest.public_key()));
         assert_eq!(servers.get("other").unwrap(), other);
     }
 

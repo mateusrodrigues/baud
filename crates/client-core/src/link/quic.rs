@@ -322,6 +322,18 @@ fn unreached(name: &str, e: ReachError) -> ConnectError {
         }
         ReachError::Unreached(tried) => tried,
     };
+    // Only a server that has proved its host key can say this. It says so
+    // after the handshake, so `greet` is where it shows; should the client
+    // ever hear it earlier, it means the same.
+    let untrusted = |why: &Unreached| match why {
+        Unreached::Connection(e @ quinn::ConnectionError::ApplicationClosed(_)) => {
+            Ended::from(e) == Ended::Untrusted
+        }
+        _ => false,
+    };
+    if tried.iter().any(|(_, why)| untrusted(why)) {
+        return not_trusted(name);
+    }
     // Some other server may have one of its addresses for now, on another
     // network say. If that is all there is, dialing again won't help.
     let fatal = !tried.is_empty()
@@ -348,13 +360,7 @@ fn unreached(name: &str, e: ReachError) -> ConnectError {
 fn refused(name: &str, e: HelloError, ended: Option<Ended>) -> ConnectError {
     match (e, ended) {
         (HelloError::Unsupported(e), _) => ConnectError::Unsupported(e),
-        (_, Some(Ended::Untrusted)) => ConnectError::Failed {
-            message: format!(
-                "{name} doesn't trust this device any more: it was revoked there. Pair with it \
-                 again"
-            ),
-            fatal: true,
-        },
+        (_, Some(Ended::Untrusted)) => not_trusted(name),
         (_, Some(ended)) => ConnectError::Failed {
             message: format!("{name}: {ended}"),
             fatal: false,
@@ -363,6 +369,15 @@ fn refused(name: &str, e: HelloError, ended: Option<Ended>) -> ConnectError {
             message: format!("{name}: handshake failed: {e}"),
             fatal: false,
         },
+    }
+}
+
+fn not_trusted(name: &str) -> ConnectError {
+    ConnectError::Failed {
+        message: format!(
+            "{name} doesn't trust this device any more: it was revoked there. Pair with it again"
+        ),
+        fatal: true,
     }
 }
 
@@ -613,5 +628,37 @@ impl FrameSink for QuicSink {
         let _ = network
             .runtime()
             .block_on(async { tokio::time::timeout(FINISH_TIMEOUT, finished).await });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use baud_auth::pairing::Address;
+    use quinn::{ApplicationClose, ConnectionError};
+
+    use super::*;
+
+    #[test]
+    fn a_refusal_while_connecting_is_final_whatever_other_addresses_said() {
+        let closed = |code: u32| {
+            Unreached::Connection(ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: code.into(),
+                reason: Default::default(),
+            }))
+        };
+        let why = |all: Vec<Unreached>| {
+            let at = |i| Address::parse("10.0.0.1", i).unwrap();
+            let tried = (1..).map(at).zip(all).collect();
+            match unreached("desk", ReachError::Unreached(tried)) {
+                ConnectError::Failed { message, fatal } => (message, fatal),
+                e => panic!("{e}"),
+            }
+        };
+        let (message, fatal) = why(vec![Unreached::Timeout, closed(close::UNAUTHORIZED)]);
+        assert!(message.contains("doesn't trust this device"), "{message}");
+        assert!(fatal);
+        let (message, fatal) = why(vec![closed(close::SHUTDOWN)]);
+        assert!(message.contains("cannot reach desk"), "{message}");
+        assert!(!fatal);
     }
 }
