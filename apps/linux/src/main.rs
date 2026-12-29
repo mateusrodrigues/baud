@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod badge;
+#[cfg(target_os = "linux")]
 mod canvas;
 #[cfg(target_os = "linux")]
 mod desktop;
@@ -16,14 +18,20 @@ mod layout;
 #[cfg(target_os = "linux")]
 mod menus;
 #[cfg(target_os = "linux")]
+mod notify;
+#[cfg(target_os = "linux")]
 mod panes;
+#[cfg(target_os = "linux")]
+mod settings;
 #[cfg(target_os = "linux")]
 mod terminal;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    let options = match app::parse_args(std::env::args().skip(1)) {
-        Ok(Some(o)) => o,
+    // Here, so that mistakes are told where they were typed: the app that
+    // opens the window may be another process.
+    match app::parse_args(std::env::args().skip(1)) {
+        Ok(Some(_)) => {}
         Ok(None) => {
             let help = std::env::args().any(|a| a == "-h" || a == "--help");
             if help {
@@ -37,8 +45,9 @@ fn main() -> std::process::ExitCode {
             eprintln!("baud-gtk: {e}\n\n{}", app::USAGE);
             return std::process::ExitCode::from(2);
         }
-    };
-    let code = app::run(options);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let code = app::run(&args);
     std::process::ExitCode::from(code.get())
 }
 

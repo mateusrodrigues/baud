@@ -99,7 +99,8 @@ Push relay and distro packaging live in separate repos.
   server's status events (per-block records, the block, window and session
   roll-ups behind badges, blocked prompts), the blocked notification policy
   and rate limiter (`Notifier`), when a pane counts as viewed
-  (`ViewTracker`) and sanitizing program text. Its tests run a client
+  (`ViewTracker`) and sanitizing program text; the engine runs both and
+  tells the server what was viewed. Its tests run a client
   against a daemon started in the test process. Feature `ghostty` switches
   it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
@@ -188,15 +189,19 @@ Outside the crates:
 
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
   `apps/linux` (`baud-gtk`) is the GTK4 and libadwaita app, a workspace
-  member that builds to a stub off Linux: one window on a session of the
-  local server, with a tab for each of its windows (`app`), which shows
-  the window's panes where the server has them and the dividers to drag
-  (`panes`, over the pixel geometry in `layout`), a pane being the
-  terminal widget (`terminal`: keys from scan codes (`keys`), the input
+  member that builds to a stub off Linux: one process with a window for
+  each session of the local server it is asked to show, with a tab for each
+  of the session's windows (`app`), which shows the window's panes where
+  the server has them and the dividers to drag (`panes`, over the pixel
+  geometry in `layout`), a pane being the terminal widget (`terminal`: keys from scan codes (`keys`), the input
   method, the mouse, and selecting, copying and pasting), drawn offscreen
   with one `baud-render` renderer per window (`canvas`) and handed to GTK
   as a texture (`gpu`), the actions with their shortcuts and menus
   (`menus`), and the desktop's monospace font and dark style (`desktop`).
+  Program status shows on the tabs (`badge`; the icons and styles are in
+  `data`, compiled in by `build.rs`), and as desktop notifications, decided
+  once per server on a connection of its own (`notify`); `settings` keeps
+  the person's choice of which.
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.

@@ -200,8 +200,13 @@ connects, reconnects or lagged: its `title` (OSC 0 or 2) if it set one,
 its `cwd` (OSC 7, when the server reports them) and its program status
 table (OSC 7501) as `status`: the rolled-up `state` and every record in id
 order (`id` and `record`, as `status_changed` gives them, `seq` included),
-left out when it has no records. Resume records (OSC 7577) stay on the
-server. Both results carry `event_seq`, the `seq` of the last event the
+left out when it has no records. `block.mark_viewed` says a person viewed
+the block: its done and error records go, which reaches every client as a
+`status_changed` event if there were any, and the call succeeds either way.
+It is the only thing a client can change about program status, and doesn't
+count as activity for the size policy. Clients call it once the pane counts
+as viewed ([osc-7501.md](osc-7501.md#clients)). Resume records (OSC 7577)
+stay on the server. Both results carry `event_seq`, the `seq` of the last event the
 server published before it read them. A client that subscribed first can
 skip events at or below it, which the answer already includes, and should
 keep what events above it set even if they came before the answer.
@@ -487,7 +492,7 @@ client's `block.send` somewhere else. Changing the focus or the active
 window (`session.focus_block`, `session.select_window`) counts as sending
 input, like a viewport frame: it changes what every client of the session
 shows, which a viewer may not, and someone who types into a session needs
-it.
+it. So does `block.mark_viewed`, which clears badges for every client.
 
 A per-session grant reaches its own session and nothing else:
 

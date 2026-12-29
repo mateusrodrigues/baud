@@ -353,6 +353,7 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<ApiList>(),
         MethodInfo::of::<ApiDescribe>(),
         MethodInfo::of::<block::Capture>(),
+        MethodInfo::of::<block::MarkViewed>(),
         MethodInfo::of::<block::Scrollback>(),
         MethodInfo::of::<block::SendText>(),
         MethodInfo::of::<block::SetLabel>(),

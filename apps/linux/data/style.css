@@ -1,0 +1,11 @@
+/* Program status on tabs, in the design system's light colours. */
+tabbar tab {
+  -gtk-icon-palette: success #5d666b, warning #b8730a, error #c93c3c;
+}
+tabbar tab spinner {
+  color: #12a594;
+}
+/* The line under a tab that wants attention: only a blocked one does. */
+tabbar tab indicator {
+  background: #b8730a;
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MarkViewedParams",
+  "type": "object",
+  "properties": {
+    "block": {
+      "description": "Target: the block a person viewed.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "block"
+  ]
+}

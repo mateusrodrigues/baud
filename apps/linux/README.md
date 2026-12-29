@@ -2,7 +2,7 @@
 
 `baud-gtk`, Baud's Linux app: a GTK 4 and libadwaita shell over the shared
 client core (`baud-client-core`) and renderer (`baud-render`). It is the
-start of #43: one window on one session, with its tabs and panes.
+start of #43: windows on one session each, with its tabs and panes.
 
 ## What it does so far
 
@@ -43,12 +43,13 @@ start of #43: one window on one session, with its tabs and panes.
 - Follows the desktop: its monospace font setting and text scaling, its
   dark style (Baud Night, else Baud Day), and the screen's scale factor.
 - Puts what a program copies (OSC 52) on the clipboard.
+- Shows on each tab what its programs report, and notifies when one is
+  blocked (below).
 
 Not yet: the sidebar of sessions and hosts, moving tabs (the protocol has no
 call for it, so they can't be dragged) and naming them, scaling a window
-sized for another client, program status badges and notifications (below),
-preferences, remote servers, the preedit shown in the pane, the screen
-read to assistive technology, and Flatpak packaging.
+sized for another client, preferences, remote servers, the preedit shown in
+the pane, the screen read to assistive technology, and Flatpak packaging.
 
 ## Running it
 
@@ -63,6 +64,8 @@ cargo run -p baud-gtk                    # or: cargo run -p baud-gtk -- SESSION
 ```
 
 `--server NAME` picks another local server, as `baud --server` does.
+Launched while it is running, the app opens the window in the process that
+is there: close its windows first to try a new build.
 Feature `ghostty` runs the panes' terminals on libghostty-vt, as the app
 will ship. On other platforms the crate builds to a stub, so the
 workspace still builds there.
@@ -89,26 +92,45 @@ something new are drawn. The panes of a window share one renderer, with its
 fonts and glyph atlas (`canvas`). Handing GTK the GPU texture itself as a dmabuf
 (which GTK 4.14 takes) would save the copy.
 
-## Program status, for the shell
+## Program status
 
-The logic is in `baud-client-core`'s `status` module; the shell only draws
-it and calls the platform. When the shell exists (#67 left this part for
-it), it should:
+What programs report about themselves (OSC 7501, or OSC 9;4 progress) shows
+on the tab they run in: a spinner while one works, with its percentage after
+the title, and an icon once it is blocked, has failed or is done. The most
+urgent of a tab's panes speaks for it, and the tooltip says it in words.
+The icons and their colours are the design system's StatusIndicator, as
+symbolic icons and a stylesheet built into the program (`data`, `badge`);
+the spinner is the platform's. An idle program shows nothing.
 
-- Feed each status event to a `StatusModel` (one per server connection),
-  and every `StatusUpdate` it returns to a `Notifier`. Feed block moves and
-  closes, session and window labels and the host name too.
-- Draw the design system's StatusIndicator from `block_summary`,
-  `window_summary` (tab indicators on `AdwTabPage`) and `session_summary`
-  (sidebar rows), with `Summary::accessible_label` as the accessible name.
-- Tell the `Notifier` and a `ViewTracker` which pane is focused in a
-  visible, active window (`None` when the window is hidden, unfocused or the
-  screen locks), pass it every `StatusUpdate` too (`ViewTracker::on_update`),
-  and arm a GLib timeout for `ViewTracker::deadline`.
-- Carry out `NotifyAction`s with `GNotification`:
-  `g_application_send_notification` with the `NotificationId` as the id,
-  the headline as title and the origin as body, priority `HIGH` for
-  `Urgency::Interrupt` and `LOW` for `Quiet`, a default action that focuses
-  the pane, and `g_application_withdraw_notification` for `Withdraw`.
-- Pass a monotonic time (`g_get_monotonic_time`, as a `Duration` since
-  start-up) to every call that takes `now`.
+A blocked program also sends a desktop notification, unless its pane is the
+one with the focus in the active window. Clicking it goes to the pane, in
+the window its session has or else in a new one. The notification goes when
+the program has its answer, when the pane is seen, or when the app closes.
+At most one per session comes in a minute, and three in all: past that, the
+badge has to do. Programs that finish or fail notify, quietly, only if
+"Notify When Programs Finish" is on in the main menu (kept in
+`$XDG_CONFIG_HOME/baud/gtk.ini`).
+
+The rules are the client core's (`status`), and it applies them: the shell
+says which pane is looked at (`Client::set_viewing`), shows and withdraws
+what `Event::Notify` says, and the core tells the server when a pane has
+been seen, which clears "done" and "error" for every client. The app does
+that on one connection per server that is attached to no session
+(`notify`), so notifications come once however many windows are open, and
+from sessions that no window shows.
+
+GNOME shows notifications only from apps it knows, by their desktop entry.
+Until there are packages, install it next to the program:
+
+```sh
+cargo build --release -p baud-gtk
+install -Dm755 target/release/baud-gtk ~/.local/bin/baud-gtk
+mkdir -p ~/.local/share/applications
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/baud-gtk|" \
+  apps/linux/data/io.github.mateusrodrigues.Baud.desktop \
+  > ~/.local/share/applications/io.github.mateusrodrigues.Baud.desktop
+```
+
+Other desktops need nothing. A tab and a notification don't say which of
+several panes is the blocked one; clicking the notification goes there.
+Answering from the notification comes with quick replies (#68).

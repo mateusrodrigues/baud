@@ -13,12 +13,12 @@ pub const VIEWED_AFTER: Duration = Duration::from_secs(1);
 
 /// Tells when the pane the person is looking at counts as viewed: focused,
 /// in a visible, active window, for [`VIEWED_AFTER`]. Viewing a pane clears
-/// its done and error records on the server (the "viewed" call, not in the
-/// protocol yet), so a glance while switching tabs doesn't.
+/// its done and error records on the server (`block.mark_viewed`), so a glance
+/// while switching tabs doesn't.
 ///
-/// The shell calls [`set`](Self::set) whenever focus or visibility changes,
-/// arms a timer for [`deadline`](Self::deadline), and calls
-/// [`poll`](Self::poll) when it fires. Each stretch of viewing reports its
+/// The [`Engine`](crate::engine::Engine) calls [`set`](Self::set) when the
+/// shell says focus or visibility changed, and [`poll`](Self::poll) at the
+/// [`deadline`](Self::deadline). Each stretch of viewing reports its
 /// block once, and again after each [`StatusUpdate`] that sets a done or
 /// error record in it, passed to [`on_update`](Self::on_update): those
 /// records last until the pane is viewed, so one that appears while the
@@ -73,6 +73,14 @@ impl ViewTracker {
         });
         if lasting {
             self.pending = Some((update.block.clone(), now));
+        }
+    }
+
+    /// The report of `block` may have been lost: while it is still the one
+    /// in view, it will be reported again.
+    pub fn report_again(&mut self, now: Duration, block: &BlockId) {
+        if self.current.as_ref() == Some(block) && self.pending.is_none() {
+            self.pending = Some((block.clone(), now));
         }
     }
 

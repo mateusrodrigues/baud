@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Baud
+GenericName=Terminal
+Comment=Terminals that keep running
+Exec=baud-gtk
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;multiplexer;
+StartupNotify=true

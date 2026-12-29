@@ -641,6 +641,10 @@ impl<W: Write> Conn<'_, W> {
             proto_block::SetLabel::NAME => {
                 self.call(Call::SetBlockLabel(req.params::<proto_block::SetLabel>()?))
             }
+            proto_block::MarkViewed::NAME => self.call(Call::MarkViewed(
+                req.params::<proto_block::MarkViewed>()?,
+                reach,
+            )),
             proto::Attach::NAME => {
                 let p = req.params::<proto::Attach>()?;
                 self.outbox(proto::Attach::NAME)?;

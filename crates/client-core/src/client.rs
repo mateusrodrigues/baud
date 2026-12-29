@@ -26,6 +26,7 @@ use crate::connection::DialError;
 use crate::engine::{CallError, Engine, EngineConfig, Event, Input};
 use crate::ids::BlockId;
 use crate::link::{Dial, FrameSink, FrameSource, Link};
+use crate::status::NotifyPolicy;
 
 /// How many bytes of frames may wait for the engine.
 const MAX_WAITING: usize = 1 << 20;
@@ -164,6 +165,16 @@ impl Client {
     /// [`Engine::focus`].
     pub fn focus(&self, block: BlockId, focused: bool) {
         self.post(move |e| e.focus(&block, focused));
+    }
+
+    /// [`Engine::set_notify`].
+    pub fn set_notify(&self, policy: Option<NotifyPolicy>) {
+        self.post(move |e| e.set_notify(policy));
+    }
+
+    /// [`Engine::set_viewing`].
+    pub fn set_viewing(&self, block: Option<BlockId>) {
+        self.post(move |e| e.set_viewing(block));
     }
 
     /// [`Engine::retry_now`].
