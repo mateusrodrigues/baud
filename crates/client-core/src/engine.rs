@@ -754,6 +754,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether something the shell did is still on its way to the server:
+    /// input it hasn't acked (or that waits for its pane to be ready), or a
+    /// call it hasn't answered. Never while there is no connection. A
+    /// driver that is closing one waits until this is false, or the last
+    /// keys may be lost with it.
+    pub fn under_way(&self) -> bool {
+        let typed =
+            |p: &Pane| !p.held.is_empty() || p.stream.as_ref().is_some_and(PaneStream::has_unacked);
+        self.connection.is_connected()
+            && (!self.pending.is_empty() || self.panes.values().any(typed))
+    }
+
     /// Hands a mouse event to the pane's program. Returns whether it goes
     /// there: if not, a click is the shell's (to select text), and so is
     /// the wheel (to scroll back). A wheel step is an arrow key to a
