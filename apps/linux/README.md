@@ -2,14 +2,16 @@
 
 `baud-gtk`, Baud's Linux app: a GTK 4 and libadwaita shell over the shared
 client core (`baud-client-core`) and renderer (`baud-render`). It is the
-start of #43: windows on one session each, with its tabs and panes.
+window of #43: a sidebar with the server's sessions, and the tabs and panes
+of the one the window shows.
 
 ## What it does so far
 
 - Connects to the Baud server on this computer (its local socket, as
   `baud` finds it) and opens a session: the one named on the command line,
-  else the first there is, else a new one. The window closes when the
-  session does.
+  else the first there is, else a new one.
+- Lists the server's sessions in a sidebar, each with what it is doing, and
+  switches between them (below).
 - Shows each window of the session as a tab, titled with its label or its
   program's title, and the window's panes where the server lays them out,
   drawn by the shared renderer.
@@ -46,7 +48,7 @@ start of #43: windows on one session each, with its tabs and panes.
 - Shows on each tab what its programs report, and notifies when one is
   blocked (below).
 
-Not yet: the sidebar of sessions and hosts, moving tabs (the protocol has no
+Not yet: other hosts in the sidebar, moving tabs (the protocol has no
 call for it, so they can't be dragged) and naming them, scaling a window
 sized for another client, preferences, remote servers, the preedit shown in
 the pane, the screen read to assistive technology, and Flatpak packaging.
@@ -69,6 +71,34 @@ is there: close its windows first to try a new build.
 Feature `ghostty` runs the panes' terminals on libghostty-vt, as the app
 will ship. On other platforms the crate builds to a stub, so the
 workspace still builds there.
+
+## The sidebar
+
+A row for each session on the server, in the server's order: its label, or
+else its number, over what it is doing, which is what its program says (OSC
+7501) or else the title of its active tab. The icon is the design system's
+StatusIndicator for the most urgent program in the session; at the end of
+the row is "needs you", "error", the progress, or how many tabs it has.
+
+- Clicking a row shows the session in this window. Ctrl+Shift+Alt+Page Down
+  and Page Up go to the next and the previous one, and Ctrl+Shift+L puts
+  the keyboard in the list: arrows and Enter, F2 to rename, Escape to go
+  back.
+- The menu of a row opens the session in a window of its own, renames it or
+  closes it, asking first if it has several panes. Two windows can show the
+  same session.
+- Ctrl+Shift+N makes a new session and goes there.
+- When the session a window shows closes, the window goes to a neighbour
+  that no other window shows, and closes if there is none.
+- Ctrl+Shift+B, or the button in the header bar, hides the sidebar and
+  shows it. That is kept in `$XDG_CONFIG_HOME/baud/gtk.ini`. While it is
+  hidden, the button has a mark if another session needs the person.
+- In a narrow window the sidebar is hidden until asked for, and lies over
+  the panes.
+
+What it lists comes from a connection the app has to each server, attached
+to no session (`host`), which notifications use as well. A window's own
+connection is for the session it shows.
 
 ## Where the panes go
 
@@ -104,7 +134,7 @@ the spinner is the platform's. An idle program shows nothing.
 
 A blocked program also sends a desktop notification, unless its pane is the
 one with the focus in the active window. Clicking it goes to the pane, in
-the window its session has or else in a new one. The notification goes when
+the window that shows its session or else in the one used last. The notification goes when
 the program has its answer, when the pane is seen, or when the app closes.
 At most one per session comes in a minute, and three in all: past that, the
 badge has to do. Programs that finish or fail notify, quietly, only if
@@ -115,8 +145,7 @@ The rules are the client core's (`status`), and it applies them: the shell
 says which pane is looked at (`Client::set_viewing`), shows and withdraws
 what `Event::Notify` says, and the core tells the server when a pane has
 been seen, which clears "done" and "error" for every client. The app does
-that on one connection per server that is attached to no session
-(`notify`), so notifications come once however many windows are open, and
+that on its one connection per server (`host`), so notifications come once however many windows are open, and
 from sessions that no window shows.
 
 GNOME shows notifications only from apps it knows, by their desktop entry.

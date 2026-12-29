@@ -19,13 +19,17 @@ pub fn title(session: Option<&Session>, block: Option<&Block>) -> String {
     )
 }
 
-/// The title in the window's header bar: the session's label, else as the
-/// window's.
-pub fn heading(session: Option<&Session>, block: Option<&Block>) -> String {
-    match session.and_then(|s| s.label.as_deref()) {
-        Some(label) => sanitize(label, MAX),
-        None => title(None, block),
-    }
+/// The title in the window's header bar: the session's label, else the
+/// program's title, else the session's number (`at`, as in [`session`]).
+pub fn heading(session: &Session, at: usize, block: Option<&Block>) -> String {
+    first(
+        [
+            session.label.as_deref(),
+            block.and_then(|b| b.title.as_deref()),
+            block.and_then(|b| b.label.as_deref()),
+        ],
+        &self::session(session, at),
+    )
 }
 
 /// A tab's title: the label a person gave it, else what its focused pane
@@ -141,11 +145,12 @@ pub mod tests {
         let s = a_session("s", Some("api"), &["vim"]);
         let block = s.windows[0].blocks.first();
         assert_eq!(session(&s, 1), "api");
-        assert_eq!(heading(Some(&s), block), "api");
+        assert_eq!(heading(&s, 1, block), "api");
         assert_eq!(title(Some(&s), block), "vim");
         let s = Session { label: None, ..s };
         assert_eq!(session(&s, 1), "Session 2");
-        assert_eq!(heading(Some(&s), s.windows[0].blocks.first()), "vim");
+        assert_eq!(heading(&s, 1, s.windows[0].blocks.first()), "vim");
+        assert_eq!(heading(&s, 1, None), "Session 2");
     }
 
     #[test]

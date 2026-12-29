@@ -209,6 +209,19 @@ impl Sidebar {
         self.page.focus_child().is_some()
     }
 
+    /// Puts the keyboard on the session on screen, or on the first.
+    pub fn focus(&self) {
+        let groups = self.groups.borrow();
+        let row = groups
+            .iter()
+            .find_map(|g| g.list.selected_row())
+            .or_else(|| groups.iter().find_map(|g| g.list.row_at_index(0)));
+        drop(groups);
+        if let Some(row) = row {
+            row.grab_focus();
+        }
+    }
+
     /// Shows these hosts, with `current` as the session on screen.
     pub fn update(self: &Rc<Self>, hosts: Vec<Group>, current: Option<Place>) {
         let moved = self.current.replace(current.clone()) != current;

@@ -15,7 +15,7 @@ tabbar tab indicator {
 }
 /* Solid: GTK gives an icon's colours the text's transparency too. */
 .sessions image,
-.sidebar-toggle overlay > image:last-child {
+.sidebar-toggle .mark {
   color: #5d666b;
 }
 .session-name {

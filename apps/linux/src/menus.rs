@@ -18,6 +18,7 @@ pub enum Action {
     NextSession,
     PreviousSession,
     ToggleSidebar,
+    FocusSidebar,
     NewTab,
     CloseTab,
     NextTab,
@@ -90,6 +91,12 @@ const SESSIONS: &[Entry] = &[
         "toggle-sidebar",
         "Show or Hide the Sidebar",
         "<Ctrl><Shift>b",
+    ),
+    entry(
+        Action::FocusSidebar,
+        "focus-sidebar",
+        "Go to the Sidebar",
+        "<Ctrl><Shift>l",
     ),
 ];
 

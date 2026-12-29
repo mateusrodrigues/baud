@@ -408,6 +408,7 @@ impl SidebarButton {
         let mark = gtk::Image::builder()
             .icon_name("baud-blocked-symbolic")
             .pixel_size(10)
+            .css_classes(["mark"])
             .halign(gtk::Align::End)
             .valign(gtk::Align::End)
             .visible(false)
@@ -1027,7 +1028,7 @@ impl AppWindow {
     fn choose_session(&self) {
         {
             let mut s = self.state.borrow_mut();
-            if s.attached.is_some() || s.wanted.is_some() || s.choosing {
+            if s.shown().is_some() || s.wanted.is_some() || s.choosing {
                 return;
             }
             s.choosing = true;
@@ -1295,7 +1296,7 @@ impl AppWindow {
         {
             let s = self.state.borrow();
             self.title
-                .set_title(&names::heading(s.session(), s.block()));
+                .set_title(&names::heading(&session, s.at, s.block()));
             self.window
                 .set_title(Some(&names::title(s.session(), s.block())));
         }
@@ -1574,6 +1575,10 @@ impl AppWindow {
                 let shows = self.split.shows_sidebar();
                 return self.split.set_show_sidebar(!shows);
             }
+            Action::FocusSidebar => {
+                self.split.set_show_sidebar(true);
+                return self.sidebar.focus();
+            }
             _ => {}
         }
         let (Some(session), Some(window), Some(block)) = (session, window, block) else {
@@ -1639,7 +1644,7 @@ impl AppWindow {
                 }
             }
             // Above.
-            Action::About | Action::NewSession | Action::ToggleSidebar => {}
+            Action::About | Action::NewSession | Action::ToggleSidebar | Action::FocusSidebar => {}
         }
     }
 
