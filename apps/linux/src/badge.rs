@@ -20,6 +20,17 @@ pub struct Badge {
     pub words: Vec<String>,
 }
 
+/// The app's icon for a state, for those that have one: work shows the
+/// platform's spinner.
+pub fn icon(state: StatusState) -> Option<&'static str> {
+    match state {
+        StatusState::Blocked => Some("baud-blocked-symbolic"),
+        StatusState::Error => Some("baud-error-symbolic"),
+        StatusState::Done => Some("baud-done-symbolic"),
+        StatusState::Working | StatusState::Idle => None,
+    }
+}
+
 impl Badge {
     pub fn new(summary: Option<&Summary>) -> Self {
         // An idle program says no more than none.
@@ -31,12 +42,7 @@ impl Badge {
             state.push_str(&format!(" ({} panes)", s.blocked_blocks));
         }
         Self {
-            icon: match s.state {
-                StatusState::Blocked => Some("baud-blocked-symbolic"),
-                StatusState::Error => Some("baud-error-symbolic"),
-                StatusState::Done => Some("baud-done-symbolic"),
-                StatusState::Working | StatusState::Idle => None,
-            },
+            icon: icon(s.state),
             working: s.state == StatusState::Working,
             attention: s.state == StatusState::Blocked,
             progress: s.progress.filter(|_| s.state == StatusState::Working),

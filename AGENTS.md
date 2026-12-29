@@ -208,7 +208,9 @@ Outside the crates:
   session's windows (`app`) and a sidebar to switch, create, rename and
   close sessions (`sidebar`; the questions are in `dialogs`, what things
   are called in `names`), which it lists from one connection per server
-  that is attached to no session (`host`). A tab shows the window's panes where
+  that is attached to no session (`host`), and a popover that finds
+  sessions, tabs and actions (`picker`; what matches, and in which order,
+  is in `search`). A tab shows the window's panes where
   the server has them and the dividers to drag (`panes`, over the pixel
   geometry in `layout`), a pane being the terminal widget (`terminal`: keys from scan codes (`keys`), the input
   method, the mouse, and selecting, copying and pasting), drawn offscreen

@@ -9,9 +9,12 @@ use baud_proto::methods::session::Direction;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use crate::search::ActionEntry;
+
 /// Something the person can do in a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    GoToSession,
     NewSession,
     CloseSession,
     RenameSession,
@@ -54,8 +57,17 @@ const fn entry(
     }
 }
 
+/// Opens the session picker, and closes it again.
+pub const PICKER_ACCEL: &str = "<Ctrl><Shift>k";
+
 /// Those of a session are its tabs' with Alt, but for a new one.
 const SESSIONS: &[Entry] = &[
+    entry(
+        Action::GoToSession,
+        "go-to-session",
+        "Go to Session…",
+        PICKER_ACCEL,
+    ),
     entry(
         Action::NewSession,
         "new-session",
@@ -199,6 +211,8 @@ pub const NOTIFY_FINISHED: &str = "notify-finished";
 /// The window's own shortcuts dialog, which GTK gives an action.
 const SHORTCUTS: (&str, &str) = ("Keyboard Shortcuts", "win.show-help-overlay");
 
+const SHORTCUTS_ACCEL: &str = "<Ctrl><Shift>question";
+
 /// Shortcuts that aren't actions: the pane has them.
 const PANE_KEYS: &[(&str, &str)] = &[
     ("Scroll Back", "<Shift>Page_Up"),
@@ -219,7 +233,40 @@ pub fn set_shortcuts(app: &impl IsA<gtk::Application>) {
     for e in entries().filter(|e| !e.accel.is_empty()) {
         app.set_accels_for_action(&format!("win.{}", e.name), &[e.accel]);
     }
-    app.set_accels_for_action(SHORTCUTS.1, &["<Ctrl><Shift>question"]);
+    app.set_accels_for_action(SHORTCUTS.1, &[SHORTCUTS_ACCEL]);
+}
+
+/// The actions the session picker offers: all of them but itself.
+pub fn searchable() -> Vec<ActionEntry> {
+    use Action::*;
+    let shortcut = |accel: &str| {
+        gtk::accelerator_parse(accel)
+            .map(|(key, modifiers)| gtk::accelerator_get_label(key, modifiers).to_string())
+            .unwrap_or_default()
+    };
+    let mut all: Vec<ActionEntry> = entries()
+        .filter(|e| e.action != GoToSession)
+        .map(|e| ActionEntry {
+            name: format!("win.{}", e.name),
+            title: e.title.to_owned(),
+            icon: match e.action {
+                NewSession => "list-add-symbolic",
+                NewTab => "tab-new-symbolic",
+                Split(_) => "view-dual-symbolic",
+                _ => "system-run-symbolic",
+            },
+            shortcut: shortcut(e.accel),
+            common: matches!(e.action, NewSession | NewTab | Split(_)),
+        })
+        .collect();
+    all.push(ActionEntry {
+        name: SHORTCUTS.1.to_owned(),
+        title: SHORTCUTS.0.to_owned(),
+        icon: "system-run-symbolic",
+        shortcut: shortcut(SHORTCUTS_ACCEL),
+        common: false,
+    });
+    all
 }
 
 /// The menu of the header bar.
@@ -232,7 +279,7 @@ pub fn main_menu() -> gio::Menu {
             Split(Direction::Right),
             Split(Direction::Down),
         ],
-        &[RenameSession],
+        &[GoToSession, RenameSession],
         &[ClosePane, CloseTab, CloseSession],
     ]);
     let options = gio::Menu::new();
@@ -394,7 +441,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [4, 1, 3, 1, 2]);
+        assert_eq!(count(main_menu()), [4, 2, 3, 1, 2]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }
