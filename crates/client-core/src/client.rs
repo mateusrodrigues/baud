@@ -130,8 +130,8 @@ impl Client {
         self.input(block, Input::Paste(text.into()));
     }
 
-    /// [`Engine::input`], or [`Event::InputRefused`]: not for a key let go
-    /// or a modifier by itself, which the person didn't mean to type.
+    /// [`Engine::input`], or [`Event::InputRefused`]: not for a key let go,
+    /// a modifier by itself or a step of a composition, which type nothing.
     pub fn input(&self, block: BlockId, input: Input) {
         self.post(move |e| {
             let typing = input.is_typing();

@@ -101,10 +101,11 @@ pub enum Input {
 
 impl Input {
     /// Whether the person would miss it: not a key let go, nor a modifier
-    /// by itself, which only some programs hear of.
+    /// by itself, which only some programs hear of, nor a step of a
+    /// composition, whose text comes on its own.
     pub(crate) fn is_typing(&self) -> bool {
         match self {
-            Input::Key(k) => k.action != KeyAction::Release && !k.key.is_modifier(),
+            Input::Key(k) => k.action != KeyAction::Release && !k.key.is_modifier() && !k.composing,
             Input::Paste(_) | Input::Raw(_) => true,
         }
     }

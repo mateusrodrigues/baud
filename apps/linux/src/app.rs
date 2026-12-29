@@ -1392,19 +1392,23 @@ impl AppWindow {
     /// Says over the panes why there are none, or why they aren't drawn. A
     /// pane says itself what is wrong with it alone.
     fn update_notice(&self) {
-        let (error, offline) = {
+        let (error, connection, offline) = {
             let s = self.state.borrow();
-            let offline = match &s.connection {
-                Some(ConnectionState::Offline { reason, .. }) if s.pages.is_empty() => {
-                    let why = sanitize(reason, MAX_REASON);
-                    Some(format!("Can't connect to {}: {why}", HOST.1))
+            // Panes say it themselves.
+            let (text, offline) = match s.connection.as_ref().filter(|_| s.pages.is_empty()) {
+                Some(ConnectionState::Reconnecting { .. }) => {
+                    (Some(format!("Reconnecting to {}", HOST.1)), false)
                 }
-                _ => None,
+                Some(ConnectionState::Offline { reason, .. }) => {
+                    let why = sanitize(reason, MAX_REASON);
+                    (Some(format!("Can't connect to {}: {why}", HOST.1)), true)
+                }
+                _ => (None, false),
             };
-            (s.attach_error.clone(), offline)
+            (s.attach_error.clone(), text, offline)
         };
-        self.retry.set_visible(offline.is_some());
-        let text = offline.or(error).or_else(|| {
+        self.retry.set_visible(offline);
+        let text = connection.or(error).or_else(|| {
             let e = self.canvas.error()?;
             Some(format!("Can't draw the terminal: {e}"))
         });

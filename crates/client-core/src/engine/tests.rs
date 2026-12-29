@@ -561,11 +561,19 @@ fn only_what_was_typed_counts_as_lost() {
         })
     };
     let shift = || Input::Key(KeyEvent::press(Key::ShiftLeft, Mods::NONE));
+    let dead = || {
+        Input::Key(KeyEvent {
+            composing: true,
+            ..KeyEvent::press(Key::Quote, Mods::NONE)
+        })
+    };
     // The person let go of Enter after the connection broke, and types "X".
     for (typed, count) in [(vec![], None), (vec![key('X')], Some(1))] {
         let mut r = Rig::live("");
         r.engine.disconnected("gone".into());
-        let held = [release(Key::Enter), shift()].into_iter().chain(typed);
+        let held = [release(Key::Enter), dead(), shift()]
+            .into_iter()
+            .chain(typed);
         for input in held.chain([release(Key::X), release(Key::ShiftLeft)]) {
             r.engine.input(&b(1), input).unwrap();
         }

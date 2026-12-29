@@ -331,9 +331,12 @@ impl Chip {
         // A key held down is refused many times over.
         if inner.shake.state() != adw::AnimationState::Playing {
             inner.shake.play();
+        }
+        // Said once for as long as that goes on.
+        if !inner.chip.has_css_class("refused") {
+            inner.chip.add_css_class("refused");
             inner.announce();
         }
-        inner.chip.add_css_class("refused");
         inner.after(
             |i| &i.calm,
             REFUSED,
