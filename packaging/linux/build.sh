@@ -110,13 +110,13 @@ done
 # They list every crate linked in, but not what Zig builds into
 # libghostty-vt (ghostty's own Zig and C dependencies): see README.md.
 # cargo-cyclonedx writes one file per workspace binary next to its
-# Cargo.toml; keep the two we ship and drop the rest.
+# Cargo.toml (the Linux app's too); keep the two we ship and drop the rest.
 echo "==> SBOMs"
 cargo cyclonedx --manifest-path Cargo.toml --target "$target" --features "$features" \
 	--describe binaries --format json --spec-version 1.5 -q
 mv crates/server/baud-server_bin.cdx.json "$dist/baud-server-$version-$target.cdx.json"
 mv crates/cli/baud_bin.cdx.json "$dist/baud-$version-$target.cdx.json"
-find crates -name '*_bin.cdx.json' -delete
+find crates apps -name '*_bin.cdx.json' -delete
 
 rm -rf "$dist/stage"
 echo "==> done:"

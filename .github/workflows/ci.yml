@@ -35,6 +35,7 @@ jobs:
       server: ${{ steps.filter.outputs.server }}
       core: ${{ steps.filter.outputs.core }}
       render: ${{ steps.filter.outputs.render }}
+      linux: ${{ steps.filter.outputs.linux }}
       netsim: ${{ steps.filter.outputs.netsim }}
       vt: ${{ steps.filter.outputs.vt }}
       xtask: ${{ steps.filter.outputs.xtask }}
@@ -81,6 +82,10 @@ jobs:
         # baud-render depends on baud-vt alone, so `render` matches
         # crates/render/ and crates/vt/.
         #
+        # baud-gtk (apps/linux/) depends on baud-client-core (and so
+        # baud-proto, baud-osc and baud-vt), baud-proto and baud-render, so
+        # `linux` matches those crates' directories.
+        #
         # `fuzz` is baud-auth's cargo-fuzz crate, which depends on baud-auth
         # alone.
         #
@@ -97,6 +102,7 @@ jobs:
             [server]="crates/(server|proto|osc|auth|transport|cli|client-core|vt)/|spec/"
             [core]="crates/(client-core|ffi|vt|proto|osc|server|auth|transport)/"
             [render]="crates/(render|vt)/"
+            [linux]="apps/linux/|crates/(client-core|proto|osc|vt|render)/"
             [netsim]="crates/(netsim|server|proto|osc|auth|transport|vt)/"
             [vt]="crates/(vt|server|proto|osc|auth|transport|client-core)/"
             [xtask]="crates/xtask/"
@@ -166,6 +172,25 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask ci render
+
+  # The Linux app (GTK 4 and libadwaita), on Ubuntu 24.04's GTK 4.14 and
+  # libadwaita 1.5: the oldest the app builds for. Its drawing test runs on
+  # lavapipe, as the renderer's do, and fails rather than skips without an
+  # adapter.
+  linux:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      BAUD_REQUIRE_GPU: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev mesa-vulkan-drivers libfontconfig1 fonts-dejavu-core
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask ci linux
 
   # fmt, clippy -D warnings, tests and the sync gates (simulated LAN and
   # 3G): the protocol prototype's, as the old netsim workflow ran it, and
@@ -416,7 +441,7 @@ jobs:
   # its paths didn't change. When you add a job, add it to `needs`.
   ci-ok:
     if: always()
-    needs: [changes, server, core, render, netsim, vt-ghostty, xtask, fuzz, macos, vt-ghostty-macos, freebsd, dist]
+    needs: [changes, server, core, render, linux, netsim, vt-ghostty, xtask, fuzz, macos, vt-ghostty-macos, freebsd, dist]
     runs-on: ubuntu-latest
     steps:
       - env:

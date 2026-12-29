@@ -29,6 +29,8 @@ Targets (default: all):
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
   render  baud-render (its GPU tests skip without an adapter unless
           BAUD_REQUIRE_GPU is set)
+  linux   baud-gtk, the Linux app (needs the GTK 4 and libadwaita
+          development files; its GPU test skips like render's)
   netsim  baud-netsim; ci adds the sync gates: the protocol prototype's
           (sync_bench --gate) and the real server's, on the local socket
           (server_gate) and over QUIC (server_gate --quic)
@@ -72,15 +74,17 @@ enum Target {
     Server,
     Core,
     Render,
+    Linux,
     Netsim,
     All,
 }
 
 impl Target {
-    const EVERY: [Target; 5] = [
+    const EVERY: [Target; 6] = [
         Target::Server,
         Target::Core,
         Target::Render,
+        Target::Linux,
         Target::Netsim,
         Target::All,
     ];
@@ -90,6 +94,7 @@ impl Target {
             Target::Server => "server",
             Target::Core => "core",
             Target::Render => "render",
+            Target::Linux => "linux",
             Target::Netsim => "netsim",
             Target::All => "all",
         }
@@ -112,6 +117,7 @@ impl Target {
             ]),
             Target::Core => Some(&["baud-client-core", "baud-ffi", "baud-vt", "baud-proto"]),
             Target::Render => Some(&["baud-render"]),
+            Target::Linux => Some(&["baud-gtk"]),
             Target::Netsim => Some(&["baud-netsim"]),
             Target::All => None,
         }
@@ -120,7 +126,7 @@ impl Target {
     /// Extra checks `ci` runs after fmt, lint and test.
     fn gates(self) -> &'static [Gate] {
         match self {
-            Target::Server | Target::Core | Target::Render => &[],
+            Target::Server | Target::Core | Target::Render | Target::Linux => &[],
             Target::Netsim | Target::All => &[SYNC_GATE, SERVER_SYNC_GATE, SERVER_QUIC_GATE],
         }
     }
