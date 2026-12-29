@@ -207,10 +207,11 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
         (&render_tx, &tty_slot),
         args.detach_key,
     );
+    // Before the wait, or a session that ends during it would be the reason.
+    shared.finish(end);
     // Ending the connection may throw away what is still on its way (it
     // kills ssh), so the server's acks for the last keys come first.
     shared.wait_acked(LAST_INPUT);
-    shared.finish(end);
     // Stop the reader: ending the connection ends its read.
     stop();
     let _ = reader.join();
