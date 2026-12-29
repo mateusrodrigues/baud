@@ -18,8 +18,9 @@ use std::ops::Range;
 use libghostty_vt::effect::{self, OnPtyWrite};
 use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::grid_ref::TrackedGridRef;
 use libghostty_vt::mode::Mode;
-use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::point::{Coordinate, Point, Space};
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::screen::{self as gscreen, CellContentTag, CellWide, Screen};
 use libghostty_vt::selection::Selection;
@@ -28,6 +29,7 @@ use libghostty_vt::terminal::CursorStyle;
 use libghostty_vt::{key, mouse};
 
 use crate::input;
+use crate::select::{self, Lines, Pos, SelectBy, Selecting, ViewPoint};
 use crate::style::{self, Attrs, CursorShape, CursorView, StyledRow, StyledScreen, Underline};
 use crate::{
     Cell, Config, Cursor, InputModes, KeyAction, KeyEvent, Mods, MouseAction, MouseButton,
@@ -70,6 +72,65 @@ pub struct GhosttyTerminal {
     /// libghostty-vt's render state and its iterators, made on first use:
     /// a server's terminals never draw.
     render: Option<Render>,
+    selecting: Option<Selecting>,
+    /// The two cells the selection tracks, and the screen they are on.
+    tracked: Option<(TrackedGridRef<'static>, TrackedGridRef<'static>, Screen)>,
+}
+
+impl Lines for GhosttyTerminal {
+    fn grid_size(&self) -> Size {
+        self.size()
+    }
+
+    fn history(&self) -> usize {
+        self.scrollback_window().0
+    }
+
+    fn line(&self, line: usize) -> Row {
+        let y = u32::try_from(self.scrollback_window().1 + line).unwrap_or(u32::MAX);
+        self.row(
+            |x| Point::Screen(Coordinate { x, y }),
+            self.size().cols,
+            &mut vec!['\0'; 8],
+        )
+    }
+
+    fn track(&mut self, cells: Option<(Pos, Pos)>, _rectangular: bool) {
+        let hidden = self.scrollback_window().1;
+        let track = |p: Pos| {
+            let y = u32::try_from(hidden + p.line).ok()?;
+            let at = Point::Screen(Coordinate { x: p.col, y });
+            self.term.track_grid_ref(at).ok()
+        };
+        self.tracked =
+            cells.and_then(|(a, b)| Some((track(a)?, track(b)?, self.term.active_screen().ok()?)));
+    }
+
+    fn tracked(&self) -> Option<(Pos, Pos)> {
+        let (a, b, screen) = self.tracked.as_ref()?;
+        if self.term.active_screen().ok()? != *screen {
+            return None;
+        }
+        let hidden = self.scrollback_window().1;
+        let pos = |r: &TrackedGridRef<'_>| {
+            // Trimmed since, with its page or not yet: what is left of the
+            // selection starts at the oldest line.
+            let Some(at) = r.point(Space::Screen).ok()? else {
+                return Some((false, Pos::new(0, 0)));
+            };
+            let line = usize::try_from(at.y).ok()?.checked_sub(hidden);
+            Some((
+                line.is_some(),
+                line.map_or(Pos::new(0, 0), |l| Pos::new(l, at.x)),
+            ))
+        };
+        let ((a_kept, a), (b_kept, b)) = (pos(a)?, pos(b)?);
+        (a_kept || b_kept).then_some((a, b))
+    }
+
+    fn selecting(&mut self) -> &mut Option<Selecting> {
+        &mut self.selecting
+    }
 }
 
 struct Render {
@@ -410,6 +471,8 @@ impl Terminal for GhosttyTerminal {
             keys: None,
             mouse: None,
             render: None,
+            selecting: None,
+            tracked: None,
         }
     }
 
@@ -433,9 +496,14 @@ impl Terminal for GhosttyTerminal {
 
     fn resize(&mut self, size: Size) {
         let size = clamp_size(size);
+        if size.cols != self.size().cols {
+            select::clear(self);
+        }
+        select::check(self);
         // Pixel sizes only matter for image protocols and size reports; the
         // client supplies real ones once it has a renderer.
         let _ = self.term.resize(size.cols, size.rows, 0, 0);
+        select::see(self);
     }
 
     fn size(&self) -> Size {
@@ -472,6 +540,8 @@ impl Terminal for GhosttyTerminal {
         let scroll = scroll.min(self.scrollback_len());
         out.reset(size);
         out.scroll = scroll;
+        select::check(self);
+        out.selection = select::in_view(self, scroll);
         out.reverse_video = self.term.mode(Mode::REVERSE_COLORS).unwrap_or(false);
         let Render {
             state,
@@ -583,6 +653,22 @@ impl Terminal for GhosttyTerminal {
         };
         out.cursor.row = u16::try_from(row).unwrap_or(u16::MAX);
         out.cursor.visible = c.visible && row < usize::from(size.rows);
+    }
+
+    fn select(&mut self, at: ViewPoint, by: SelectBy, rectangular: bool) {
+        select::start(self, at, by, rectangular);
+    }
+
+    fn extend_selection(&mut self, to: ViewPoint) -> bool {
+        select::extend(self, to)
+    }
+
+    fn clear_selection(&mut self) {
+        select::clear(self);
+    }
+
+    fn selection_text(&mut self) -> Option<String> {
+        select::text(self)
     }
 
     fn scrollback_len(&self) -> usize {

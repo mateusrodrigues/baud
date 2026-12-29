@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use baud_vt::{
-    Attrs, Color, Config, CursorShape, OscTerminator, Rgb, Row, Size, StyledRow, StyledScreen,
-    Terminal, Underline,
+    Attrs, CellPoint, Color, Config, CursorShape, OscTerminator, Rgb, Row, SelectBy, Size,
+    StyledRow, StyledScreen, Terminal, Underline, ViewPoint,
 };
 
 fn term<T: Terminal>(cols: u16, rows: u16) -> T {
@@ -626,6 +626,277 @@ fn the_smallest_terminal_fits_a_wide_character<T: Terminal>() {
     }
 }
 
+fn at(col: u16, row: u16) -> ViewPoint {
+    ViewPoint {
+        col,
+        row,
+        right: false,
+        scroll: 0,
+    }
+}
+
+/// The far edge of a cell.
+fn past(col: u16, row: u16) -> ViewPoint {
+    ViewPoint {
+        right: true,
+        ..at(col, row)
+    }
+}
+
+fn drag<T: Terminal>(t: &mut T, by: SelectBy, from: ViewPoint, to: ViewPoint) -> Option<String> {
+    t.select(from, by, false);
+    t.extend_selection(to);
+    t.selection_text()
+}
+
+fn highlighted<T: Terminal>(t: &mut T, scroll: usize) -> Option<(CellPoint, CellPoint)> {
+    let mut s = StyledScreen::default();
+    t.styled_screen(scroll, &mut s);
+    s.selection.map(|s| (s.start, s.end))
+}
+
+fn selects_between_cell_edges<T: Terminal>() {
+    let mut t: T = term(20, 4);
+    t.feed(b"hello world\r\nsecond   \r\n\r\nlast");
+    t.select(at(6, 0), SelectBy::Cell, false);
+    assert_eq!(t.selection_text(), None);
+    assert_eq!(highlighted(&mut t, 0), None);
+    // Less than half a cell isn't one.
+    t.extend_selection(at(6, 0));
+    assert_eq!(t.selection_text(), None);
+    t.extend_selection(past(6, 0));
+    assert_eq!(t.selection_text().as_deref(), Some("w"));
+    t.extend_selection(at(11, 0));
+    assert_eq!(t.selection_text().as_deref(), Some("world"));
+    // Back past where it started.
+    t.extend_selection(at(3, 0));
+    assert_eq!(t.selection_text().as_deref(), Some("lo "));
+    assert_eq!(
+        highlighted(&mut t, 0),
+        Some((CellPoint::new(3, 0), CellPoint::new(5, 0)))
+    );
+    // Across lines, without the blanks that end them.
+    t.extend_selection(past(3, 3));
+    assert_eq!(t.selection_text().as_deref(), Some("world\nsecond\n\nlast"));
+    // Backwards, and from the far edge of a line.
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, past(1, 1), past(19, 0)).as_deref(),
+        Some("se")
+    );
+    // Off the screen is its nearest cell.
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(0, 3), past(99, 99)).as_deref(),
+        Some("last")
+    );
+    t.clear_selection();
+    assert_eq!(t.selection_text(), None);
+    assert!(!t.extend_selection(at(3, 0)));
+    assert_eq!(t.selection_text(), None);
+    // One that has only been started can be grown.
+    t.select(at(0, 0), SelectBy::Cell, false);
+    assert!(t.extend_selection(at(5, 0)));
+    assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    // Printed spaces after a line's text are left out like blanks, also
+    // when some of them aren't selected.
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(0, 1), at(8, 1)).as_deref(),
+        Some("second")
+    );
+    assert_eq!(drag(&mut t, SelectBy::Cell, at(6, 1), at(8, 1)), None);
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(0, 0), at(6, 0)).as_deref(),
+        Some("hello "),
+        "text follows"
+    );
+}
+
+fn selects_words_and_lines<T: Terminal>() {
+    let mut t: T = term(12, 5);
+    // The path wraps after 12 columns.
+    t.feed(b"see (/usr/share/doc/x.md:7) ok\r\nnext");
+    let path = Some("/usr/share/doc/x.md:7");
+    for p in [at(6, 0), at(0, 1), at(1, 2)] {
+        t.select(p, SelectBy::Word, false);
+        assert_eq!(t.selection_text().as_deref(), path, "{p:?}");
+    }
+    t.select(at(4, 0), SelectBy::Word, false);
+    assert_eq!(t.selection_text().as_deref(), Some("("));
+    // Dragging takes whole words, both ways.
+    assert_eq!(
+        drag(&mut t, SelectBy::Word, at(1, 0), at(7, 0)).as_deref(),
+        Some("see (/usr/share/doc/x.md:7")
+    );
+    assert_eq!(
+        drag(&mut t, SelectBy::Word, at(1, 3), at(4, 2)).as_deref(),
+        Some("ok\nnext")
+    );
+    t.extend_selection(at(2, 3));
+    assert_eq!(t.selection_text().as_deref(), Some("next"));
+
+    t.select(at(1, 1), SelectBy::Line, false);
+    let line = "see (/usr/share/doc/x.md:7) ok";
+    assert_eq!(t.selection_text().as_deref(), Some(line));
+    assert_eq!(
+        highlighted(&mut t, 0),
+        Some((CellPoint::new(0, 0), CellPoint::new(11, 2)))
+    );
+    t.extend_selection(at(0, 3));
+    assert_eq!(t.selection_text(), Some(format!("{line}\nnext")));
+    // An empty line can be selected, but there is nothing to copy.
+    t.select(at(3, 4), SelectBy::Line, false);
+    assert!(highlighted(&mut t, 0).is_some());
+    assert_eq!(t.selection_text(), None);
+}
+
+fn selects_a_block_of_cells<T: Terminal>() {
+    let mut t: T = term(10, 4);
+    t.feed(b"abcdef\r\nab\r\nABCDEFGHIJ1");
+    t.select(at(4, 0), SelectBy::Cell, true);
+    t.extend_selection(at(1, 2));
+    assert_eq!(t.selection_text().as_deref(), Some("bcd\nb\nBCD"));
+    let mut s = StyledScreen::default();
+    t.styled_screen(0, &mut s);
+    let sel = s.selection.unwrap();
+    assert!(sel.rectangular);
+    assert!(sel.contains(1, 1) && sel.contains(3, 2) && !sel.contains(4, 1));
+    // Growing the other way still starts from the same corner.
+    t.extend_selection(at(6, 2));
+    assert_eq!(t.selection_text().as_deref(), Some("ef\n\nEF"));
+    t.extend_selection(at(4, 2));
+    assert_eq!(t.selection_text(), None);
+}
+
+fn selects_whole_wide_characters<T: Terminal>() {
+    let mut t: T = term(5, 4);
+    // The third doesn't fit on the first line, and wraps.
+    t.feed("\u{4e2d}\u{6587}\u{5b57}x".as_bytes());
+    assert_eq!(
+        drag(&mut t, SelectBy::Cell, at(1, 0), at(3, 0)).as_deref(),
+        Some("\u{4e2d}\u{6587}")
+    );
+    assert_eq!(
+        highlighted(&mut t, 0),
+        Some((CellPoint::new(0, 0), CellPoint::new(3, 0)))
+    );
+    for p in [at(1, 0), at(1, 1), at(2, 1)] {
+        t.select(p, SelectBy::Word, false);
+        assert_eq!(
+            t.selection_text().as_deref(),
+            Some("\u{4e2d}\u{6587}\u{5b57}x"),
+            "{p:?}"
+        );
+    }
+}
+
+fn a_selection_follows_its_text<T: Terminal>() {
+    let mut t: T = term_with(10, 3, 1000);
+    t.feed(&numbered(0..6));
+    let first = t.scrollback_len();
+    let want = drag(&mut t, SelectBy::Cell, at(0, 0), past(9, 1));
+    assert!(want.is_some());
+    t.feed(&numbered(6..10));
+    assert_eq!(t.scrollback_len(), first + 4);
+    assert_eq!(t.selection_text(), want);
+    assert_eq!(highlighted(&mut t, 0), None);
+    // Partly in view, then all of it.
+    assert_eq!(
+        highlighted(&mut t, 3),
+        Some((CellPoint::new(0, 0), CellPoint::new(9, 0)))
+    );
+    assert_eq!(
+        highlighted(&mut t, 4),
+        Some((CellPoint::new(0, 0), CellPoint::new(9, 1)))
+    );
+    // It can be made and grown while scrolled back.
+    let back = |p: ViewPoint, scroll| ViewPoint { scroll, ..p };
+    t.select(back(at(0, 0), 4), SelectBy::Line, false);
+    let line = t.selection_text().unwrap();
+    assert!(want.unwrap().starts_with(&line));
+    t.extend_selection(back(at(0, 0), 3));
+    assert!(
+        t.selection_text()
+            .unwrap()
+            .starts_with(&format!("{line}\n"))
+    );
+    // Its text goes with the scrollback.
+    t.feed(b"\x1b[3J\x1b[2J\x1b[H");
+    assert_eq!(t.selection_text(), None);
+}
+
+fn a_selection_ends_when_its_text_changes<T: Terminal>() {
+    let select = |t: &mut T| {
+        t.feed(b"\x1b[H\x1b[2Jone two\r\nthree");
+        assert_eq!(
+            drag(t, SelectBy::Cell, at(4, 0), at(7, 0)).as_deref(),
+            Some("two")
+        );
+    };
+    let mut t: T = term(20, 4);
+    // Elsewhere on the screen is fine, and so is another height.
+    select(&mut t);
+    t.feed(b" four");
+    assert_eq!(t.selection_text().as_deref(), Some("two"));
+    t.resize(Size::new(20, 6));
+    assert_eq!(t.selection_text().as_deref(), Some("two"));
+    select(&mut t);
+    t.feed(b"\x1b[1;5Hsix");
+    assert_eq!(highlighted(&mut t, 0), None);
+    assert_eq!(t.selection_text(), None);
+
+    for change in [&b"\x1b[?1049h"[..], b"\x1bc"] {
+        select(&mut t);
+        t.feed(change);
+        assert_eq!(t.selection_text(), None, "{change:?}");
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.selection_text(), None, "{change:?}");
+    }
+    select(&mut t);
+    t.resize(Size::new(21, 6));
+    assert_eq!(t.selection_text(), None);
+
+    // Scrollback doesn't change, but a taller screen takes lines back.
+    let mut t: T = term_with(10, 3, 1000);
+    t.feed(b"one\r\ntwo\r\nthree");
+    t.select(at(0, 0), SelectBy::Line, false);
+    t.feed(b"\r\nfour\r\nfive");
+    assert_eq!(t.selection_text().as_deref(), Some("one"));
+    t.resize(Size::new(10, 5));
+    assert_eq!(t.selection_text().as_deref(), Some("one"));
+    assert_eq!(
+        highlighted(&mut t, 0),
+        Some((CellPoint::new(0, 0), CellPoint::new(9, 0)))
+    );
+    t.feed(b"\x1b[Hsix");
+    assert_eq!(t.selection_text(), None);
+}
+
+fn a_selection_outlives_trimmed_scrollback<T: Terminal>() {
+    let mut t: T = term_with(10, 3, 50);
+    t.feed(&numbered(0..20));
+    t.select(at(0, 1), SelectBy::Line, false);
+    let want = t.selection_text();
+    assert!(want.is_some());
+    // The oldest lines go, but not these.
+    t.feed(&numbered(20..60));
+    assert_eq!(t.selection_text(), want);
+    // Until they do.
+    t.feed(&numbered(60..5000));
+    assert_eq!(t.selection_text(), None);
+
+    // One whose first line went keeps the rest, from the oldest line left,
+    // also when a backend drops many lines at once (see above).
+    let mut t: T = term_with(10, 3, 50);
+    t.feed(b"top\r\n");
+    t.select(at(1, 0), SelectBy::Cell, false);
+    for n in 0..5000 {
+        t.feed(&numbered(n..n + 1));
+        assert!(t.extend_selection(past(9, 1)), "{n}");
+    }
+    let mut left = texts(&t.scrollback(0..50));
+    left.extend(["l4998".into(), "l4999".into()]);
+    assert_eq!(t.selection_text(), Some(left.join("\n")));
+}
+
 macro_rules! suite {
     ($module:ident, $backend:ty) => {
         mod $module {
@@ -724,6 +995,34 @@ macro_rules! suite {
             #[test]
             fn the_smallest_terminal_fits_a_wide_character() {
                 super::the_smallest_terminal_fits_a_wide_character::<$backend>();
+            }
+            #[test]
+            fn selects_between_cell_edges() {
+                super::selects_between_cell_edges::<$backend>();
+            }
+            #[test]
+            fn selects_words_and_lines() {
+                super::selects_words_and_lines::<$backend>();
+            }
+            #[test]
+            fn selects_a_block_of_cells() {
+                super::selects_a_block_of_cells::<$backend>();
+            }
+            #[test]
+            fn selects_whole_wide_characters() {
+                super::selects_whole_wide_characters::<$backend>();
+            }
+            #[test]
+            fn a_selection_follows_its_text() {
+                super::a_selection_follows_its_text::<$backend>();
+            }
+            #[test]
+            fn a_selection_ends_when_its_text_changes() {
+                super::a_selection_ends_when_its_text_changes::<$backend>();
+            }
+            #[test]
+            fn a_selection_outlives_trimmed_scrollback() {
+                super::a_selection_outlives_trimmed_scrollback::<$backend>();
             }
         }
     };

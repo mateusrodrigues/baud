@@ -14,11 +14,17 @@ start of #43: one window, one pane.
   shared renderer, with the program's title as the window's.
 - Sends typing to it: keys by scan code (so the kitty keyboard protocol
   sees the physical key on every layout) with the layout's text, through
-  the input method (IBus, Fcitx, dead keys), and Ctrl+Shift+V to paste.
-  Ctrl+Shift+C is taken, so the habit doesn't send Ctrl+C, but copies
-  nothing yet.
-- Sends the mouse to programs that ask for it; otherwise the wheel,
-  Shift+Page Up and Shift+Page Down scroll back.
+  the input method (IBus, Fcitx, dead keys).
+- Selects text with the pointer: a drag by character, a double click by
+  word, a triple click by line, with Ctrl a rectangle, and Shift+click
+  selects from the last click or moves the end of the selection. Dragging
+  past the top or bottom scrolls.
+  The selection follows its text and goes when a program writes over it.
+  Ctrl+Shift+C copies it and Ctrl+Shift+V pastes; a middle click pastes
+  what was last selected, unless the desktop turns that off.
+- Sends the mouse to programs that ask for it (Shift selects there
+  instead); otherwise the wheel, Shift+Page Up and Shift+Page Down scroll
+  back. New output doesn't move a view that is scrolled back.
 - Resizing the window resizes the session's windows on the server.
 - Shows a lost connection in place, never as a dialog: a banner while it
   reconnects (what is typed meanwhile is sent once it's back) or is
@@ -28,10 +34,9 @@ start of #43: one window, one pane.
 - Puts what a program copies (OSC 52) on the clipboard.
 
 Not yet: tabs, the sidebar of sessions and hosts, splits (a window with
-several panes shows the focused one), selection and copy, program status
-badges and notifications (below), preferences, remote servers, the
-preedit shown in the pane, the screen read to assistive technology, and
-Flatpak packaging.
+several panes shows the focused one), program status badges and
+notifications (below), preferences, remote servers, the preedit shown in
+the pane, the screen read to assistive technology, and Flatpak packaging.
 
 ## Running it
 

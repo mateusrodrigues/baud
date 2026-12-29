@@ -368,6 +368,45 @@ fn a_shell_copies_the_styled_screen_and_looks() {
 }
 
 #[test]
+fn selecting_text_is_drawn_and_copied() {
+    let mut r = Rig::live("one two");
+    let mut screen = StyledScreen::default();
+    r.engine.styled_screen(&b(1), 0, &mut screen).unwrap();
+    assert_eq!(screen.selection, None);
+    r.engine.take_events();
+    let at = |col, right| ViewPoint {
+        col,
+        right,
+        ..ViewPoint::default()
+    };
+    r.engine.select(&b(1), at(4, false), SelectBy::Cell, false);
+    r.engine.extend_selection(&b(1), at(5, true));
+    // Told once, until the shell looks.
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+    r.engine.styled_screen(&b(1), 0, &mut screen).unwrap();
+    let s = screen.selection.unwrap();
+    assert_eq!((s.start.col, s.end.col), (4, 5));
+    assert_eq!(r.engine.selection_text(&b(1)).as_deref(), Some("tw"));
+    r.engine.clear_selection(&b(1));
+    assert_eq!(r.engine.take_events(), [Event::PaneChanged(b(1))]);
+    assert_eq!(r.engine.selection_text(&b(1)), None);
+
+    // Shift+click starts one if there is none, and grows one that has only
+    // been started.
+    r.engine.extend_or_select(&b(1), at(4, false), false);
+    assert_eq!(r.engine.selection_text(&b(1)), None);
+    r.engine.extend_or_select(&b(1), at(6, true), false);
+    assert_eq!(r.engine.selection_text(&b(1)).as_deref(), Some("two"));
+    r.engine.clear_selection(&b(1));
+    r.engine.take_events();
+
+    // Nothing to select in a pane that isn't there.
+    r.engine.select(&b(9), at(0, false), SelectBy::Line, false);
+    assert_eq!(r.engine.take_events(), []);
+    assert_eq!(r.engine.selection_text(&b(9)), None);
+}
+
+#[test]
 fn a_long_snapshot_on_lag_shows_as_catching_up() {
     let mut r = Rig::live("old");
     r.wait(1000);

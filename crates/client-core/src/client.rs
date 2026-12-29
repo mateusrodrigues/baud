@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use baud_proto::frame::Frame;
 use baud_proto::methods::Method;
 use baud_proto::methods::session::CellSize;
-use baud_vt::{KeyEvent, MouseEvent};
+use baud_vt::{KeyEvent, MouseEvent, SelectBy, ViewPoint};
 
 use crate::connection::DialError;
 use crate::engine::{CallError, Engine, EngineConfig, Event, Input};
@@ -144,6 +144,21 @@ impl Client {
         self.post(move |e| {
             e.mouse(&block, &event);
         });
+    }
+
+    /// [`Engine::select`].
+    pub fn select(&self, block: BlockId, at: ViewPoint, by: SelectBy, rectangular: bool) {
+        self.post(move |e| e.select(&block, at, by, rectangular));
+    }
+
+    /// [`Engine::extend_selection`].
+    pub fn extend_selection(&self, block: BlockId, to: ViewPoint) {
+        self.post(move |e| e.extend_selection(&block, to));
+    }
+
+    /// [`Engine::extend_or_select`].
+    pub fn extend_or_select(&self, block: BlockId, at: ViewPoint, rectangular: bool) {
+        self.post(move |e| e.extend_or_select(&block, at, rectangular));
     }
 
     /// [`Engine::focus`].
