@@ -184,7 +184,8 @@ impl Item {
 pub fn search(query: &str, servers: &[Server], actions: &[ActionEntry]) -> Vec<Item> {
     let words = fold(query);
     let words: Vec<&str> = words.split_whitespace().collect();
-    // With one server there is nothing to tell apart.
+    // One server isn't shown, so nor is it searched: there is nothing to
+    // tell apart.
     let several = servers.len() > 1;
 
     let mut needs_you = Vec::new();
@@ -193,7 +194,7 @@ pub fn search(query: &str, servers: &[Server], actions: &[ActionEntry]) -> Vec<I
     for server in servers {
         let place = several.then_some(server.name.as_str());
         for s in &server.sessions {
-            if let Some(rank) = rank(&words, &s.name, &[&server.name]) {
+            if let Some(rank) = rank(&words, &s.name, place.as_slice()) {
                 let blocked = s
                     .status
                     .as_ref()
@@ -217,8 +218,9 @@ pub fn search(query: &str, servers: &[Server], actions: &[ActionEntry]) -> Vec<I
                 }
             }
             // Every session has tabs: they are there for who looks for one.
+            let around: Vec<&str> = std::iter::once(s.name.as_str()).chain(place).collect();
             for t in s.tabs.iter().filter(|_| !words.is_empty()) {
-                let Some(rank) = rank(&words, &t.name, &[&s.name, &server.name]) else {
+                let Some(rank) = rank(&words, &t.name, &around) else {
                     continue;
                 };
                 // Words that name the session alone have found it.
@@ -544,6 +546,10 @@ mod tests {
                 ),
             ],
         )];
+        for word in ["this", "computer", "c"] {
+            let found = search(word, &one, &[]);
+            assert!(found.iter().all(|i| i.name.contains(word)), "{word}");
+        }
         let details: Vec<String> = search("", &one, &[])
             .into_iter()
             .map(|i| i.detail)

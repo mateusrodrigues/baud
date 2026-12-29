@@ -5,7 +5,7 @@
 //! The keyboard stays in the search field. The arrows move the selection in
 //! the list below it, which a screen reader hears as it moves.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use baud_client_core::status::StatusState;
@@ -36,9 +36,6 @@ pub struct Picker {
     nothing: gtk::Label,
     content: RefCell<Content>,
     rows: RefCell<Vec<Row>>,
-    /// The person has moved the selection since they last typed: it stays
-    /// on its row while the list changes under it.
-    moved: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -123,10 +120,9 @@ impl Picker {
             nothing,
             content: RefCell::new(Content { servers, actions }),
             rows: RefCell::default(),
-            moved: Cell::new(false),
         });
         picker.connect(Rc::new(choose), closed);
-        picker.fill();
+        picker.fill(true);
         picker.popover.popup();
         picker.entry.grab_focus();
         picker
@@ -145,8 +141,7 @@ impl Picker {
         let w = Rc::downgrade(self);
         self.entry.connect_changed(move |_| {
             if let Some(p) = w.upgrade() {
-                p.moved.set(false);
-                p.fill();
+                p.fill(true);
             }
         });
         // Escape, which the field would otherwise keep to itself.
@@ -172,9 +167,11 @@ impl Picker {
             on_click(false);
         });
 
+        let on_enter = Rc::clone(&pick);
+        self.entry.connect_activate(move |_| on_enter(false));
+        // After the field: its input method comes first, which has uses of
+        // its own for these keys while it composes.
         let keys = gtk::EventControllerKey::new();
-        // Before the field, which has uses of its own for some of these.
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, state| {
             let Some(p) = w.upgrade() else {
@@ -184,7 +181,9 @@ impl Picker {
                 Some(by) => p.step(by),
                 // The window's shortcuts don't reach in here.
                 None if is_picker_accel(key, state) => p.close(),
-                None if is_enter(key) => pick(state.contains(gdk::ModifierType::CONTROL_MASK)),
+                None if is_enter(key) && state.contains(gdk::ModifierType::CONTROL_MASK) => {
+                    pick(true);
+                }
                 None => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -224,19 +223,24 @@ impl Picker {
     pub fn update(&self, servers: Vec<Server>) {
         if self.content.borrow().servers != servers {
             self.content.borrow_mut().servers = servers;
-            self.fill();
+            self.fill(false);
         }
     }
 
     /// Lists what matches. Rows that stay are changed in place: a spinner
     /// goes on turning, and what is under the pointer stays there.
-    fn fill(&self) {
+    ///
+    /// What the person `typed` starts at the best match. A change that comes
+    /// from the server leaves the selection on its row and the list where it
+    /// was scrolled to.
+    fn fill(&self, typed: bool) {
         let query = self.entry.text();
         let items = {
             let c = self.content.borrow();
             search::search(&query, &c.servers, &c.actions)
         };
-        let before = self.moved.get().then(|| self.selected()).flatten();
+        let before = self.selected().filter(|_| !typed);
+        let scrolled = self.scroller.vadjustment().value();
 
         let same = {
             let rows = self.rows.borrow();
@@ -272,10 +276,21 @@ impl Picker {
             self.nothing.set_text(&text);
         }
 
-        let at = before
-            .and_then(|t| items.iter().position(|i| i.target.is_same(&t)))
-            .unwrap_or_else(|| search::first(&query, &items));
-        self.select(at);
+        let at = before.and_then(|t| items.iter().position(|i| i.target.is_same(&t)));
+        match at {
+            Some(_) if same => {}
+            Some(at) => {
+                self.select(at);
+                let scroller = self.scroller.downgrade();
+                // Rows that are new have no place yet.
+                glib::idle_add_local_once(move || {
+                    if let Some(s) = scroller.upgrade() {
+                        s.vadjustment().set_value(scrolled);
+                    }
+                });
+            }
+            None => self.go_to(search::first(&query, &items)),
+        }
     }
 
     fn group(&self, row: &gtk::ListBoxRow) -> Option<Group> {
@@ -304,8 +319,7 @@ impl Picker {
             1 | -1 => (at + by).rem_euclid(len as isize),
             _ => (at + by).clamp(0, last),
         };
-        self.moved.set(true);
-        self.select(to as usize);
+        self.go_to(to as usize);
         if let Some(row) = self.rows.borrow().get(to as usize) {
             // The focus doesn't move, so nothing else would say it.
             self.entry.announce(
@@ -315,13 +329,15 @@ impl Picker {
         }
     }
 
-    fn select(&self, at: usize) {
-        let rows = self.rows.borrow();
-        let Some(row) = rows.get(at).map(|r| r.row.clone()) else {
-            return;
-        };
-        drop(rows);
+    fn select(&self, at: usize) -> Option<gtk::ListBoxRow> {
+        let row = self.rows.borrow().get(at)?.row.clone();
         self.list.select_row(Some(&row));
+        Some(row)
+    }
+
+    /// Selects a row and brings it into view.
+    fn go_to(&self, at: usize) {
+        let Some(row) = self.select(at) else { return };
         // Rows that are new have no place yet.
         let scroller = self.scroller.downgrade();
         let list = self.list.downgrade();

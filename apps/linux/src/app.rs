@@ -1307,6 +1307,7 @@ impl AppWindow {
             }
             Target::Tab(place, window) => {
                 if !choice.new_window && self.place().as_ref() == Some(&place) {
+                    self.go_to_session(place.session);
                     return self.go_to_window(window);
                 }
                 self.host.go_to_tab(&window);
