@@ -113,12 +113,24 @@ struct Tracked {
     shown: bool,
 }
 
+impl Tracked {
+    fn new(view: &RecordView, shown: bool) -> Self {
+        Self {
+            state: view.state,
+            kind: view.kind,
+            msg: view.msg.clone(),
+            title: view.title.clone(),
+            shown,
+        }
+    }
+}
+
 /// Decides which status changes become desktop notifications.
 ///
-/// The shell feeds it every [`StatusUpdate`] the [`StatusModel`] returns
-/// ([`on_update`](Self::on_update)) and the pane the person is looking at
-/// ([`set_viewing`](Self::set_viewing)), and carries out the
-/// [`NotifyAction`]s it returns. It holds no timers: time is passed in, and
+/// The [`Engine`](crate::engine::Engine) feeds it every [`StatusUpdate`] the
+/// [`StatusModel`] returns ([`on_update`](Self::on_update)) and the pane the
+/// person is looking at ([`set_viewing`](Self::set_viewing)), and the shell
+/// carries out the [`NotifyAction`]s it returns. It holds no timers: time is passed in, and
 /// nothing is ever shown later than the update that caused it.
 ///
 /// # Policy
@@ -144,7 +156,8 @@ struct Tracked {
 ///    its notifications are withdrawn.
 /// 5. **Not old news.** Records in a snapshot (attach, or a re-read after
 ///    the event stream lagged) don't notify: they may be hours old, and
-///    their badges already show them.
+///    their badges already show them. Nor do those already there when the
+///    policy starts to cover them ([`set_policy`](Self::set_policy)).
 /// 6. **Rate limits.** At most one interrupting notification per session
 ///    per [`NotifyPolicy::per_session`] (a minute), and at most
 ///    [`NotifyPolicy::burst`] in all per [`NotifyPolicy::burst_window`], so
@@ -181,9 +194,22 @@ impl Notifier {
     }
 
     /// Changes the policy (the person toggled error or done notifications,
-    /// say). Takes effect from the next update.
-    pub fn set_policy(&mut self, policy: NotifyPolicy) {
+    /// say). Takes effect from the next update: what `model` says already
+    /// is old news, whichever states notify from now on.
+    pub fn set_policy(&mut self, policy: NotifyPolicy, model: &StatusModel) {
         self.policy = policy;
+        for block in model.blocks() {
+            for (id, _) in model.records(block) {
+                let Some(view) = model.view(block, id) else {
+                    continue;
+                };
+                if self.urgency(view.state).is_some() {
+                    self.tracked
+                        .entry((block.clone(), id.clone()))
+                        .or_insert_with(|| Tracked::new(&view, false));
+                }
+            }
+        }
     }
 
     /// How many notifications the rate limits have dropped.
@@ -264,16 +290,7 @@ impl Notifier {
             let show = !update.snapshot
                 && self.viewing.as_ref() != Some(block)
                 && self.allow(now, &update.session, urgency);
-            self.tracked.insert(
-                key,
-                Tracked {
-                    state: view.state,
-                    kind: view.kind,
-                    msg: view.msg.clone(),
-                    title: view.title.clone(),
-                    shown: show,
-                },
-            );
+            self.tracked.insert(key, Tracked::new(&view, show));
             if show {
                 actions.push(NotifyAction::Show(Box::new(Notification {
                     id: NotificationId::new(block, id),

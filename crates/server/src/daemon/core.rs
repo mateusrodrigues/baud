@@ -137,6 +137,7 @@ pub(super) enum Call {
     SetSessionLabel(proto::SetLabelParams),
     SetWindowLabel(proto::SetWindowLabelParams),
     SetBlockLabel(proto_block::SetLabelParams),
+    MarkViewed(proto_block::MarkViewedParams, Reach),
     /// Attaches `client` to the session the target names, within `reach`.
     Attach {
         client: ClientId,
@@ -600,6 +601,13 @@ impl Core {
                 let block = self.resolve_block(&p.block)?;
                 self.set_label(block, p.label)?;
                 json(&proto_block::SetLabelResult {
+                    block: block.to_string(),
+                })
+            }
+            Call::MarkViewed(p, reach) => {
+                let block = self.resolve_within(&p.block, reach)?;
+                self.status_changed(block, StatusTable::viewed);
+                json(&proto_block::MarkViewedResult {
                     block: block.to_string(),
                 })
             }

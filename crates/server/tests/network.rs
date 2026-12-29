@@ -610,6 +610,7 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
         "session.set_label" => json!({"session": "no-such-session"}),
         "session.set_window_label" => json!({"window": "no-such-window"}),
         "block.set_label" => json!({"block": "no-such-block"}),
+        "block.mark_viewed" => json!({"block": block}),
         "block.subscribe" => json!({"block": block}),
         "block.scrollback" => json!({"block": block, "start": 0, "count": 1}),
         "block.unsubscribe" => json!({"pane": pane.expect("subscribed first")}),
@@ -921,8 +922,13 @@ async fn session_grant_stays_in_its_session() {
                 ("events.subscribe", json!({"block": target})),
                 ("block.send", json!({"block": target, "text": "x"})),
                 ("session.focus_block", json!({"block": target})),
+                ("block.mark_viewed", json!({"block": target})),
             ] {
-                if matches!(method, "block.send" | "session.focus_block") && !typist {
+                let types = matches!(
+                    method,
+                    "block.send" | "session.focus_block" | "block.mark_viewed"
+                );
+                if types && !typist {
                     // A read-only grant is refused before the target.
                     continue;
                 }

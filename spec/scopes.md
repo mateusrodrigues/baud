@@ -20,6 +20,7 @@ for the rules.
 | `api.describe` | a connection | yes | yes | yes | yes | yes |
 | `api.list` | a connection | yes | yes | yes | yes | yes |
 | `block.capture` | read output: the `block` param | yes | yes | yes | own session | own session |
+| `block.mark_viewed` | send input: the `block` param | yes | yes | no | own session | no |
 | `block.scrollback` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.send` | send input: the `block` param | yes | yes | no | own session | no |
 | `block.set_label` | start or kill sessions | yes | no | no | no | no |
