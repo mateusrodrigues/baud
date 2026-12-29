@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PairingEndedParams",
+  "type": "object",
+  "properties": {
+    "confirmation": {
+      "description": "Six digits the device shows too (`042 917`), so a person can tell\nthat it is the one they meant. Only with `paired`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "device": {
+      "description": "The device that paired. Only with `paired`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeviceInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "message": {
+      "description": "For a person: what happened, when the outcome doesn't say it all.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "outcome": {
+      "$ref": "#/$defs/PairingOutcome"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "outcome"
+  ],
+  "$defs": {
+    "DeviceInfo": {
+      "description": "A trusted device.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "description": "When the device was added, `YYYY-MM-DD`.",
+          "type": "string"
+        },
+        "connections": {
+          "description": "How many network connections the device has open now.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "fingerprint": {
+          "description": "The key's SHA-256 fingerprint, as `ssh-keygen -lf` prints it.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The public key in OpenSSH form: `ssh-ed25519 <base64>` or\n`ecdsa-sha2-nistp256 <base64>`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "scope": {
+          "description": "`full`, `input`, `read-only`, `session:<uuid>:read-only` or\n`session:<uuid>:input`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "key",
+        "label",
+        "scope",
+        "added",
+        "connections"
+      ]
+    },
+    "PairingOutcome": {
+      "description": "How a pairing ended.",
+      "oneOf": [
+        {
+          "description": "A device paired, and the server trusts it now.",
+          "type": "string",
+          "const": "paired"
+        },
+        {
+          "description": "Nobody used the code in time.",
+          "type": "string",
+          "const": "expired"
+        },
+        {
+          "description": "Five devices tried with a wrong code.",
+          "type": "string",
+          "const": "too_many_failures"
+        },
+        {
+          "description": "`devices.cancel_pairing`, or the host key was replaced meanwhile.",
+          "type": "string",
+          "const": "cancelled"
+        },
+        {
+          "description": "A device had the right code, but the server couldn't trust its key\n(`message` says why). The code is used up.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    }
+  }
+}

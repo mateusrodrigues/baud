@@ -280,6 +280,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "hmac",
  "p256",
  "proptest",
  "rustix",
@@ -298,6 +299,7 @@ dependencies = [
  "baud-vt",
  "clap",
  "libc",
+ "qrcodegen",
  "rustix",
  "serde",
  "serde_json",
@@ -307,14 +309,18 @@ dependencies = [
 name = "baud-client-core"
 version = "0.1.0"
 dependencies = [
+ "baud-auth",
  "baud-osc",
  "baud-proto",
  "baud-server",
+ "baud-transport",
  "baud-vt",
  "libc",
  "proptest",
  "rustix",
+ "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -401,6 +407,7 @@ dependencies = [
  "baud-vt",
  "crc32fast",
  "getrandom 0.4.3",
+ "if-addrs",
  "libc",
  "quinn",
  "rcgen",
@@ -1753,6 +1760,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2689,6 +2706,12 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"

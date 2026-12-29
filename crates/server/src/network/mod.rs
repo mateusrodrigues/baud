@@ -1,6 +1,7 @@
 //! The network listener's pieces that don't depend on the main loop: its
 //! configuration, who a connection is ([`Authority`]), the trusted devices
-//! ([`devices`]) and the server's host key ([`host_key`]). The QUIC
+//! ([`devices`]), the server's host key ([`host_key`]) and the open
+//! pairing, if any ([`pairing`]). The QUIC
 //! listener itself runs inside the daemon (`daemon::quic`), since it hands
 //! each connection to the same code that serves the local socket.
 //!
@@ -14,7 +15,9 @@
 //!   doesn't start without an authorized_devices file it can read (an
 //!   empty one starts, and lets nobody in); there is no anonymous mode
 //!   (#63). Mutual TLS 1.3 refuses every key the file doesn't list before
-//!   any JSON-RPC is read.
+//!   any JSON-RPC is read. The one exception is a device that is pairing:
+//!   only while a pairing the user opened is, on a connection that can do
+//!   nothing else, and it must prove that it has the single-use code.
 //! - **Every connection re-checked.** A resumed TLS session skips the
 //!   verifier, so the key the session restores is looked up again, on
 //!   every connection, before the control stream is even accepted.
@@ -33,6 +36,7 @@
 
 pub mod devices;
 pub mod host_key;
+pub mod pairing;
 pub mod scopes;
 
 use std::fmt;
@@ -64,6 +68,8 @@ pub struct NetworkConfig {
     pub host_key: PathBuf,
     /// How often authorized_devices is checked for changes.
     pub reload_interval: Duration,
+    /// How long a pairing stays open ([`pairing::LIFETIME`]).
+    pub pairing_lifetime: Duration,
 }
 
 impl NetworkConfig {
@@ -75,6 +81,7 @@ impl NetworkConfig {
             authorized_devices: authorized_devices.into(),
             host_key: host_key.into(),
             reload_interval: Duration::from_millis(250),
+            pairing_lifetime: pairing::LIFETIME,
         }
     }
 }
@@ -162,6 +169,10 @@ pub struct NetworkStats {
     /// Open connections closed because their device was revoked or its
     /// scope changed.
     pub closed_by_reload: AtomicU64,
+    /// Devices that paired.
+    pub paired: AtomicU64,
+    /// Requests on pairing connections that were refused.
+    pub refused_pairings: AtomicU64,
 }
 
 impl NetworkStats {

@@ -15,8 +15,9 @@
 //! [`attach`].
 //!
 //! `baud devices` and `baud server rotate-key` manage the devices the
-//! server trusts and its host key ([`devices`]). `baud proxy` is the other
-//! end of `--host` ([`proxy`]).
+//! server trusts and its host key ([`devices`]). `baud pair` lets a new
+//! device in, and `baud pair join` is that device's end ([`pair`]). `baud
+//! proxy` is the other end of `--host` ([`proxy`]).
 
 #[cfg(unix)]
 mod attach;
@@ -28,6 +29,8 @@ mod devices;
 mod failure;
 #[cfg(unix)]
 mod human;
+#[cfg(unix)]
+mod pair;
 #[cfg(unix)]
 mod proxy;
 #[cfg(unix)]
@@ -148,6 +151,9 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// List, add, revoke and rescope the devices the server trusts
         #[command(subcommand)]
         Devices(DevicesCommand),
+        /// Pair a new device with the server: show a QR code, a link and 12
+        /// words, any of which lets one device in, once, within 5 minutes
+        Pair(crate::pair::PairArgs),
         /// Manage the server itself: its host key
         #[command(subcommand)]
         Server(ServerCommand),
@@ -411,6 +417,12 @@ With --json, a result is one line of JSON on stdout, shaped as
                 send_text,
             );
         }
+        // The new device's end: it has no server to call yet.
+        if let Command::Pair(args) = &cli.command
+            && let Some(join) = args.join()
+        {
+            return crate::pair::join(join, json).map(Done::from);
+        }
         let runtime_dir = match runtime_dir {
             Some(dir) if dir.is_absolute() => dir,
             Some(dir) => {
@@ -454,6 +466,10 @@ With --json, a result is one line of JSON on stdout, shaped as
         if let Command::Attach(args) = command {
             return crate::attach::run(target, json, args).map(Done::from);
         }
+        // So does `pair`, whose answer comes as a notification.
+        if let Command::Pair(args) = command {
+            return crate::pair::run(target, json, args).map(Done::from);
+        }
         // Verbs that follow events need a frames connection.
         let framing = match &command {
             Command::Wait { .. } | Command::Events(_) => Framing::Frames,
@@ -475,7 +491,9 @@ With --json, a result is one line of JSON on stdout, shaped as
             Command::Api(_) | Command::Session(_) | Command::Devices(_) | Command::Server(_) => {
                 commands(&mut client, &out, command, api_params)?
             }
-            Command::Attach(_) | Command::Proxy => unreachable!("handled above"),
+            Command::Attach(_) | Command::Pair(_) | Command::Proxy => {
+                unreachable!("handled above")
+            }
         };
         Ok(stdout.into())
     }

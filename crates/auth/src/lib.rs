@@ -4,9 +4,11 @@
 //! ([`fingerprint`]), in-memory signing keys ([`signing`]), access scopes
 //! ([`scope`]), the authorized_devices file parser
 //! ([`authorized_devices`]), the opt-in `~/.ssh/authorized_keys` source
-//! ([`authorized_keys`], read safely with [`ssh_file`]) and the merge of
-//! the two ([`trust`]). Pairing, peer verification, the scope checker
-//! and the audit log types come later.
+//! ([`authorized_keys`], read safely with [`ssh_file`]), the merge of the
+//! two ([`trust`]), the file a secret key is kept in ([`key_file`]), and
+//! the pairing code, its link and its proofs ([`pairing`]). Peer
+//! verification is in `baud-transport`, the scope checker in
+//! `baud-server`. The audit log types come later.
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +17,9 @@ pub mod authorized_keys;
 mod base64;
 pub mod fingerprint;
 pub mod key;
+#[cfg(unix)]
+pub mod key_file;
+pub mod pairing;
 pub mod scope;
 pub mod signing;
 pub mod ssh_file;

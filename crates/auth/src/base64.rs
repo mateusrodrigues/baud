@@ -70,6 +70,26 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Encodes without padding in the URL-safe alphabet (RFC 4648 section 5),
+/// for links.
+pub(crate) fn encode_url(bytes: &[u8]) -> String {
+    let mut out = encode(bytes);
+    out.truncate(out.trim_end_matches('=').len());
+    out.replace('+', "-").replace('/', "_")
+}
+
+/// Decodes canonical unpadded URL-safe base64, as [`encode_url`] writes it.
+pub(crate) fn decode_url(text: &str) -> Option<Vec<u8>> {
+    if text.contains(['+', '/', '=']) {
+        return None;
+    }
+    let mut padded = text.replace('-', "+").replace('_', "/");
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    decode(padded.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +106,15 @@ mod tests {
         ] {
             assert_eq!(encode(plain.as_bytes()), enc);
             assert_eq!(decode(enc.as_bytes()).unwrap(), plain.as_bytes());
+        }
+    }
+
+    #[test]
+    fn url_safe() {
+        assert_eq!(encode_url(&[0xfb, 0xff, 0xfe, 0xff]), "-__-_w");
+        assert_eq!(decode_url("-__-_w").unwrap(), [0xfb, 0xff, 0xfe, 0xff]);
+        for bad in ["", "+__-_w", "-__-_w==", "-__-_x", "-__-_", "a b"] {
+            assert_eq!(decode_url(bad), None, "{bad:?}");
         }
     }
 

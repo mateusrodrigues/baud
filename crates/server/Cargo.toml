@@ -47,7 +47,11 @@ signal-hook = { version = "0.4.6", default-features = false }
 baud-auth = { path = "../auth" }
 baud-transport = { path = "../transport" }
 getrandom = "0.4.3"
+# This machine's addresses, for a pairing link.
+if-addrs = "0.16.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# Only to name the TLS configs' types.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.2"
 # The resume journal's sealing (ChaCha20-Poly1305) and key check

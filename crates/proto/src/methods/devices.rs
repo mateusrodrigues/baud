@@ -170,3 +170,93 @@ impl Method for DevicesSetScope {
     type Params = DevicesSetScopeParams;
     type Result = DeviceChanged;
 }
+
+// ---- devices.pair ----
+
+/// `devices.pair`: open a pairing, so that one new device can enroll its
+/// key by proving that it knows the code in the result. It stays open for
+/// five minutes, until a device has paired, until
+/// five wrong proofs came, or until this connection ends or calls
+/// `devices.cancel_pairing`, whichever is first; then the server sends this
+/// connection `client.pairing_ended`. One pairing at a time: a second is
+/// `invalid_request`.
+///
+/// Needs a connection that asked for frames in the handshake, for the
+/// notification.
+pub struct DevicesPair;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DevicesPairParams {
+    /// What the new device may do, as for `devices.add`.
+    pub scope: String,
+    /// The new device's label. Left out, the device names itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Where the device can reach this server, best first: `host` or
+    /// `host:port` (the port is the listener's if left out). Empty or left
+    /// out, the server works them out from the address it listens on and
+    /// its network interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 8))]
+    pub addresses: Vec<String>,
+}
+
+/// An open pairing. The link and the words both hold the code: whoever has
+/// either can pair until it is used or expires.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DevicesPairResult {
+    /// The pairing link (`baud://pair?...`), to show as a QR code.
+    pub link: String,
+    /// The code as 12 words, for a device that can't scan.
+    pub words: String,
+    /// The addresses in the link, `host:port` each.
+    pub addresses: Vec<String>,
+    /// The fingerprint of the server's host key, as `ssh-keygen -lf`
+    /// prints it.
+    pub fingerprint: String,
+    /// The scope the device will get.
+    pub scope: String,
+    /// Seconds until the pairing expires.
+    #[schemars(range(max = u32::MAX))]
+    pub expires_in: u32,
+}
+
+// The link and the words are the pairing code.
+impl std::fmt::Debug for DevicesPairResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicesPairResult")
+            .field("addresses", &self.addresses)
+            .field("fingerprint", &self.fingerprint)
+            .field("scope", &self.scope)
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Method for DevicesPair {
+    const NAME: &'static str = "devices.pair";
+    const SUMMARY: &'static str = "Open a pairing for one new device, with a single-use code";
+    const ACCESS: Access = Access::Devices;
+    type Params = DevicesPairParams;
+    type Result = DevicesPairResult;
+}
+
+// ---- devices.cancel_pairing ----
+
+/// `devices.cancel_pairing`: close the pairing this connection opened. One
+/// opened by another connection, or none, is `not_found`.
+pub struct DevicesCancelPairing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DevicesCancelPairingResult {}
+
+impl Method for DevicesCancelPairing {
+    const NAME: &'static str = "devices.cancel_pairing";
+    const SUMMARY: &'static str = "Close the pairing this connection opened";
+    const ACCESS: Access = Access::Devices;
+    type Params = NoParams;
+    type Result = DevicesCancelPairingResult;
+}

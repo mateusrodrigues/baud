@@ -13,6 +13,8 @@
 //! - [`link`]: a connection past its handshake, whatever transport it is
 //!   on: the local socket, or ssh to another machine (`ssh host baud
 //!   proxy`).
+//! - [`servers`]: this device's key, and the servers it has paired with.
+//! - [`pairing`]: pairing with a server, from its link or its words.
 //! - [`pane`]: one pane's stream: snapshots, offsets, acks, input frames.
 //! - [`session`]: the sessions, windows and blocks.
 //! - [`status`]: program status (OSC 7501) as clients show it, with the
@@ -26,7 +28,11 @@ pub mod connection;
 pub mod engine;
 mod ids;
 pub mod link;
+#[cfg(unix)]
+pub mod pairing;
 pub mod pane;
+#[cfg(unix)]
+pub mod servers;
 pub mod session;
 pub mod status;
 

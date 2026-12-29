@@ -26,6 +26,21 @@
 //! 4. A connection thread serves it with `conn::serve_on`, as the local
 //!    socket's are served, with the device's [`Authority`].
 //!
+//! A pairing connection (ALPN `baud-pair/1`) leaves this path right after
+//! its ClientHello.
+//!
+//! # Pairing
+//!
+//! While a pairing is open (`devices.pair`, [`Pairing`]), each connection
+//! is accepted with a TLS config of its own that also takes
+//! `baud-pair/1`, on which alone an unknown key gets through the handshake
+//! (`baud_transport::pairing`). [`enroll_on`] serves such a connection: it
+//! reads one `pairing.enroll` request, checks the proof it carries, adds
+//! the key to authorized_devices, answers and closes. It never reaches the
+//! control plane: a device that paired connects again, as any other. The
+//! rest of the time the listener doesn't know `baud-pair/1`, and refuses
+//! such connections in the handshake.
+//!
 //! # 0-RTT
 //!
 //! Early data is replayable, so before the handshake has completed
@@ -81,21 +96,29 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use baud_auth::{PublicKey, SigningKey};
+use baud_auth::authorized_devices::Label;
+use baud_auth::pairing::Proof;
+use baud_auth::{Entry, Fingerprint, PublicKey, SigningKey};
 use baud_proto::frame::{self, Frame, FrameType, HEADER_LEN, Header, PaneHandle, ReadError};
+use baud_proto::methods::client::{PairingEndedParams, PairingOutcome};
+use baud_proto::pairing::{Enroll, EnrollParams, EnrollResult, MAX_LINE};
+use baud_proto::{ErrorCode, ErrorObject, Id, Message, Method, Response};
+use baud_transport::pairing::{self as wire, PAIR_ALPN};
 use baud_transport::resync::{Scan, Scanner};
 use baud_transport::rotation::Rotation;
 use baud_transport::{ALPN, close, peer_key};
+use rustls::server::StoresServerSessions;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 
 use super::conn::{self, Cutoff, FrameSink, FrameSource, FramesIo};
 use super::core::Msg;
 use super::data::{DataStats, Outbox};
-use super::{Connections, StartError, log};
+use super::{Connections, StartError, admin, log};
 use crate::network::devices::{Devices, Registration};
+use crate::network::pairing::{Attempt, Offer, Pairing, ended};
 use crate::network::{Authority, Device, NetworkConfig, NetworkStats};
 
 /// How many client frames may wait for the connection thread.
@@ -109,6 +132,10 @@ const LINGER: Duration = Duration::from_secs(2);
 /// before it is closed anyway (without a code the client can read).
 const REFUSED_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a pairing connection may take from its handshake to its whole
+/// request.
+const PAIRING_LIMIT: Duration = Duration::from_secs(10);
+
 /// The running listener.
 pub(super) struct Network {
     runtime: Runtime,
@@ -120,17 +147,29 @@ pub(super) struct Network {
 }
 
 /// What the main loop changes in the running listener: the trusted
-/// devices (`devices.*`) and the host key (`server.rotate_host_key`).
+/// devices (`devices.*`), the pairing (`devices.pair`) and the host key
+/// (`server.rotate_host_key`).
 #[derive(Clone)]
 pub(super) struct Admin {
     pub(super) devices: Arc<Devices>,
+    pub(super) pairing: Arc<Pairing>,
+    pub(super) pairing_lifetime: Duration,
     host: Arc<HostKey>,
+    /// The listener's runtime, for a pairing's timer.
+    handle: Handle,
 }
 
 struct HostKey {
     endpoint: quinn::Endpoint,
     path: PathBuf,
-    current: Mutex<Arc<SigningKey>>,
+    current: Mutex<CurrentKey>,
+}
+
+/// The host key, and the session cache of the config that presents it: a
+/// rotation starts with an empty one.
+struct CurrentKey {
+    key: Arc<SigningKey>,
+    sessions: Arc<dyn StoresServerSessions>,
 }
 
 impl Admin {
@@ -140,14 +179,67 @@ impl Admin {
             .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .key
             .public_key()
             .clone()
     }
 
+    /// The address the listener is bound to.
+    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.host.endpoint.local_addr()
+    }
+
+    /// Opens a pairing, which ends by itself after
+    /// [`pairing_lifetime`](Self::pairing_lifetime). False if another is
+    /// open.
+    pub(super) fn open_pairing(&self, offer: Offer, now: Instant) -> bool {
+        let expires = now + self.pairing_lifetime;
+        let Some(id) = self.pairing.open(offer, expires, now) else {
+            return false;
+        };
+        let pairing = Arc::clone(&self.pairing);
+        self.handle.spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if pairing.expire(id) {
+                log(format_args!("the pairing expired: no device used its code"));
+            }
+        });
+        true
+    }
+
+    /// While a pairing is open, the config for the next connection, which
+    /// may be the device that pairs, and the host key it presents. A
+    /// config is good for one connection.
+    fn pairing_config(&self) -> Option<(Arc<quinn::ServerConfig>, Fingerprint)> {
+        if !self.pairing.is_open(Instant::now()) {
+            return None;
+        }
+        let (key, sessions) = {
+            let current = self
+                .host
+                .current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&current.key), Arc::clone(&current.sessions))
+        };
+        let host = key.public_key().fingerprint();
+        let config = wire::server_config(key, Arc::clone(&self.devices) as _, sessions)
+            .map_err(|e| format!("cannot set up TLS: {e}"))
+            .and_then(quic_config);
+        match config {
+            Ok(config) => Some((Arc::new(config), host)),
+            // The connection is served as if no pairing were open.
+            Err(e) => {
+                log(format_args!("cannot pair: {e}"));
+                None
+            }
+        }
+    }
+
     /// Replaces the host key: a new one on disk, signed by the old one,
     /// then a TLS config with it for every new connection. Open
-    /// connections keep theirs. Returns the signed rotation, for the
-    /// clients.
+    /// connections keep theirs, and an open pairing, whose link names the
+    /// old key, ends. Returns the signed rotation, for the clients.
     pub(super) fn rotate_host_key(&self) -> Result<Rotation, String> {
         let mut current = self
             .host
@@ -158,26 +250,35 @@ impl Admin {
             .map(Arc::new)
             .map_err(|e| format!("cannot write the new host key: {e}"))?;
         let rotation =
-            Rotation::sign(&current, new.public_key().clone()).map_err(|e| e.to_string())?;
-        let config = server_config(Arc::clone(&new), Arc::clone(&self.devices))?;
+            Rotation::sign(&current.key, new.public_key().clone()).map_err(|e| e.to_string())?;
+        let (config, sessions) = server_config(Arc::clone(&new), Arc::clone(&self.devices))?;
         self.host.endpoint.set_server_config(Some(config));
         log(format_args!(
             "host key rotated: {} replaces {}",
             new.public_key().fingerprint(),
-            current.public_key().fingerprint()
+            current.key.public_key().fingerprint()
         ));
-        *current = new;
+        *current = CurrentKey { key: new, sessions };
+        drop(current);
+        self.pairing
+            .cancel_any("the server's host key was replaced; start again");
         Ok(rotation)
     }
 }
 
-/// The QUIC server config for `host` and `devices`.
+/// The QUIC server config for `host` and `devices`, and its session cache.
 fn server_config(
     host: Arc<SigningKey>,
     devices: Arc<Devices>,
-) -> Result<quinn::ServerConfig, String> {
+) -> Result<(quinn::ServerConfig, Arc<dyn StoresServerSessions>), String> {
     let tls = baud_transport::server_config(host, devices)
         .map_err(|e| format!("cannot set up TLS: {e}"))?;
+    let sessions = Arc::clone(&tls.session_storage);
+    Ok((quic_config(tls)?, sessions))
+}
+
+/// The QUIC side of a server config: the same whatever its TLS side.
+fn quic_config(tls: rustls::ServerConfig) -> Result<quinn::ServerConfig, String> {
     let crypto =
         baud_transport::quic_server_crypto(tls).map_err(|e| format!("cannot set up QUIC: {e}"))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -219,7 +320,7 @@ impl Network {
         let host = crate::network::host_key::load_or_create(&config.host_key)
             .map(Arc::new)
             .map_err(|e| fail("cannot load the host key", &e))?;
-        let server =
+        let (server, sessions) =
             server_config(Arc::clone(&host), Arc::clone(&devices)).map_err(StartError::Network)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -234,11 +335,17 @@ impl Network {
         };
         let admin = Admin {
             devices: Arc::clone(&devices),
+            pairing: Arc::default(),
+            pairing_lifetime: config.pairing_lifetime,
             host: Arc::new(HostKey {
                 endpoint: endpoint.clone(),
                 path: config.host_key.clone(),
-                current: Mutex::new(host),
+                current: Mutex::new(CurrentKey {
+                    key: host,
+                    sessions,
+                }),
             }),
+            handle: runtime.handle().clone(),
         };
         Ok(Self {
             runtime,
@@ -268,6 +375,7 @@ impl Network {
             handle: self.runtime.handle().clone(),
             devices: Arc::clone(&self.devices),
             stats: Arc::clone(&self.stats),
+            admin: self.admin.clone(),
             tx: Mutex::new(tx),
             conns,
             data,
@@ -315,6 +423,7 @@ struct Ctx {
     handle: Handle,
     devices: Arc<Devices>,
     stats: Arc<NetworkStats>,
+    admin: Admin,
     /// A `Mutex` only to make it `Sync`; each connection clones it.
     tx: Mutex<Sender<Msg>>,
     conns: Connections,
@@ -361,7 +470,11 @@ async fn settled(handshake: &mut watch::Receiver<Handshake>) -> Handshake {
 
 async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
     let remote = incoming.remote_address();
-    let mut connecting = match incoming.accept() {
+    let (accepted, pairing_host) = match ctx.admin.pairing_config() {
+        Some((config, host)) => (incoming.accept_with(config), Some(host)),
+        None => (incoming.accept(), None),
+    };
+    let mut connecting = match accepted {
         Ok(c) => c,
         Err(e) => {
             log(format_args!("QUIC connection from {remote} refused: {e}"));
@@ -370,9 +483,21 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
     };
     // The ClientHello. After it the server knows whether the session
     // resumed, and if so the device key the ticket restored.
-    if let Err(e) = connecting.handshake_data().await {
-        NetworkStats::bump(&ctx.stats.failed_handshakes);
-        log(format_args!("QUIC handshake from {remote} failed: {e}"));
+    let hello = match connecting.handshake_data().await {
+        Ok(hello) => hello,
+        Err(e) => {
+            NetworkStats::bump(&ctx.stats.failed_handshakes);
+            log(format_args!("QUIC handshake from {remote} failed: {e}"));
+            return;
+        }
+    };
+    // A device that wants to pair: its connection does nothing else.
+    let alpn = hello
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()
+        .and_then(|h| h.protocol);
+    if let (Some(host), Some(PAIR_ALPN)) = (pairing_host, alpn.as_deref()) {
+        enroll_on(connecting, host, remote, &ctx).await;
         return;
     }
     // On a server `into_0rtt` always succeeds: it hands over the connection
@@ -515,6 +640,192 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
     if let Err(e) = served {
         log(format_args!("cannot serve a QUIC connection: {e}"));
     }
+}
+
+/// Serves a pairing connection: one `pairing.enroll`, once the handshake
+/// has completed (what came earlier could be a replay), and its answer.
+async fn enroll_on(
+    connecting: quinn::Connecting,
+    host: Fingerprint,
+    remote: SocketAddr,
+    ctx: &Ctx,
+) {
+    let connection = match connecting.await {
+        Ok(c) => c,
+        Err(e) => {
+            NetworkStats::bump(&ctx.stats.failed_handshakes);
+            log(format_args!("QUIC handshake from {remote} failed: {e}"));
+            return;
+        }
+    };
+    NetworkStats::bump(&ctx.stats.handshakes);
+    let request = tokio::time::timeout(PAIRING_LIMIT, async {
+        let (send, mut recv) = connection.accept_bi().await?;
+        io::Result::Ok((send, read_line(&mut recv).await?))
+    })
+    .await;
+    match request {
+        Ok(Ok((mut send, line))) => {
+            let (id, outcome) = match parse_enroll(&line) {
+                Ok((id, params)) => (Some(id), enroll(&connection, host, params, ctx)),
+                Err((id, e)) => (id, Err(e)),
+            };
+            let response = match outcome {
+                Ok(result) => Response::result::<Enroll>(
+                    id.expect("a request that was served has an ID"),
+                    &result,
+                ),
+                Err(e) => {
+                    NetworkStats::bump(&ctx.stats.refused_pairings);
+                    // Quoted: it may repeat what a stranger sent.
+                    log(format_args!(
+                        "pairing with {remote} refused: {:?}",
+                        e.message
+                    ));
+                    Response::error(id, e)
+                }
+            };
+            let mut answer = serde_json::to_vec(&response).expect("a response serializes");
+            answer.push(b'\n');
+            if send.write_all(&answer).await.is_ok() && send.finish().is_ok() {
+                // Until the client has it all.
+                let _ = tokio::time::timeout(LINGER, send.stopped()).await;
+            }
+        }
+        // It may be one of several addresses the device tried, and it uses
+        // another.
+        Ok(Err(e)) => log(format_args!(
+            "pairing connection from {remote} ended without a request: {e}"
+        )),
+        Err(_) => log(format_args!(
+            "pairing connection from {remote} sent no request in time"
+        )),
+    }
+    connection.close(close::NORMAL.into(), b"");
+}
+
+/// Reads a line of at most [`MAX_LINE`] bytes, or what comes before the
+/// end of the stream.
+async fn read_line(recv: &mut quinn::RecvStream) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    while let Some(chunk) = recv.read_chunk(MAX_LINE, true).await? {
+        line.extend_from_slice(&chunk.bytes);
+        if let Some(end) = line.iter().position(|&b| b == b'\n') {
+            line.truncate(end);
+        } else if line.len() <= MAX_LINE {
+            continue;
+        }
+        break;
+    }
+    if line.len() > MAX_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the request is too long",
+        ));
+    }
+    Ok(line)
+}
+
+fn parse_enroll(line: &[u8]) -> Result<(Id, EnrollParams), (Option<Id>, ErrorObject)> {
+    let text = std::str::from_utf8(line).map_err(|e| {
+        (
+            None,
+            ErrorObject::new(ErrorCode::ParseError, format!("not UTF-8: {e}")),
+        )
+    })?;
+    let Message::Request(request) = Message::parse(text)? else {
+        let e = ErrorObject::new(ErrorCode::InvalidRequest, "not a request");
+        return Err((None, e));
+    };
+    if request.method != Enroll::NAME {
+        let e = ErrorObject::new(
+            ErrorCode::MethodNotFound,
+            format!("a pairing connection takes only {}", Enroll::NAME),
+        );
+        return Err((Some(request.id), e));
+    }
+    match request.params::<Enroll>() {
+        Ok(params) => Ok((request.id, params)),
+        Err(e) => Err((Some(request.id), e)),
+    }
+}
+
+/// Trusts the device on the other end of `connection`, if it proves that
+/// it has the open pairing's code, and tells whoever opened the pairing.
+fn enroll(
+    connection: &quinn::Connection,
+    host: Fingerprint,
+    params: EnrollParams,
+    ctx: &Ctx,
+) -> Result<EnrollResult, ErrorObject> {
+    let internal =
+        |e: &dyn std::fmt::Display| ErrorObject::new(ErrorCode::InternalError, e.to_string());
+    let key = peer_key(connection).ok_or_else(|| internal(&"no device key"))?;
+    let binding = wire::binding(connection, host, key.fingerprint()).map_err(|e| internal(&e))?;
+    let digits = wire::confirmation(connection, &binding).map_err(|e| internal(&e))?;
+    // Checked before the proof: a bad label mustn't use the code up.
+    let own_label = Label::new(params.label)
+        .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, format!("invalid label: {e}")))?;
+    let proof = Proof::from_base64(&params.proof);
+    let grant = match ctx
+        .admin
+        .pairing
+        .attempt(&binding, proof.as_ref(), Instant::now())
+    {
+        Attempt::Right(grant) => grant,
+        Attempt::Wrong { closed } => {
+            if closed {
+                log(format_args!("pairing closed: too many wrong codes"));
+            }
+            return Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                "the pairing code is wrong",
+            ));
+        }
+        Attempt::Closed => {
+            return Err(ErrorObject::new(
+                ErrorCode::NotFound,
+                "no pairing is open: the code was used already, expired or was closed",
+            ));
+        }
+    };
+    let entry = Entry {
+        key,
+        label: grant.label.unwrap_or(own_label),
+        scope: grant.scope,
+        added: admin::today(),
+        push: None,
+        line: 0,
+    };
+    // Writes a small file. The runtime has another thread for the
+    // connections meanwhile.
+    let enrolled = tokio::task::block_in_place(|| ctx.devices.enroll(entry));
+    let entry = match enrolled {
+        Ok(entry) => entry,
+        Err(e) => {
+            let message = format!("cannot trust the device: {e}");
+            (grant.report)(ended(PairingOutcome::Failed, Some(&message)));
+            return Err(internal(&message));
+        }
+    };
+    NetworkStats::bump(&ctx.stats.paired);
+    log(format_args!(
+        "paired device {:?} ({}) with scope {}",
+        entry.label.as_str(),
+        entry.key.fingerprint(),
+        entry.scope
+    ));
+    (grant.report)(PairingEndedParams {
+        device: Some(admin::info(&entry, ctx.devices.connections(&entry.key))),
+        confirmation: Some(digits.to_string()),
+        ..ended(PairingOutcome::Paired, None)
+    });
+    Ok(EnrollResult {
+        proof: grant.proof.to_base64(),
+        label: entry.label.as_str().to_owned(),
+        scope: entry.scope.to_string(),
+        server: super::core::host_name(),
+    })
 }
 
 /// Looks the connection's key up in authorized_devices, and registers the

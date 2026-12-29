@@ -18,6 +18,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use baud_auth::{Fingerprint, PublicKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -156,6 +157,40 @@ impl Check {
     }
 }
 
+/// Implements the parts of [`ServerCertVerifier`] every client verifier
+/// here shares.
+macro_rules! client_side_common {
+    () => {
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(tls12_refused())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.check
+                .verify_tls13(message, cert, dss)
+                .map_err(Reject::into_error)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            ALLOWED_SCHEMES.to_vec()
+        }
+
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    };
+}
+
 fn tls12_refused() -> Error {
     Error::PeerIncompatible(PeerIncompatible::Tls13RequiredForQuic)
 }
@@ -193,33 +228,48 @@ impl ServerCertVerifier for PinnedServerVerifier {
         Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(
+    client_side_common!();
+}
+
+/// Client side, while pairing: accepts the server whose key has the
+/// fingerprint in the pairing link, or, when the person typed the code's
+/// words and so has no fingerprint, any well-formed key. Then the server's
+/// own proof of the code is what tells the client it is the right one
+/// ([`crate::pairing`]); until it checks out the key is trusted for
+/// nothing.
+#[derive(Debug)]
+pub(crate) struct PairingServerVerifier {
+    host: Option<Fingerprint>,
+    check: Check,
+}
+
+impl PairingServerVerifier {
+    pub(crate) fn new(host: Option<Fingerprint>) -> Self {
+        Self {
+            host,
+            check: Check::new(),
+        }
+    }
+}
+
+impl ServerCertVerifier for PairingServerVerifier {
+    fn verify_server_cert(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        Err(tls12_refused())
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let key = Check::key(end_entity, intermediates).map_err(Reject::into_error)?;
+        let found = key.fingerprint();
+        if self.host.is_some_and(|host| host != found) {
+            return Err(Reject::NotTrusted(found).into_error());
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        self.check
-            .verify_tls13(message, cert, dss)
-            .map_err(Reject::into_error)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ALLOWED_SCHEMES.to_vec()
-    }
-
-    fn requires_raw_public_keys(&self) -> bool {
-        true
-    }
+    client_side_common!();
 }
 
 /// Server side: client authentication is mandatory, and a device gets in
@@ -288,6 +338,82 @@ impl ClientCertVerifier for DeviceVerifier {
         self.check
             .verify_tls13(message, cert, dss)
             .map_err(|r| self.refuse(r))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ALLOWED_SCHEMES.to_vec()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// Server side, on a connection accepted while the server is pairing: as
+/// [`DeviceVerifier`], but it also lets in a key nobody trusts yet if the
+/// connection can only be a pairing one (`pairing`, which the config's
+/// certificate resolver sets from the ClientHello's ALPN: see
+/// [`crate::pairing`]). The handshake still proves that the client holds
+/// the key.
+#[derive(Debug)]
+pub(crate) struct PairingDeviceVerifier {
+    trusted: DeviceVerifier,
+    pairing: Arc<AtomicBool>,
+}
+
+impl PairingDeviceVerifier {
+    pub(crate) fn new(lookup: Arc<dyn DeviceLookup>, pairing: Arc<AtomicBool>) -> Self {
+        Self {
+            trusted: DeviceVerifier::new(lookup),
+            pairing,
+        }
+    }
+}
+
+impl ClientCertVerifier for PairingDeviceVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if !self.pairing.load(Ordering::SeqCst) {
+            return self
+                .trusted
+                .verify_client_cert(end_entity, intermediates, now);
+        }
+        Check::key(end_entity, intermediates).map_err(|r| self.trusted.refuse(r))?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(tls12_refused())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.trusted.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

@@ -8,18 +8,25 @@
 //! or rescoped device's connections before the call returns. Without the
 //! listener there are no trusted devices and no host key, and every one of
 //! these calls is `method_not_found`.
+//!
+//! `devices.pair` opens a pairing ([`Pairing`](crate::network::pairing)),
+//! which the listener then lets one device use (`quic::enroll_on`). It
+//! belongs to the connection that called it, which hears how it ended.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use baud_auth::authorized_devices::edit::EditError;
 use baud_auth::authorized_devices::{Date, Label};
+use baud_auth::pairing::{Address, Code, Link, MAX_ADDRESSES};
 use baud_auth::{Entry, PublicKey, Scope};
 use baud_proto::frame::Frame;
-use baud_proto::methods::client::HostKeyRotated;
+use baud_proto::methods::client::{HostKeyRotated, PairingEnded, PairingEndedParams};
 use baud_proto::methods::devices::{
     AmbiguousDeviceData, DeviceChanged, DeviceInfo, DevicesAdd, DevicesAddParams, DevicesAddResult,
-    DevicesList, DevicesListResult, DevicesRevoke, DevicesRevokeParams, DevicesSetScope,
+    DevicesCancelPairing, DevicesCancelPairingResult, DevicesList, DevicesListResult, DevicesPair,
+    DevicesPairParams, DevicesPairResult, DevicesRevoke, DevicesRevokeParams, DevicesSetScope,
     DevicesSetScopeParams,
 };
 use baud_proto::methods::server::{RotateHostKey, RotateHostKeyResult};
@@ -28,11 +35,14 @@ use baud_proto::{ErrorCode, ErrorObject, Notification};
 use serde::Serialize;
 
 use super::clipboard::Recipient;
+use super::conn::Cutoff;
 use super::core::CallResult;
+use super::data::Outbox;
 use super::log;
 use super::quic::Admin;
 use crate::model::ClientId;
 use crate::network::devices::{ChangeError, FindError};
+use crate::network::pairing::{self, Offer};
 
 /// The admin calls, with their typed params.
 pub(super) enum AdminCall {
@@ -40,7 +50,18 @@ pub(super) enum AdminCall {
     DevicesAdd(DevicesAddParams),
     DevicesRevoke(DevicesRevokeParams),
     DevicesSetScope(DevicesSetScopeParams),
+    DevicesPair(DevicesPairParams, PairingOwner),
+    DevicesCancelPairing(ClientId),
     RotateHostKey(NoParams),
+}
+
+/// The connection a pairing belongs to.
+pub(super) struct PairingOwner {
+    pub(super) client: ClientId,
+    /// Where it hears how the pairing ended.
+    pub(super) outbox: Arc<Outbox>,
+    /// Set if its device is revoked: then the pairing is worth nothing.
+    pub(super) cutoff: Cutoff,
 }
 
 impl AdminCall {
@@ -50,6 +71,8 @@ impl AdminCall {
             Self::DevicesAdd(_) => DevicesAdd::NAME,
             Self::DevicesRevoke(_) => DevicesRevoke::NAME,
             Self::DevicesSetScope(_) => DevicesSetScope::NAME,
+            Self::DevicesPair(..) => DevicesPair::NAME,
+            Self::DevicesCancelPairing(_) => DevicesCancelPairing::NAME,
             Self::RotateHostKey(_) => RotateHostKey::NAME,
         }
     }
@@ -143,6 +166,17 @@ pub(super) fn call(
                 closed: count(closed),
             })
         }
+        AdminCall::DevicesPair(p, owner) => pair(admin, p, owner),
+        AdminCall::DevicesCancelPairing(client) => {
+            if !admin.pairing.cancel(client) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "this connection has no pairing open",
+                ));
+            }
+            log(format_args!("pairing cancelled"));
+            json(&DevicesCancelPairingResult {})
+        }
         AdminCall::RotateHostKey(NoParams {}) => {
             let rotation = admin
                 .rotate_host_key()
@@ -168,7 +202,102 @@ pub(super) fn call(
     }
 }
 
-fn info(e: &Entry, connections: u32) -> DeviceInfo {
+/// Opens a pairing for `owner`.
+fn pair(admin: &Admin, p: DevicesPairParams, owner: PairingOwner) -> CallResult {
+    let scope = parse_scope(&p.scope)?;
+    let label = p
+        .label
+        .map(Label::new)
+        .transpose()
+        .map_err(|e| invalid_params(format!("invalid label: {e}")))?;
+    let addresses = pairing_addresses(admin, &p.addresses)?;
+    let code =
+        Code::generate().map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))?;
+    let link = Link {
+        addresses,
+        host: admin.host_key().fingerprint(),
+        code: code.clone(),
+    };
+    let PairingOwner {
+        client,
+        outbox,
+        cutoff,
+    } = owner;
+    let offer = Offer {
+        code,
+        scope,
+        label,
+        owner: client,
+        allowed: Box::new(move || !cutoff.is_cut()),
+        report: Box::new(move |ended| {
+            outbox.push_control(pairing_ended(&ended));
+        }),
+    };
+    let now = Instant::now();
+    if !admin.open_pairing(offer, now) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidRequest,
+            "another pairing is open: finish or close it first",
+        ));
+    }
+    log(format_args!(
+        "pairing opened for a device with scope {scope}, for {} s",
+        admin.pairing_lifetime.as_secs()
+    ));
+    json(&DevicesPairResult {
+        link: link.to_text().to_string(),
+        words: link.code.to_words().to_string(),
+        addresses: link.addresses.iter().map(ToString::to_string).collect(),
+        fingerprint: link.host.to_string(),
+        scope: scope.to_string(),
+        expires_in: u32::try_from(admin.pairing_lifetime.as_secs()).unwrap_or(u32::MAX),
+    })
+}
+
+/// The addresses for the link: those the caller gave, or else those found.
+fn pairing_addresses(admin: &Admin, given: &[String]) -> Result<Vec<Address>, ErrorObject> {
+    let bound = admin.local_addr().map_err(|e| {
+        ErrorObject::new(
+            ErrorCode::InternalError,
+            format!("cannot tell the listener's address: {e}"),
+        )
+    })?;
+    if given.len() > MAX_ADDRESSES {
+        return Err(invalid_params(format!("at most {MAX_ADDRESSES} addresses")));
+    }
+    if !given.is_empty() {
+        return given
+            .iter()
+            .map(|text| {
+                Address::parse(text, bound.port())
+                    .map_err(|e| invalid_params(format!("{text:?}: {e}")))
+            })
+            .collect();
+    }
+    let interfaces = pairing::interfaces().unwrap_or_else(|e| {
+        log(format_args!("cannot list the network interfaces: {e}"));
+        Vec::new()
+    });
+    let found = pairing::reachable(bound, &interfaces);
+    if found.is_empty() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidRequest,
+            "this machine has no network address another device could use; name one",
+        ));
+    }
+    Ok(found)
+}
+
+/// The `client.pairing_ended` control frame, encoded.
+fn pairing_ended(params: &PairingEndedParams) -> Vec<u8> {
+    let text = serde_json::to_string(&Notification::server::<PairingEnded>(params))
+        .expect("a notification serializes");
+    Frame::Control(text)
+        .to_bytes()
+        .expect("a pairing notification fits in a frame")
+}
+
+pub(super) fn info(e: &Entry, connections: u32) -> DeviceInfo {
     DeviceInfo {
         fingerprint: e.key.fingerprint().to_string(),
         key: e.key.to_openssh(),
@@ -200,7 +329,7 @@ fn parse_scope(text: &str) -> Result<Scope, ErrorObject> {
 }
 
 /// Today's date in UTC, for `added=`.
-fn today() -> Date {
+pub(super) fn today() -> Date {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() / 86_400);

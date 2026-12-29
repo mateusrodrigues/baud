@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EnrollResult",
+  "type": "object",
+  "properties": {
+    "label": {
+      "description": "The label the device was given.",
+      "type": "string"
+    },
+    "proof": {
+      "description": "The server's proof that it knows the code too. The device checks it\nbefore it keeps the server's host key.",
+      "type": "string"
+    },
+    "scope": {
+      "description": "The device's scope, as authorized_devices writes it.",
+      "type": "string"
+    },
+    "server": {
+      "description": "What the server calls itself, usually its host name. Only a\nsuggestion for what the client calls it.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "proof",
+    "label",
+    "scope",
+    "server"
+  ]
+}

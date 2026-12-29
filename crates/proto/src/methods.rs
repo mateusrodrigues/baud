@@ -11,8 +11,8 @@
 //! until protocol version 1; the spec tracks the open questions.
 //!
 //! The server also sends notifications of its own ([`ServerNotification`]):
-//! `client.set_clipboard` and `client.host_key_rotated` ([`client`]) and
-//! the events of a subscription (`events.event`, `events.lagged`:
+//! `client.set_clipboard`, `client.host_key_rotated` and
+//! `client.pairing_ended` ([`client`]) and the events of a subscription (`events.event`, `events.lagged`:
 //! [`events`]). They get no response and
 //! aren't in `api.list`, which lists what clients may call.
 //!
@@ -83,6 +83,7 @@ pub fn notifications() -> Vec<NotificationInfo> {
     let mut v = vec![
         NotificationInfo::of::<client::SetClipboard>(),
         NotificationInfo::of::<client::HostKeyRotated>(),
+        NotificationInfo::of::<client::PairingEnded>(),
         NotificationInfo::of::<events::EventNotification>(),
         NotificationInfo::of::<events::Lagged>(),
     ];
@@ -359,7 +360,9 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<block::Subscribe>(),
         MethodInfo::of::<block::Unsubscribe>(),
         MethodInfo::of::<devices::DevicesAdd>(),
+        MethodInfo::of::<devices::DevicesCancelPairing>(),
         MethodInfo::of::<devices::DevicesList>(),
+        MethodInfo::of::<devices::DevicesPair>(),
         MethodInfo::of::<devices::DevicesRevoke>(),
         MethodInfo::of::<devices::DevicesSetScope>(),
         MethodInfo::of::<events::Subscribe>(),

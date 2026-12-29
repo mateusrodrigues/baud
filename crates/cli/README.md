@@ -75,6 +75,44 @@ Options for every verb:
 - `--host TARGET`, `-H`: the server on another machine, through ssh (see
   below). `--remote-command COMMAND` goes with it.
 
+## Pairing
+
+A device reaches the server's network listener with its own key, which the
+server has to trust first. On the server:
+
+```sh
+baud pair                                   # any device, scope full
+baud pair --scope read-only --label Phone
+baud pair --address desk.example            # where the device can reach it
+```
+
+It shows a link as a QR code and as text, and the same code as twelve
+words. It works once, for 5 minutes, and only while the command runs. On
+the new device:
+
+```sh
+baud pair join                              # asks for the link
+baud pair join desk.example                 # asks for the twelve words
+baud -H me@desk pair join                   # does both ends, through ssh
+```
+
+Both ends then show the same six digits. If they differ, some other device
+used the code: revoke it with the command `baud pair` prints.
+
+- `join` reads the link or the words from the terminal or stdin and never
+  takes them as arguments, which other users can see.
+- The device's key and the servers it has paired with are 0600 files in
+  `<state dir>/hosts/<machine key>/client/` (`device_key`, `servers.json`).
+  `--name` chooses what the server is called there (default: its host
+  name), `--label` what the server calls this machine.
+- Pairing again with a server replaces what was saved for it, which is the
+  way back after its host key changed.
+- With `--json`, `baud pair` prints two lines: the pairing's link and
+  words at once, and how it ended.
+
+Connecting to a paired server without ssh isn't in the CLI yet; `--host`
+still goes through ssh.
+
 ## Other machines
 
 `--host` runs every verb, `attach` included, against a server on another

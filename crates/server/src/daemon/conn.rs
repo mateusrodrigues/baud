@@ -54,7 +54,7 @@ use baud_proto::version::SUPPORTED;
 use baud_proto::{ErrorCode, ErrorObject, Message, Request, Response};
 use std::sync::Mutex;
 
-use super::admin::AdminCall;
+use super::admin::{AdminCall, PairingOwner};
 use super::clipboard::{self, Activity, Recipient};
 use super::core::{
     Call, CallResult, Connected, LatestActive, Msg, NewFeed, PaneAccess, not_running,
@@ -604,6 +604,20 @@ impl<W: Write> Conn<'_, W> {
             devices::DevicesSetScope::NAME => self.call(Call::Admin(AdminCall::DevicesSetScope(
                 req.params::<devices::DevicesSetScope>()?,
             ))),
+            devices::DevicesPair::NAME => {
+                let params = req.params::<devices::DevicesPair>()?;
+                let owner = PairingOwner {
+                    client: self.client.expect("after the handshake"),
+                    outbox: self.outbox(devices::DevicesPair::NAME)?,
+                    cutoff: self.cutoff.clone(),
+                };
+                self.call(Call::Admin(AdminCall::DevicesPair(params, owner)))
+            }
+            devices::DevicesCancelPairing::NAME => {
+                req.params::<devices::DevicesCancelPairing>()?;
+                let client = self.client.expect("after the handshake");
+                self.call(Call::Admin(AdminCall::DevicesCancelPairing(client)))
+            }
             proto_server::RotateHostKey::NAME => self.call(Call::Admin(AdminCall::RotateHostKey(
                 req.params::<proto_server::RotateHostKey>()?,
             ))),

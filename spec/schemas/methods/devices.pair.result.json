@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevicesPairResult",
+  "description": "An open pairing. The link and the words both hold the code: whoever has\neither can pair until it is used or expires.",
+  "type": "object",
+  "properties": {
+    "addresses": {
+      "description": "The addresses in the link, `host:port` each.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "expires_in": {
+      "description": "Seconds until the pairing expires.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0
+    },
+    "fingerprint": {
+      "description": "The fingerprint of the server's host key, as `ssh-keygen -lf`\nprints it.",
+      "type": "string"
+    },
+    "link": {
+      "description": "The pairing link (`baud://pair?...`), to show as a QR code.",
+      "type": "string"
+    },
+    "scope": {
+      "description": "The scope the device will get.",
+      "type": "string"
+    },
+    "words": {
+      "description": "The code as 12 words, for a device that can't scan.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "link",
+    "words",
+    "addresses",
+    "fingerprint",
+    "scope",
+    "expires_in"
+  ]
+}

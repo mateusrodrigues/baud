@@ -303,6 +303,168 @@ fn devices_need_the_network_listener() {
     assert!(str_of(&e["message"]).contains("--quic"), "{e}");
 }
 
+// ---- pairing ----
+
+/// A `baud pair` that is waiting for a device.
+struct Pairing {
+    child: std::process::Child,
+    stdout: BufReader<std::process::ChildStdout>,
+    offer: Value,
+}
+
+impl Pairing {
+    fn open(dirs: &Dirs, args: &[&str]) -> Self {
+        let mut all = vec!["--json", "pair"];
+        all.extend_from_slice(args);
+        let mut child = spawn(dirs, &all);
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let offer = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+        Self {
+            child,
+            stdout,
+            offer,
+        }
+    }
+
+    /// Waits for it to end: its exit status, and the rest of its output.
+    fn end(mut self) -> (i32, String) {
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut self.stdout, &mut rest).unwrap();
+        (self.child.wait().unwrap().code().unwrap(), rest)
+    }
+}
+
+/// `baud pair join args` as a machine whose state is in `state`, with
+/// `input` on stdin.
+fn join(dirs: &Dirs, state: &str, args: &[&str], input: &str) -> Run {
+    let mut child = baud()
+        .env("XDG_STATE_HOME", dirs.root.join(state))
+        .env("HOME", dirs.root.join(state))
+        .args(["--json", "pair", "join"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may be gone before it reads anything.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    Run::from(child.wait_with_output().unwrap())
+}
+
+#[test]
+fn pair_and_join() {
+    let dirs = Dirs::new();
+    let _server = network_server(&dirs);
+
+    // With the link.
+    let pairing = Pairing::open(&dirs, &["--scope", "input"]);
+    let link = str_of(&pairing.offer["link"]).to_owned();
+    assert!(link.starts_with("baud://pair?v=1&a=127.0.0.1:"), "{link}");
+    let joined = join(&dirs, "laptop", &["--label", "Laptop", "-n", "desk"], &link).json();
+    let (code, rest) = pairing.end();
+    assert_eq!(code, 0, "{rest}");
+    let ended: Value = serde_json::from_str(&rest).unwrap();
+    assert_eq!(ended["outcome"], "paired");
+    assert_eq!(ended["confirmation"], joined["confirmation"]);
+    assert_eq!(ended["device"]["fingerprint"], joined["device"]);
+    assert_eq!(ended["device"]["label"], "Laptop");
+    assert_eq!(
+        (&joined["name"], &joined["scope"]),
+        (&json!("desk"), &json!("input"))
+    );
+    let first = ok(&dirs, &["devices", "list"]);
+    assert_eq!(first["devices"][0]["fingerprint"], joined["device"]);
+
+    // The code is used up: the server isn't there for pairing any more.
+    let e = join(&dirs, "phone", &[], &link).json_error(4);
+    assert!(str_of(&e["message"]).contains("isn't pairing"), "{e}");
+
+    // With the address and the words, one a line.
+    let pairing = Pairing::open(&dirs, &["--label", "Tablet"]);
+    let address = str_of(&pairing.offer["addresses"][0]).to_owned();
+    let words = str_of(&pairing.offer["words"]).to_owned();
+    // A wrong code first: the right words of nobody's pairing.
+    let wrong = "zoo ".repeat(11) + "wrong";
+    let e = join(&dirs, "phone", &[&address], &wrong).json_error(1);
+    assert!(str_of(&e["message"]).contains("code is wrong"), "{e}");
+    let joined = join(&dirs, "phone", &[&address], &words.replace(' ', "\n")).json();
+    assert_eq!(
+        (&joined["label"], &joined["scope"]),
+        (&json!("Tablet"), &json!("full"))
+    );
+    assert_eq!(joined["addresses"], json!([address]));
+    assert_eq!(pairing.end().0, 0);
+
+    // The same machine again: the same key, so still two devices, and one
+    // saved server, under the name it had.
+    let pairing = Pairing::open(&dirs, &[]);
+    let link = str_of(&pairing.offer["link"]).to_owned();
+    let again = join(&dirs, "laptop", &[], &link).json();
+    assert_eq!(
+        (&again["name"], &again["label"]),
+        (&json!("desk"), &json!("Laptop"))
+    );
+    assert_eq!(pairing.end().0, 0);
+    let devices = ok(&dirs, &["devices", "list"]);
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(devices["devices"][0]["scope"], "full");
+}
+
+#[test]
+fn a_pairing_ends_with_its_command() {
+    let dirs = Dirs::new();
+    let _server = network_server(&dirs);
+    let mut pairing = Pairing::open(&dirs, &[]);
+    let link = str_of(&pairing.offer["link"]).to_owned();
+    let e = fails(&dirs, 1, &["pair"]);
+    assert!(str_of(&e["message"]).contains("another pairing"), "{e}");
+    pairing.child.kill().unwrap();
+    pairing.child.wait().unwrap();
+    // Once the server has noticed, another may start.
+    eventually("the pairing closed", || {
+        join(&dirs, "phone", &[], &link).code == 4
+    });
+    let mut next = Pairing::open(&dirs, &[]);
+    next.child.kill().unwrap();
+    next.child.wait().unwrap();
+    assert_eq!(ok(&dirs, &["devices", "list"]), json!({"devices": []}));
+}
+
+#[test]
+fn pairing_usage() {
+    let dirs = Dirs::new();
+    let _server = network_server(&dirs);
+    for args in [
+        &["pair", "--scope", "root"][..],
+        &["pair", "--address", "not an address"],
+        &["pair", "join", "baud://pair?v=1"],
+        &["pair", "join", "desk", "--name", "../desk"],
+        &["pair", "join", "--scope", "full"],
+        &["pair", "join", "not an address"],
+        // stdin is empty.
+        &["pair", "join"],
+        &["pair", "join", "desk"],
+    ] {
+        fails(&dirs, 2, args);
+    }
+    // For people: the link, the words and the address, and no QR code
+    // where nobody sees it.
+    let mut child = spawn(&dirs, &["pair"]);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    while !text.contains("Ctrl-C") {
+        assert_ne!(stdout.read_line(&mut text).unwrap(), 0, "{text}");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(text.contains("  baud://pair?v=1&a=127.0.0.1:"), "{text}");
+    assert!(text.contains("baud pair join 127.0.0.1:"), "{text}");
+    assert!(!text.contains('\x1b'), "{text}");
+}
+
 // ---- api ----
 
 #[test]

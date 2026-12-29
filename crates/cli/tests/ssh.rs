@@ -26,6 +26,8 @@ use baud_proto::methods::session::{SessionCreate, SessionCreateParams};
 use baud_proto::methods::{Framing, Hello, HelloParams, Software};
 use baud_proto::version::SUPPORTED;
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::network::NetworkConfig;
+use baud_server::network::devices::create_empty;
 use baud_server::pty::PtyCommand;
 use serde_json::Value;
 
@@ -90,10 +92,17 @@ impl Remote {
 
     /// The same, with a daemon running.
     fn started() -> Self {
+        Self::started_with(|_, _| {})
+    }
+
+    /// The same, with a config `tweak` changed; it gets the scratch
+    /// directory too.
+    fn started_with(tweak: impl FnOnce(&mut DaemonConfig, &Path)) -> Self {
         let mut r = Self::new();
         let mut config =
             DaemonConfig::named("default", r.root.join("run"), &r.root.join("state")).unwrap();
         config.command = PtyCommand::new("cat");
+        tweak(&mut config, &r.root);
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
         r.running = Some((shutdown, thread::spawn(move || daemon.run())));
@@ -216,6 +225,43 @@ fn a_named_server_is_asked_for_by_name() {
     assert!(stderr.contains("work.sock"), "{stderr}");
     let args = std::fs::read_to_string(&log).unwrap();
     assert!(args.ends_with(" proxy --server='work'\n"), "{args}");
+}
+
+/// `baud --host ... pair join`: the pairing opens through ssh, and this
+/// machine joins it over the network, with nothing typed.
+#[test]
+fn pairs_in_one_step_through_ssh() {
+    let remote = Remote::started_with(|config, root| {
+        let devices = root.join("authorized_devices");
+        assert!(create_empty(&devices).unwrap());
+        let mut network = NetworkConfig::new(devices, root.join("host_key"));
+        network.bind = "127.0.0.1:0".parse().unwrap();
+        config.network = Some(network);
+    });
+    let join = |args: &[&str]| {
+        let mut all = vec!["--json", "pair", "join"];
+        all.extend_from_slice(args);
+        remote
+            .baud(&all)
+            .env("XDG_STATE_HOME", remote.path("laptop"))
+            .env("HOME", remote.path("laptop"))
+            .output()
+            .unwrap()
+    };
+    let out = join(&["--label", "Laptop", "--scope", "read-only"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let joined: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(joined["scope"], "read-only");
+    let list = remote
+        .baud(&["--json", "devices", "list"])
+        .output()
+        .unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["devices"][0]["fingerprint"], joined["device"]);
+    assert_eq!(list["devices"][0]["label"], "Laptop");
+    // An address makes no sense here.
+    assert_eq!(join(&["desk"]).status.code(), Some(2));
 }
 
 #[test]

@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -179,7 +179,8 @@ impl Devices {
         let (loaded, stamp) = load(path)?;
         if loaded.table.is_empty() {
             log(format_args!(
-                "{} lists no valid device: every network connection will be refused",
+                "{} lists no valid device: every network connection will be refused until one is \
+                 added (`baud pair`)",
                 path.display()
             ));
         }
@@ -249,6 +250,28 @@ impl Devices {
                 found.iter().map(|e| e.key.fingerprint()).collect(),
             )),
         }
+    }
+
+    /// The valid entry of the device with `key`.
+    pub fn entry(&self, key: &PublicKey) -> Option<Entry> {
+        self.loaded()
+            .entries
+            .iter()
+            .find(|e| e.key == *key)
+            .cloned()
+    }
+
+    /// Trusts a device that paired. One that is trusted already gets the
+    /// new scope (its connections are closed if that changes it) and keeps
+    /// its label and the rest of its line. Returns its entry as it is now.
+    pub fn enroll(&self, entry: Entry) -> Result<Entry, ChangeError> {
+        let Some(mut known) = self.entry(&entry.key) else {
+            self.add(&entry)?;
+            return Ok(entry);
+        };
+        self.set_scope(&known.key, entry.scope)?;
+        known.scope = entry.scope;
+        Ok(known)
     }
 
     /// Trusts `entry`'s key, appending its line to the file. A key the
@@ -451,6 +474,28 @@ impl Drop for Registration {
 fn count(open: &HashMap<u64, OpenConn>, key: &PublicKey) -> u32 {
     let n = open.values().filter(|c| c.device.key == *key).count();
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Creates an empty authorized_devices at `path`, and its directory, if
+/// there is nothing there: it trusts nobody, and pairing can add to it.
+/// Returns whether it did.
+pub fn create_empty(path: &Path) -> io::Result<bool> {
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    match created {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads the file, after checking it is safe to trust.

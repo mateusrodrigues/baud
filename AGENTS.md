@@ -57,16 +57,19 @@ Push relay and distro packaging live in separate repos.
   through it, `daemon::feed` forwards each event subscription to its
   connection, `daemon::layout_events` finds the layout, focus and label
   events by comparing the model with what was last published, and
-  `daemon::admin` runs the `devices.*` calls and host key rotation), the
+  `daemon::admin` runs the `devices.*` calls, pairing included, and host
+  key rotation), the
   QUIC network listener (off unless enabled; its
   config, the authorized_devices table it reloads and edits (a revoked or
   rescoped device's connections close before the call returns), the host
-  key and its rotation, each
+  key and its rotation, the open pairing (`network::pairing`: one at a
+  time, its single-use code, its five minutes and five wrong proofs), each
   connection's `Authority` and the scope checker (`network::scopes`: what
   each scope grants every method's declared access; a local socket
   connection is `full`) are in `network`, the listener itself in
   `daemon::quic`, which bridges QUIC streams into the same connection
-  code, and before the handshake completes lets 0-RTT data through only as
+  code, serves a pairing connection's one request, and before the handshake
+  completes lets 0-RTT data through only as
   far as a resync request), and OSC 7577 in the server (`resume`: each
   PTY's token, none as root, and checking a report's owner; the resume
   engine in its submodules: the trust rules, built-in and `resume.toml`
@@ -99,7 +102,10 @@ Push relay and distro packaging live in separate repos.
   server's status events (per-block records, the block, window and session
   roll-ups behind badges, blocked prompts), the blocked notification policy
   and rate limiter (`Notifier`), when a pane counts as viewed
-  (`ViewTracker`) and sanitizing program text. Its tests run a client
+  (`ViewTracker`) and sanitizing program text. `pairing` pairs this device
+  with a server from its link or words, and `servers` keeps this device's
+  key and the servers it has paired with (0600 files in the per-machine
+  state directory). Its tests run a client
   against a daemon started in the test process. Feature `ghostty` switches
   it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
@@ -109,8 +115,9 @@ Push relay and distro packaging live in separate repos.
   subscriptions, `devices.*` and
   `server.rotate_host_key`, each declaring the access it needs,
   `Method::ACCESS`), the notifications the server sends
-  (`client.set_clipboard`, `client.host_key_rotated`, `events.event`,
-  `events.lagged`), versions,
+  (`client.set_clipboard`, `client.host_key_rotated`,
+  `client.pairing_ended`, `events.event`, `events.lagged`), the one request
+  of a pairing connection (`pairing`), versions,
   the JSON Schemas generated from them (spec in `spec/protocol.md`), and the
   local socket's path and the per-machine state directory (`local`: the
   `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, state-directory fallback chain and
@@ -126,8 +133,10 @@ Push relay and distro packaging live in separate repos.
   each pane thread and publishes the tables' changes as `StatusChanged`
   and `ResumeChanged` events. Spec and vectors in `spec/osc-7501.md`,
   `spec/osc-7577.md`, `spec/sequences.md` and `spec/vectors/`.
-- `crates/auth` (`baud-auth`): device keys, pairing and access scopes. So
-  far the key and scope types, the authorized_devices parser
+- `crates/auth` (`baud-auth`): device keys, pairing and access scopes: the
+  key and scope types, the files host and device keys are kept in
+  (`key_file`), the pairing code with its proofs, link and words
+  (`pairing`), the authorized_devices parser
   (`authorized_devices`) and its one-device edits
   (`authorized_devices::edit`), the opt-in `~/.ssh/authorized_keys` parser
   (`authorized_keys`, read-only unless config says full), the checked file
@@ -141,14 +150,19 @@ Push relay and distro packaging live in separate repos.
   keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
   carry (`resync`: its builder and the server's scanner), and the client
   `Connector` that rebuilds its config whenever a server's pins change and
-  sends early data only through `resync`, and host key rotation
-  (`rotation`: the statement the old key signs, and the client's check).
+  sends early data only through `resync`, host key rotation
+  (`rotation`: the statement the old key signs, and the client's check),
+  and pairing connections (`pairing`: their own ALPN, `baud-pair/1`, on
+  which alone an unknown key passes the handshake, what binds the proofs to
+  the connection, and the client's side).
 - `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
   shells.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
   control plane: `run`, `wait`, `capture`, `send`, `events`,
-  `api list|describe|call`, the `session` verbs, and `devices` and
-  `server rotate-key` (`devices`), with `--json` and the exit status
+  `api list|describe|call`, the `session` verbs, `devices` and
+  `server rotate-key` (`devices`), and `pair` and `pair join` (`pair`: the
+  QR code, link and words on the server, and this machine as the new
+  device), with `--json` and the exit status
   contract (see its README); `--host` runs any of them against a server
   on another machine through ssh, and `proxy` is the end that ssh runs
   there (`proxy`, passing bytes to the local socket); and `attach`,
