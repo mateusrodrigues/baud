@@ -12,6 +12,8 @@ mod desktop;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
+mod hosts;
+#[cfg(target_os = "linux")]
 mod keys;
 #[cfg(target_os = "linux")]
 mod layout;
@@ -20,7 +22,11 @@ mod menus;
 #[cfg(target_os = "linux")]
 mod notify;
 #[cfg(target_os = "linux")]
+mod pair;
+#[cfg(target_os = "linux")]
 mod panes;
+#[cfg(target_os = "linux")]
+mod prefs;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]

@@ -22,6 +22,8 @@ use baud_proto::methods::session::{FocusBlock, FocusBlockParams};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::settings::Settings;
+
 /// The app's action behind a notification, with the server, the session and
 /// the block it came from.
 pub const OPEN: &str = "open-pane";
@@ -43,7 +45,7 @@ impl Notifications {
         app: &adw::Application,
         server: &str,
         dialer: LocalDialer,
-        finished: bool,
+        settings: &Settings,
     ) -> Rc<Self> {
         let (tx, rx) = async_channel::unbounded();
         let client = Client::start(dialer, EngineConfig::default(), move |e| {
@@ -51,7 +53,7 @@ impl Notifications {
                 let _ = tx.send_blocking(e);
             }
         });
-        client.set_notify(Some(policy(finished)));
+        client.set_notify(Some(policy(settings)));
         let this = Rc::new(Self {
             app: app.downgrade(),
             server: server.to_owned(),
@@ -84,9 +86,9 @@ impl Notifications {
         self.client.retry_now();
     }
 
-    /// Whether programs that finish or fail notify too.
-    pub fn set_finished(&self, on: bool) {
-        self.client.set_notify(Some(policy(on)));
+    /// Goes by what the person chose to be notified of from now on.
+    pub fn set_policy(&self, settings: &Settings) {
+        self.client.set_notify(Some(policy(settings)));
     }
 
     /// The person looks at `block` in the app's window `window`, or, for
@@ -161,10 +163,11 @@ impl Drop for Notifications {
     }
 }
 
-fn policy(finished: bool) -> NotifyPolicy {
+fn policy(settings: &Settings) -> NotifyPolicy {
     NotifyPolicy {
-        done: finished,
-        error: finished,
+        blocked: settings.notify_blocked,
+        done: settings.notify_finished,
+        error: settings.notify_finished,
         ..NotifyPolicy::default()
     }
 }

@@ -42,9 +42,9 @@ use crate::gpu::Gpu;
 use crate::menus::{self, Action};
 use crate::notify::{self, Notifications};
 use crate::panes::{self, Area, PaneGrid};
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, Store};
 use crate::terminal::TerminalView;
-use crate::{desktop, layout};
+use crate::{desktop, layout, prefs};
 
 /// The longest title shown, in characters.
 const MAX_TITLE: usize = 200;
@@ -126,7 +126,14 @@ pub fn run(args: &[String]) -> glib::ExitCode {
         app: app.clone(),
         windows: RefCell::default(),
         notifications: RefCell::default(),
-        settings: Cell::new(Settings::load(&settings::path())),
+        settings: Rc::new(Store::open(settings::path())),
+        preferences: glib::WeakRef::new(),
+    });
+    let b = Rc::downgrade(&baud);
+    baud.settings.connect_changed(move |old, new| {
+        if let Some(b) = b.upgrade() {
+            b.settings_changed(old, new);
+        }
     });
     let b = Rc::clone(&baud);
     app.connect_startup(move |app| {
@@ -159,7 +166,9 @@ struct App {
     windows: RefCell<Vec<Weak<AppWindow>>>,
     /// By server name; each lives as long as a window on that server does.
     notifications: RefCell<HashMap<String, Weak<Notifications>>>,
-    settings: Cell<Settings>,
+    settings: Rc<Store>,
+    /// The preferences, while they are open: in one window at a time.
+    preferences: glib::WeakRef<adw::PreferencesDialog>,
 }
 
 impl App {
@@ -175,8 +184,7 @@ impl App {
         if let Some(n) = all.get(server).and_then(Weak::upgrade) {
             return n;
         }
-        let finished = self.settings.get().notify_finished;
-        let n = Notifications::start(&self.app, server, dialer, finished);
+        let n = Notifications::start(&self.app, server, dialer, &self.settings.get());
         all.insert(server.to_owned(), Rc::downgrade(&n));
         n
     }
@@ -194,17 +202,43 @@ impl App {
         });
         self.app.add_action(&open);
 
-        let on = self.settings.get().notify_finished.to_variant();
-        let finished = gio::SimpleAction::new_stateful(menus::NOTIFY_FINISHED, None, &on);
+        let preferences = gio::SimpleAction::new(menus::PREFERENCES, None);
         let app = Rc::downgrade(self);
-        finished.connect_change_state(move |action, state| {
-            let (Some(app), Some(on)) = (app.upgrade(), state.and_then(|s| s.get::<bool>())) else {
-                return;
-            };
-            action.set_state(&on.to_variant());
-            app.set_notify_finished(on);
+        preferences.connect_activate(move |_, _| {
+            if let Some(app) = app.upgrade() {
+                app.show_preferences();
+            }
         });
-        self.app.add_action(&finished);
+        self.app.add_action(&preferences);
+    }
+
+    /// Opens the preferences over the window the person is in, or goes to
+    /// where they are open already.
+    fn show_preferences(&self) {
+        if let Some(open) = self.preferences.upgrade()
+            && let Some(window) = open.root().and_downcast::<gtk::Window>()
+        {
+            return window.present();
+        }
+        let windows = self.windows();
+        let Some(win) = windows
+            .iter()
+            .find(|w| w.window.is_active())
+            .or(windows.first())
+        else {
+            return;
+        };
+        let server = win.notifications.server();
+        let Ok(dialer) = dialer(server) else { return };
+        let dialog = prefs::dialog(&self.settings, win.interface.as_ref(), server, dialer);
+        self.preferences.set(Some(&dialog));
+        let w = Rc::downgrade(win);
+        dialog.connect_closed(move |_| {
+            if let Some(win) = w.upgrade() {
+                win.focus_pane();
+            }
+        });
+        dialog.present(Some(&win.window));
     }
 
     /// Shows a pane, in the window its session has or else in a new one.
@@ -231,20 +265,19 @@ impl App {
         }
     }
 
-    fn set_notify_finished(&self, on: bool) {
-        let settings = Settings {
-            notify_finished: on,
-        };
-        self.settings.set(settings);
+    fn settings_changed(&self, old: &Settings, new: &Settings) {
         for n in self.notifications.borrow().values() {
             if let Some(n) = n.upgrade() {
-                n.set_finished(on);
+                n.set_policy(new);
             }
         }
-        if let Err(e) = settings.save(&settings::path())
-            && let Some(w) = self.windows().iter().find(|w| w.window.is_active())
-        {
-            w.toast(&format!("Can't save your choice: {e}"));
+        for w in self.windows() {
+            if old.theme != new.theme {
+                w.set_theme();
+            }
+            if (&old.font, old.ligatures) != (&new.font, new.ligatures) {
+                w.set_font();
+            }
         }
     }
 }
@@ -357,8 +390,9 @@ struct AppWindow {
     settling: RefCell<Option<glib::SourceId>>,
     /// The toast on screen, so a burst of refused keys shows one.
     toast: Rc<RefCell<Option<adw::Toast>>>,
-    /// Kept so its change signal keeps coming.
-    _interface: Option<gio::Settings>,
+    settings: Rc<Store>,
+    /// The desktop's settings. Kept, so that its change signal keeps coming.
+    interface: Option<gio::Settings>,
 }
 
 #[derive(Default)]
@@ -526,13 +560,8 @@ impl AppWindow {
         window: &adw::ApplicationWindow,
         options: &Options,
     ) -> Result<Rc<Self>, String> {
-        let dialer = LocalDialer {
-            path: socket_path(&options.server)?,
-            client: Software {
-                name: CLIENT_NAME.to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-            },
-        };
+        let dialer = dialer(&options.server)?;
+        let settings = app.settings.get();
         let gpu = Rc::new(Gpu::new().map_err(|e| e.to_string())?);
         let interface = desktop::interface_settings();
         let style = adw::StyleManager::default();
@@ -552,8 +581,8 @@ impl AppWindow {
         let canvas = Canvas::new(
             Rc::clone(&client),
             gpu,
-            desktop::font(interface.as_ref()),
-            desktop::theme(style.is_dark()),
+            desktop::font(interface.as_ref(), &settings),
+            desktop::theme(settings.theme, style.is_dark()),
         )
         .map_err(|e| e.to_string())?;
         let canvas = Rc::new(canvas);
@@ -631,7 +660,8 @@ impl AppWindow {
             updating: Cell::new(false),
             settling: RefCell::default(),
             toast: Rc::default(),
-            _interface: interface.clone(),
+            settings: Rc::clone(&app.settings),
+            interface: interface.clone(),
         });
 
         if let Some(session) = &options.session {
@@ -678,27 +708,25 @@ impl AppWindow {
         // weakly, and go when it does.
         let mut globals: Vec<(glib::Object, glib::SignalHandlerId)> = Vec::new();
         let w = Rc::downgrade(&win);
-        let id = style.connect_dark_notify(move |s| {
+        let id = style.connect_dark_notify(move |_| {
             if let Some(win) = w.upgrade() {
-                win.canvas.set_theme(desktop::theme(s.is_dark()));
-                win.refresh();
+                win.set_theme();
             }
         });
         globals.push((style.upcast(), id));
         if let Some(settings) = &interface {
             let w = Rc::downgrade(&win);
-            desktop::on_font_changed(settings, move |s| {
+            desktop::on_font_changed(settings, move |_| {
                 if let Some(win) = w.upgrade() {
-                    win.set_font(Some(s));
+                    win.set_font();
                 }
             });
         }
         if let Some(gtk_settings) = gtk::Settings::default() {
             let w = Rc::downgrade(&win);
-            let s = interface.as_ref().map(|i| i.downgrade());
             let id = gtk_settings.connect_gtk_xft_dpi_notify(move |_| {
                 if let Some(win) = w.upgrade() {
-                    win.set_font(s.as_ref().and_then(|s| s.upgrade()).as_ref());
+                    win.set_font();
                 }
             });
             globals.push((gtk_settings.upcast(), id));
@@ -726,9 +754,18 @@ impl AppWindow {
         Ok(win)
     }
 
-    fn set_font(&self, settings: Option<&gio::Settings>) {
-        self.canvas.set_font(desktop::font(settings));
+    /// Draws in the font the person or the desktop chose.
+    fn set_font(&self) {
+        let font = desktop::font(self.interface.as_ref(), &self.settings.get());
+        self.canvas.set_font(font);
         self.report_viewport();
+        self.refresh();
+    }
+
+    fn set_theme(&self) {
+        let dark = adw::StyleManager::default().is_dark();
+        let theme = desktop::theme(self.settings.get().theme, dark);
+        self.canvas.set_theme(theme);
         self.refresh();
     }
 
@@ -832,7 +869,7 @@ impl AppWindow {
                 // terminal's shell does.
                 let was = self.state.borrow_mut().attached.take();
                 if was.is_some() {
-                    self.window.close();
+                    self.close();
                 }
             }
             Event::AttachFailed(e) => {
@@ -850,7 +887,11 @@ impl AppWindow {
                     view.changed();
                 }
             }
-            Event::SetClipboard(p) => self.set_clipboard(&p),
+            Event::SetClipboard(p) => {
+                if self.settings.get().programs_set_clipboard {
+                    self.set_clipboard(&p);
+                }
+            }
             Event::InputRefused { why, .. } => self.toast(refused_text(why)),
             Event::InputDiscarded { count, .. } => self.toast(&format!(
                 "{count} {} typed while disconnected weren't sent",
@@ -869,10 +910,23 @@ impl AppWindow {
                     self.badges_soon();
                 }
             }
-            // Notifications have a client of their own (`notify`); host
-            // keys come with remote servers.
-            Event::Notify(_) | Event::Exited { .. } | Event::HostKeyRotated(_) => {}
+            // Notifications and pairings have clients of their own
+            // (`notify`, `hosts`); host keys come with remote servers.
+            Event::Notify(_)
+            | Event::PairingEnded(_)
+            | Event::Exited { .. }
+            | Event::HostKeyRotated(_) => {}
         }
+    }
+
+    /// Closes the window, with any dialog over it: asked to close, a
+    /// window with a dialog closes only that.
+    fn close(&self) {
+        let dialogs: Vec<adw::Dialog> = self.window.dialogs().iter().flatten().collect();
+        for dialog in dialogs {
+            dialog.force_close();
+        }
+        self.window.close();
     }
 
     /// With no session named, shows the first there is, or a new one.
@@ -1295,8 +1349,8 @@ impl AppWindow {
         });
     }
 
-    /// Closes a tab: every pane in it. Asks first if it has several, which
-    /// a tab doesn't show.
+    /// Closes a tab: every pane in it. If it has several, which a tab
+    /// doesn't show, asks first, unless the person doesn't want that.
     fn close_window(&self, window: &WindowId) {
         let blocks: Vec<BlockId> = {
             let s = self.state.borrow();
@@ -1310,6 +1364,9 @@ impl AppWindow {
             // It is gone already.
             [] => return,
             [block] => return self.close_block(block),
+            _ if !self.settings.get().confirm_close => {
+                return close_blocks(&self.client, &self.tx, &blocks);
+            }
             _ => {}
         }
         let dialog = adw::AlertDialog::new(
@@ -1326,22 +1383,8 @@ impl AppWindow {
         let client = Rc::downgrade(&self.client);
         let tx = self.tx.clone();
         dialog.connect_response(Some("close"), move |_, _| {
-            let Some(client) = client.upgrade() else {
-                return;
-            };
-            for b in &blocks {
-                let tx = tx.clone();
-                let params = CloseBlockParams {
-                    block: b.to_string(),
-                };
-                client.call::<CloseBlock>(params, move |r| {
-                    // One that exited meanwhile is closed already.
-                    if let Err(e) = r
-                        && !matches!(&e, CallError::Server(e) if e.code == ErrorCode::NotFound)
-                    {
-                        let _ = tx.send_blocking(Msg::Failed(e));
-                    }
-                });
+            if let Some(client) = client.upgrade() {
+                close_blocks(&client, &tx, &blocks);
             }
         });
         dialog.present(Some(&self.window));
@@ -1438,6 +1481,24 @@ impl AppWindow {
     }
 }
 
+/// Closes all of a tab's panes, and says if that fails.
+fn close_blocks(client: &Client, tx: &async_channel::Sender<Msg>, blocks: &[BlockId]) {
+    for b in blocks {
+        let tx = tx.clone();
+        let params = CloseBlockParams {
+            block: b.to_string(),
+        };
+        client.call::<CloseBlock>(params, move |r| {
+            // One that exited meanwhile is closed already.
+            if let Err(e) = r
+                && !matches!(&e, CallError::Server(e) if e.code == ErrorCode::NotFound)
+            {
+                let _ = tx.send_blocking(Msg::Failed(e));
+            }
+        });
+    }
+}
+
 /// Keeps tabs where they are. Their order is the server's and no call
 /// changes it yet, and a tab can't leave its session. (On X11, one dragged
 /// off the bar would be lost as well: libadwaita 1.5 waits for a drop that
@@ -1485,6 +1546,17 @@ fn remove_menu(menu: &gtk::PopoverMenu) {
     if menu.parent().is_some() {
         menu.unparent();
     }
+}
+
+/// How to connect to a server on this computer.
+fn dialer(server: &str) -> Result<LocalDialer, String> {
+    Ok(LocalDialer {
+        path: socket_path(server)?,
+        client: Software {
+            name: CLIENT_NAME.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+    })
 }
 
 /// The local server's socket.
