@@ -7,7 +7,7 @@
 //! connection that opened it, so closing the dialog ends that too.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
@@ -43,7 +43,8 @@ enum Msg {
     Sessions(Arc<[Session]>),
     Listed(Result<Vec<DeviceInfo>, CallError>),
     Revoked(Result<(), CallError>),
-    Offered(Result<DevicesPairResult, CallError>),
+    /// The answer to the request for a code with this number.
+    Offered(u64, Result<DevicesPairResult, CallError>),
     Ended(PairingEndedParams),
 }
 
@@ -86,6 +87,9 @@ pub struct Hosts {
     offer: RefCell<Option<Rc<Offer>>>,
     /// This connection may have a pairing open.
     pairing: Cell<bool>,
+    /// The number of the last request for a code. The answers to those
+    /// before it are for codes that have been cancelled.
+    asked: Cell<u64>,
 }
 
 impl Hosts {
@@ -148,6 +152,7 @@ impl Hosts {
             listed: RefCell::new(Devices::Unknown),
             offer: RefCell::default(),
             pairing: Cell::new(false),
+            asked: Cell::new(0),
         });
         this.show_hosts();
         this.show_devices();
@@ -235,7 +240,8 @@ impl Hosts {
                 }
                 self.list();
             }
-            Msg::Offered(r) => self.offered(r),
+            Msg::Offered(asked, r) if asked == self.asked.get() => self.offered(r),
+            Msg::Offered(..) => {}
             Msg::Ended(ended) => {
                 if let Some(offer) = self.offer.borrow().as_ref() {
                     offer.ended(&ended);
@@ -409,10 +415,17 @@ impl Hosts {
                 this.open_pairing(scope);
             }
         });
-        let weak = Rc::downgrade(self);
+        let (weak, gone) = (Rc::downgrade(self), Rc::downgrade(&offer));
         offer.page().connect_hidden(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.offer.take();
+            // A page is hidden once it has slid away, when another may be
+            // open already.
+            if let Some(this) = weak.upgrade()
+                && this
+                    .offer
+                    .borrow_mut()
+                    .take_if(|o| Weak::ptr_eq(&Rc::downgrade(o), &gone))
+                    .is_some()
+            {
                 this.cancel_pairing();
             }
         });
@@ -425,6 +438,8 @@ impl Hosts {
         // The server has one pairing at a time.
         self.cancel_pairing();
         self.pairing.set(true);
+        let asked = self.asked.get() + 1;
+        self.asked.set(asked);
         let tx = self.tx.clone();
         let params = DevicesPairParams {
             scope: scope.to_owned(),
@@ -432,7 +447,7 @@ impl Hosts {
             addresses: Vec::new(),
         };
         self.client.call::<DevicesPair>(params, move |r| {
-            let _ = tx.send_blocking(Msg::Offered(r));
+            let _ = tx.send_blocking(Msg::Offered(asked, r));
         });
     }
 
@@ -508,7 +523,7 @@ fn connection_text(state: &ConnectionState) -> &'static str {
 
 /// What a device may do, and whether it is here now.
 fn device_text(device: &DeviceInfo, sessions: &[Session]) -> String {
-    let scope = scope_text(&device.scope, sessions);
+    let scope = scope_text(&device.scope, Some(sessions));
     if device.connections > 0 {
         format!("{scope} · connected")
     } else {
@@ -516,8 +531,9 @@ fn device_text(device: &DeviceInfo, sessions: &[Session]) -> String {
     }
 }
 
-/// A scope in words, with the session it is limited to.
-pub fn scope_text(scope: &str, sessions: &[Session]) -> String {
+/// A scope in words, with the session it is limited to. `sessions` is every
+/// session of the server the scope is for, if they are known.
+pub fn scope_text(scope: &str, sessions: Option<&[Session]>) -> String {
     let (session, base) = match scope.strip_prefix("session:") {
         Some(rest) => match rest.rsplit_once(':') {
             Some((id, base)) => (Some(id), base),
@@ -533,6 +549,9 @@ pub fn scope_text(scope: &str, sessions: &[Session]) -> String {
     };
     let Some(id) = session else {
         return what.to_owned();
+    };
+    let Some(sessions) = sessions else {
+        return format!("{what}, one session");
     };
     let at = sessions.iter().position(|s| {
         s.id.as_str()
@@ -644,13 +663,18 @@ mod tests {
             windows: Vec::new(),
         };
         let all = [session("a", Some("api")), session("b", None)];
-        let text = |scope| scope_text(scope, &all);
+        let text = |scope| scope_text(scope, Some(&all));
         assert_eq!(text("input"), "Read and input");
         assert_eq!(text("session:a:read-only"), "Read only, session api");
         assert_eq!(text("session:b:input"), "Read and input, session 2");
         assert_eq!(
             text("session:c:input"),
             "Read and input, a session that has closed"
+        );
+        // Another server's sessions aren't known.
+        assert_eq!(
+            scope_text("session:c:input", None),
+            "Read and input, one session"
         );
         // One this build doesn't know is shown as it is.
         assert_eq!(text("admin"), "admin");

@@ -191,15 +191,16 @@ impl Offer {
                     &format!(
                         "Access: {}. The device should show {digits}. If it shows something \
                          else, another device got in: go back and revoke it.",
-                        scope_text(&device.scope, &[])
+                        scope_text(&device.scope, None)
                     ),
                 );
                 self.set(Stage::Over, &page);
                 // It has its access.
                 self.group.set_visible(false);
             }
-            // The one that made room for the code being asked for.
-            (PairingOutcome::Cancelled, _) if self.stage.get() == Stage::Asking => {}
+            // The one before the code being asked for: cancelled to make room
+            // for it, or over just before that.
+            _ if self.stage.get() == Stage::Asking => {}
             _ => self.failed(&why_ended(ended)),
         }
     }
@@ -306,8 +307,8 @@ pub struct AddHost {
     address: adw::EntryRow,
     error: gtk::Label,
     pair: gtk::Button,
-    /// Called once a server is saved.
-    joined: Box<dyn Fn()>,
+    /// Called once a server is saved, though the page may have gone.
+    joined: Rc<dyn Fn()>,
 }
 
 impl AddHost {
@@ -350,7 +351,7 @@ impl AddHost {
             address,
             error,
             pair,
-            joined: Box::new(joined),
+            joined: Rc::new(joined),
         });
         for entry in [&this.link, &this.address] {
             let weak = Rc::downgrade(&this);
@@ -398,7 +399,7 @@ impl AddHost {
             Err(e) => return self.failed(&e),
         };
         self.busy(true);
-        let weak = Rc::downgrade(self);
+        let (weak, saved) = (Rc::downgrade(self), Rc::clone(&self.joined));
         glib::spawn_future_local(async move {
             let joined = gio::spawn_blocking(move || {
                 let servers = Servers::of_this_user().map_err(|e| e.to_string())?;
@@ -407,6 +408,9 @@ impl AddHost {
             })
             .await
             .unwrap_or_else(|_| Err("something went wrong in Baud".to_owned()));
+            if joined.is_ok() {
+                saved();
+            }
             let Some(this) = weak.upgrade() else { return };
             this.busy(false);
             match joined {
@@ -442,12 +446,11 @@ impl AddHost {
             &format!(
                 "Access: {}. The host should show {}. If it shows something else, revoke this \
                  device there.",
-                scope_text(&joined.paired.scope.to_string(), &[]),
+                scope_text(&joined.paired.scope.to_string(), None),
                 joined.paired.confirmation
             ),
         );
         self.body.set_child(Some(&page));
-        (self.joined)();
     }
 }
 
