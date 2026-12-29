@@ -18,18 +18,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use baud_auth::{KeyAlgorithm, PublicKey, SigningKey};
+use baud_auth::pairing::{Code, Link};
+use baud_auth::{KeyAlgorithm, PublicKey, Scope, SigningKey};
 use baud_proto::VersionRange;
 use baud_proto::frame::{self, Frame, FrameType, InputOutcome, PaneHandle, SnapshotHeader};
 use baud_proto::methods::block::SubscribeResult;
 use baud_proto::methods::session::{CellSize, SessionCreateResult};
 use baud_proto::methods::{Framing, HelloParams, Software};
+use baud_proto::pairing::MAX_LINE;
 use baud_proto::{ErrorCode, PROTOCOL_VERSION};
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::listener::BindError;
 use baud_server::network::{NetworkConfig, NetworkStats, scopes};
 use baud_server::pty::PtyCommand;
 use baud_transport::client::{ConnectError, Connector, Resynced, Server as Target};
+use baud_transport::pairing::{ConnectFailure, Invitation, PAIR_ALPN, PairError, Paired, pair};
 use baud_transport::resync::{ResumePane, Resync};
 use baud_transport::rotation::Rotation;
 use baud_transport::{ALPN, KeySigner, SERVER_NAME, close};
@@ -625,6 +628,9 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
         "devices.add" => json!({"key": "not-a-key", "label": "x", "scope": "full"}),
         "devices.revoke" => json!({"device": "no-such-device"}),
         "devices.set_scope" => json!({"device": "no-such-device", "scope": "full"}),
+        // Not a scope, so no pairing opens, and there is none to cancel.
+        "devices.pair" => json!({"scope": "no-such-scope"}),
+        "devices.cancel_pairing" => json!({}),
         // A stray param, so a scope that may rotate gets `invalid_params`
         // instead of rotating the key the rest of the test pins.
         "server.rotate_host_key" => json!({"not": "a param"}),
@@ -3045,6 +3051,368 @@ async fn rotated_host_key_reaches_connected_clients() {
         let mut c = Client::connect(&connector(&phone), &target).await.unwrap();
         c.ok("api.list", json!({})).await;
     }
+    net.stop();
+}
+
+// ---- Pairing ----
+
+/// A client with a pairing open, and the pairing's link.
+struct Host {
+    client: Client,
+    link: Link,
+    words: String,
+}
+
+impl Host {
+    /// `device` connects and opens a pairing with `params`.
+    async fn open(net: &Net, device: &Arc<SigningKey>, params: Value) -> Self {
+        let mut client = Client::connect(&connector(device), &net.target())
+            .await
+            .unwrap();
+        let r = client.ok("devices.pair", params).await;
+        let link: Link = r["link"].as_str().unwrap().parse().unwrap();
+        assert_eq!(link.host, net.host.fingerprint());
+        assert_eq!(r["fingerprint"], net.host.fingerprint().to_string());
+        Self {
+            client,
+            link,
+            words: r["words"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    /// The `client.pairing_ended` notification's params.
+    async fn ended(&mut self) -> Value {
+        let start = Instant::now();
+        while self.client.notes.is_empty() {
+            assert!(start.elapsed() < TIMEOUT, "no notification");
+            self.client.ok("api.list", json!({})).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let n = self.client.notes.remove(0);
+        assert_eq!(n["method"], "client.pairing_ended");
+        n["params"].clone()
+    }
+}
+
+/// `device` tries to pair with `link`.
+async fn join(device: &Arc<SigningKey>, link: &Link) -> Result<Paired, PairError> {
+    pair(signer(device), &link.clone().into(), "phone").await
+}
+
+/// The link with another code.
+fn wrong(link: &Link) -> Link {
+    Link {
+        code: Code::generate().unwrap(),
+        ..link.clone()
+    }
+}
+
+fn not_pairing(r: &Result<Paired, PairError>) -> bool {
+    matches!(r, Err(PairError::Connect(tried))
+        if tried.iter().all(|(_, why)| *why == ConnectFailure::NotPairing))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_pairs_once_with_a_code() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let net = Net::start_with(&[(laptop.public_key(), "full")], no_poll);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "input"})).await;
+    assert_eq!(host.link.addresses.len(), 1);
+    assert_eq!(host.link.addresses[0].to_string(), net.addr.to_string());
+
+    // A device nobody trusts still can't connect, pairing or not.
+    let phone = key(KeyAlgorithm::P256);
+    assert!(
+        Client::connect(&connector(&phone), &net.target())
+            .await
+            .is_err()
+    );
+
+    let paired = join(&phone, &host.link).await.unwrap();
+    assert_eq!(paired.host, net.host);
+    assert_eq!(
+        (paired.label.as_str(), paired.scope),
+        ("phone", Scope::Input)
+    );
+    let ended = host.ended().await;
+    assert_eq!(ended["outcome"], "paired");
+    assert_eq!(ended["confirmation"], paired.confirmation.to_string());
+    assert_eq!(
+        ended["device"]["fingerprint"],
+        phone.public_key().fingerprint().to_string()
+    );
+
+    // It is in with the scope it was given, and the code is used up.
+    let mut c = Client::connect(&connector(&phone), &net.target())
+        .await
+        .unwrap();
+    assert_eq!(c.scope, "input");
+    c.ok("session.list", json!({})).await;
+    assert!(not_pairing(
+        &join(&key(KeyAlgorithm::P256), &host.link).await
+    ));
+    let devices = host.client.ok("devices.list", json!({})).await;
+    assert_eq!(devices["devices"][1]["label"], "phone");
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(net.get(|s| &s.paired), 1);
+
+    // With the words and the address alone, and a label from the server.
+    let mut host = Host::open(
+        &net,
+        &laptop,
+        json!({"scope": "read-only", "label": "Kitchen tablet"}),
+    )
+    .await;
+    let tablet = key(KeyAlgorithm::Ed25519);
+    let typed = Invitation {
+        addresses: host.link.addresses.clone(),
+        host: None,
+        code: Code::from_words(&host.words).unwrap(),
+    };
+    let paired = pair(signer(&tablet), &typed, "tablet").await.unwrap();
+    assert_eq!(paired.host, net.host);
+    assert_eq!(paired.label, "Kitchen tablet");
+    assert_eq!(host.ended().await["device"]["label"], "Kitchen tablet");
+
+    // Pairing a trusted device again changes its scope and nothing else.
+    let mut host = Host::open(&net, &laptop, json!({"scope": "read-only"})).await;
+    let again = pair(signer(&phone), &host.link.clone().into(), "other name")
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.label.as_str(), again.scope),
+        ("phone", Scope::ReadOnly)
+    );
+    assert_eq!(host.ended().await["outcome"], "paired");
+    assert_eq!(closed_code(&c.conn).await, Some(close::REVOKED));
+    net.stop();
+}
+
+/// Whether a device that pairs is new is decided by the file as it is, not
+/// by the table the server last read from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_goes_by_the_file_as_it_is() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let phone = key(KeyAlgorithm::P256);
+    let both = [(laptop.public_key(), "full"), (phone.public_key(), "input")];
+    let net = Net::start_with(&both, no_poll);
+
+    // Taken out by hand since: it is added again.
+    write_devices(&net.devices, &both[..1]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "input"})).await;
+    let paired = join(&phone, &host.link).await.unwrap();
+    assert_eq!(paired.label.as_str(), "phone");
+    assert_eq!(host.ended().await["outcome"], "paired");
+    let file = std::fs::read_to_string(&net.devices).unwrap();
+    assert!(file.contains(&phone.public_key().to_openssh()), "{file}");
+
+    // Put in by hand since: it gets the new scope, and keeps its label.
+    let tablet = key(KeyAlgorithm::Ed25519);
+    write_devices(&net.devices, &[both[0], (tablet.public_key(), "read-only")]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "input"})).await;
+    let paired = join(&tablet, &host.link).await.unwrap();
+    assert_eq!(
+        (paired.label.as_str(), paired.scope),
+        ("device 1", Scope::Input)
+    );
+    assert_eq!(host.ended().await["outcome"], "paired");
+    net.stop();
+}
+
+/// Five wrong codes end the pairing, and then the right one is no use.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_wrong_codes_end_a_pairing() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(laptop.public_key(), "full")]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "full"})).await;
+    let thief = key(KeyAlgorithm::Ed25519);
+    for _ in 0..5 {
+        let r = join(&thief, &wrong(&host.link)).await;
+        assert!(matches!(r, Err(PairError::WrongCode)), "{r:?}");
+    }
+    assert_eq!(host.ended().await["outcome"], "too_many_failures");
+    assert!(not_pairing(&join(&thief, &host.link).await));
+    assert_eq!(net.get(|s| &s.refused_pairings), 5);
+    assert_eq!(net.get(|s| &s.paired), 0);
+    net.stop();
+}
+
+/// Everything else that ends a pairing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_ends_with_its_time_its_owner_or_its_key() {
+    let (laptop, desktop) = (key(KeyAlgorithm::Ed25519), key(KeyAlgorithm::Ed25519));
+    let phone = key(KeyAlgorithm::Ed25519);
+    let mut trusted = vec![
+        (laptop.public_key(), "full"),
+        (desktop.public_key(), "full"),
+    ];
+    let full = json!({"scope": "full"});
+
+    // Its time.
+    let net = Net::start_with(&trusted, |c| {
+        c.network.as_mut().unwrap().pairing_lifetime = Duration::from_millis(300);
+    });
+    let mut host = Host::open(&net, &laptop, full.clone()).await;
+    assert_eq!(host.ended().await["outcome"], "expired");
+    assert!(not_pairing(&join(&phone, &host.link).await));
+    net.stop();
+
+    let net = Net::start(&trusted);
+    // Cancelled; and one at a time, each its owner's.
+    let mut host = Host::open(&net, &laptop, full.clone()).await;
+    let mut other = Client::connect(&connector(&desktop), &net.target())
+        .await
+        .unwrap();
+    let e = other.err("devices.pair", full.clone()).await;
+    assert_eq!(e["code"], ErrorCode::InvalidRequest.code(), "{e}");
+    let e = other.err("devices.cancel_pairing", json!({})).await;
+    assert_eq!(e["code"], ErrorCode::NotFound.code(), "{e}");
+    host.client.ok("devices.cancel_pairing", json!({})).await;
+    assert_eq!(host.ended().await["outcome"], "cancelled");
+    assert!(not_pairing(&join(&phone, &host.link).await));
+
+    // The host key in its link was replaced.
+    let r = host.client.ok("devices.pair", full.clone()).await;
+    other.ok("server.rotate_host_key", json!({})).await;
+    let link: Link = r["link"].as_str().unwrap().parse().unwrap();
+    host.client.notes.clear();
+    assert!(not_pairing(&join(&phone, &link).await));
+
+    // Its owner left: another connection may pair at once.
+    host.client.ok("devices.pair", full.clone()).await;
+    host.client.conn.close(0u32.into(), b"");
+    let start = Instant::now();
+    loop {
+        let r = other.call("devices.pair", full.clone()).await.unwrap();
+        if r.get("result").is_some() {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{r}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Its owner was revoked.
+    trusted.pop();
+    net.set_devices(&trusted).await;
+    assert!(not_pairing(&join(&phone, &link).await));
+    assert_eq!(net.get(|s| &s.paired), 0);
+    net.stop();
+}
+
+/// A pairing connection takes one well-formed `pairing.enroll` and nothing
+/// else, and only a proof counts as a try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_connection_does_nothing_else() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(laptop.public_key(), "full")]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "full"})).await;
+    let stranger = key(KeyAlgorithm::Ed25519);
+    let send = |line: String| {
+        let mut tls =
+            baud_transport::client_config(signer(&stranger), vec![net.host.clone()]).unwrap();
+        tls.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+        let config =
+            quinn::ClientConfig::new(Arc::new(baud_transport::quic_client_crypto(tls).unwrap()));
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = endpoint
+            .connect_with(config, net.addr, SERVER_NAME)
+            .unwrap();
+        async move {
+            let conn = connecting.await.unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(line.as_bytes()).await.unwrap();
+            let answer = Incoming::new(recv).line().await;
+            assert_eq!(closed_code(&conn).await, Some(close::NORMAL));
+            answer
+        }
+    };
+    let request = |method: &str, params: Value| {
+        json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string() + "\n"
+    };
+    for (line, code) in [
+        (
+            request("session.list", json!({})),
+            ErrorCode::MethodNotFound,
+        ),
+        (
+            request(
+                "server.hello",
+                json!({"protocol": {"min": 0, "max": 9}, "client": {"name": "x", "version": "0"}}),
+            ),
+            ErrorCode::MethodNotFound,
+        ),
+        (
+            request("pairing.enroll", json!({"label": "x"})),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            request("pairing.enroll", json!({"label": "\n", "proof": ""})),
+            ErrorCode::InvalidParams,
+        ),
+        ("{\n".into(), ErrorCode::ParseError),
+    ] {
+        let answer = send(line.clone()).await.unwrap();
+        assert_eq!(answer["error"]["code"], code.code(), "{line}: {answer}");
+    }
+    // Too long: closed without an answer.
+    assert!(send("x".repeat(MAX_LINE + 1) + "\n").await.is_err());
+    // None of that counted: four wrong proofs still leave the code good.
+    for _ in 0..4 {
+        let line = request("pairing.enroll", json!({"label": "x", "proof": "bm90"}));
+        let answer = send(line).await.unwrap();
+        assert_eq!(answer["error"]["code"], ErrorCode::PermissionDenied.code());
+    }
+    join(&stranger, &host.link).await.unwrap();
+    assert_eq!(host.ended().await["outcome"], "paired");
+    // Not on the control plane, and pairing needs frames.
+    let e = host.client.err("pairing.enroll", json!({})).await;
+    assert_eq!(e["code"], ErrorCode::MethodNotFound.code());
+    let r = net.local("devices.pair", json!({"scope": "full"})).await;
+    assert_eq!(r["error"]["code"], ErrorCode::MethodNotFound.code(), "{r}");
+    for bad in [
+        json!({"scope": "root"}),
+        json!({"scope": "full", "label": ""}),
+        json!({"scope": "full", "addresses": ["not an address"]}),
+        json!({"scope": "full", "addresses": vec!["desk"; 9]}),
+    ] {
+        let e = host.client.err("devices.pair", bad.clone()).await;
+        assert_eq!(e["code"], ErrorCode::InvalidParams.code(), "{bad}: {e}");
+    }
+    // Given addresses are used as they are, with the listener's port.
+    let r = host
+        .client
+        .ok(
+            "devices.pair",
+            json!({"scope": "full", "addresses": ["desk.example", "192.0.2.7:99"]}),
+        )
+        .await;
+    assert_eq!(
+        r["addresses"],
+        json!([format!("desk.example:{}", net.addr.port()), "192.0.2.7:99"])
+    );
+    net.stop();
+}
+
+/// A key the file refuses can't be paired over, and the code is used up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_enrollment_is_reported() {
+    let laptop = key(KeyAlgorithm::Ed25519);
+    let phone = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(laptop.public_key(), "full")]);
+    let mut host = Host::open(&net, &laptop, json!({"scope": "full"})).await;
+    // A line for the phone that grants nothing.
+    net.set_devices_raw(&format!(
+        "{} label=\"laptop\" scope=full added=2026-12-11\n{} label=\"phone\" scope=nonsense added=2026-12-11\n",
+        laptop.public_key().to_openssh(),
+        phone.public_key().to_openssh()
+    ))
+    .await;
+    let r = join(&phone, &host.link).await;
+    assert!(matches!(r, Err(PairError::Refused(_))), "{r:?}");
+    let ended = host.ended().await;
+    assert_eq!(ended["outcome"], "failed");
+    assert!(ended["message"].as_str().unwrap().contains("already"));
+    assert!(not_pairing(&join(&phone, &host.link).await));
     net.stop();
 }
 

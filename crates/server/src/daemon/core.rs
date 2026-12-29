@@ -926,6 +926,10 @@ impl Core {
 
     fn disconnect(&mut self, client: ClientId) {
         self.recipients.remove(&client);
+        // Its pairing goes with it.
+        if let Some(admin) = &self.admin {
+            admin.pairing.cancel(client);
+        }
         let Ok(c) = self.model.disconnect_client(client) else {
             return;
         };
@@ -1410,7 +1414,7 @@ fn report(event: &PaneEvent, token: Option<&Token>, cwd_host: Option<&str>) -> O
 }
 
 /// This machine's name, as OSC 7 reports name it; empty if it has none.
-fn host_name() -> String {
+pub(super) fn host_name() -> String {
     rustix::system::uname()
         .nodename()
         .to_string_lossy()

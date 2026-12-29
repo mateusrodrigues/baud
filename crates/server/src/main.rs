@@ -29,7 +29,7 @@ mod unix {
     use baud_proto::local;
     use baud_server::daemon::{Daemon, DaemonConfig};
     use baud_server::listener::{DEFAULT_NAME, activation};
-    use baud_server::network::{DEFAULT_BIND, DEFAULT_PORT, NetworkConfig, host_key};
+    use baud_server::network::{DEFAULT_BIND, DEFAULT_PORT, NetworkConfig, devices, host_key};
     use baud_server::persist::paths;
     use baud_server::resume::{KeyChoice, ResumeConfig, rules};
 
@@ -67,9 +67,11 @@ Options:
   --authorized-devices FILE
                       The trusted device keys for --quic (default:
                       $XDG_CONFIG_HOME/baud/authorized_devices, else
-                      ~/.config/baud/authorized_devices). It must exist,
-                      belong to the server's user and not be writable by
-                      others; it is re-read when it changes. The host key
+                      ~/.config/baud/authorized_devices, created empty if
+                      it doesn't exist; a FILE given here must exist).
+                      `baud pair` adds devices to it. It must belong to the
+                      server's user and not be writable by others; it is
+                      re-read when it changes. The host key
                       clients pin is <server state dir>/host_key, created
                       on first use
   --osc7              Track each block's working directory from the OSC 7
@@ -266,23 +268,28 @@ Options:
         let mut config = DaemonConfig::named(&args.name, &runtime_dir, &state_dir)?;
         config.stop_on_signals = true;
         config.cwd_reports = args.osc7;
+        let mut default_devices = None;
         if let Some(bind) = args.quic {
             // A terminal server on the network running as root would hand
             // every paired device a root shell.
             if rustix::process::geteuid().is_root() {
                 return Err("refusing to listen on the network as root".into());
             }
-            let devices = match args.authorized_devices {
+            let trusted = match args.authorized_devices {
                 Some(path) => path,
-                None => config_file("authorized_devices").ok_or(
-                    "cannot tell where the config directory is; pass --authorized-devices",
-                )?,
+                None => {
+                    let path = config_file("authorized_devices").ok_or(
+                        "cannot tell where the config directory is; pass --authorized-devices",
+                    )?;
+                    default_devices = Some(path.clone());
+                    path
+                }
             };
-            if !devices.is_absolute() {
+            if !trusted.is_absolute() {
                 return Err("--authorized-devices must be an absolute path".into());
             }
             let mut network =
-                NetworkConfig::new(devices, config.state_dir.join(host_key::FILE_NAME));
+                NetworkConfig::new(trusted, config.state_dir.join(host_key::FILE_NAME));
             network.bind = bind;
             config.network = Some(network);
         }
@@ -310,6 +317,17 @@ Options:
                     found.path.display()
                 )
             })?;
+        }
+        // The usual file, not there yet: start with nobody trusted, so that
+        // `baud pair` can add the first device.
+        if let Some(path) = default_devices
+            && devices::create_empty(&path)
+                .map_err(|e| format!("cannot create {}: {e}", path.display()))?
+        {
+            eprintln!(
+                "baud-server: created {}, which trusts no device yet",
+                path.display()
+            );
         }
         let server_dir = config.state_dir.clone();
         let how = if activated.is_some() {

@@ -41,6 +41,11 @@ impl Fingerprint {
         Self(Sha256::digest(key.to_blob()).into())
     }
 
+    /// The fingerprint whose SHA-256 digest is `digest`.
+    pub fn from_bytes(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
     /// The 32-byte SHA-256 digest.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0

@@ -1,13 +1,15 @@
-//! `client.*`: the connected clients. So far two notifications the server
-//! sends: `client.set_clipboard`, which relays what a program in a pane
-//! wrote to the clipboard (OSC 52) to the person's active client, and
+//! `client.*`: the connected clients. So far three notifications the
+//! server sends: `client.set_clipboard`, which relays what a program in a
+//! pane wrote to the clipboard (OSC 52) to the person's active client,
 //! `client.host_key_rotated`, which tells every client the server's new
-//! host key.
+//! host key, and `client.pairing_ended`, which tells the client that opened
+//! a pairing how it went.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ServerNotification;
+use super::devices::DeviceInfo;
 
 // ---- client.set_clipboard ----
 
@@ -98,4 +100,50 @@ impl ServerNotification for HostKeyRotated {
     const NAME: &'static str = "client.host_key_rotated";
     const SUMMARY: &'static str = "The server's host key changed; the old key signed the new one";
     type Params = HostKeyRotatedParams;
+}
+
+// ---- client.pairing_ended ----
+
+/// `client.pairing_ended`: the pairing this connection opened with
+/// `devices.pair` is over. Sent once per pairing, in a control frame, to
+/// that connection only.
+pub struct PairingEnded;
+
+/// How a pairing ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingOutcome {
+    /// A device paired, and the server trusts it now.
+    Paired,
+    /// Nobody used the code in time.
+    Expired,
+    /// Five devices tried with a wrong code.
+    TooManyFailures,
+    /// `devices.cancel_pairing`, or the host key was replaced meanwhile.
+    Cancelled,
+    /// A device had the right code, but the server couldn't trust its key
+    /// (`message` says why). The code is used up.
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairingEndedParams {
+    pub outcome: PairingOutcome,
+    /// The device that paired. Only with `paired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceInfo>,
+    /// Six digits the device shows too (`042 917`), so a person can tell
+    /// that it is the one they meant. Only with `paired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// For a person: what happened, when the outcome doesn't say it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl ServerNotification for PairingEnded {
+    const NAME: &'static str = "client.pairing_ended";
+    const SUMMARY: &'static str = "The pairing this connection opened is over, and how it ended";
+    type Params = PairingEndedParams;
 }

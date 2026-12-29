@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EnrollParams",
+  "type": "object",
+  "properties": {
+    "label": {
+      "description": "What to call the device, usually its host name: 1 to 64 characters,\nno control characters and no leading or trailing blanks. The server\nmay use another label, chosen when the pairing was started.",
+      "type": "string"
+    },
+    "proof": {
+      "description": "The device's proof that it knows the pairing code: HMAC-SHA-256, in\nstandard padded base64.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "label",
+    "proof"
+  ]
+}

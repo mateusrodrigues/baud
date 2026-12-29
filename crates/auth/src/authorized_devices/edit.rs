@@ -17,6 +17,8 @@
 //!   revoked key again.
 //! - [`set_scope`] rewrites the key's one valid line; a key with no valid
 //!   line is not trusted, so there is nothing to rescope.
+//! - [`enroll`] is [`set_scope`] for a key that is trusted and [`add`] for
+//!   any other, so it refuses one that only rejected lines mention.
 
 use std::fmt;
 
@@ -83,6 +85,22 @@ pub fn add(input: &[u8], entry: &Entry) -> Result<Vec<u8>, EditError> {
     out.extend_from_slice(entry.to_line().as_bytes());
     out.push(b'\n');
     Ok(out)
+}
+
+/// Trusts `entry`'s key with its scope, whether the file trusts the key
+/// already or not. One it trusts keeps the rest of its line. Returns the
+/// new file and the key's entry in it.
+pub fn enroll(input: &[u8], entry: &Entry) -> Result<(Vec<u8>, Entry), EditError> {
+    let out = match set_scope(input, &entry.key, entry.scope) {
+        Err(EditError::NotListed) => add(input, entry)?,
+        edited => edited?,
+    };
+    let now = super::parse(&out)
+        .entries
+        .into_iter()
+        .find(|e| e.key == entry.key)
+        .expect("the key was just listed, once");
+    Ok((out, now))
 }
 
 /// Removes every line that mentions `key`.
@@ -179,6 +197,29 @@ mod tests {
         assert_eq!(
             add(b"", &a).unwrap(),
             format!("{}\n", a.to_line()).into_bytes()
+        );
+    }
+
+    #[test]
+    fn enroll_adds_or_rescopes() {
+        let a = entry(1, "full");
+        let (out, now) = enroll(b"# mine\n", &a).unwrap();
+        assert_eq!(out, add(b"# mine\n", &a).unwrap());
+        assert_eq!((now.label, now.scope, now.line), (a.label, a.scope, 2));
+
+        // Already there: only the scope is taken.
+        let mut again = entry(1, "read-only");
+        again.label = Label::new("other").unwrap();
+        let (out, now) = enroll(&out, &again).unwrap();
+        assert_eq!(keys(&out), vec![(a.key.clone(), Scope::ReadOnly)]);
+        assert_eq!(now.label.as_str(), "device 1");
+        assert_eq!(enroll(&out, &again).unwrap().0, out);
+
+        // Listed twice, it is trusted by neither line, and stays so.
+        let twice = [out.clone(), out].concat();
+        assert_eq!(
+            enroll(&twice, &again),
+            Err(EditError::AlreadyListed { line: 2 })
         );
     }
 

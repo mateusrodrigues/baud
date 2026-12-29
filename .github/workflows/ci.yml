@@ -65,7 +65,8 @@ jobs:
         # baud-cli depends on baud-proto, baud-vt and baud-client-core (and
         # so baud-osc), and its tests on baud-server, so `server` matches
         # crates/client-core/ too. baud-client-core depends on baud-proto,
-        # baud-osc and baud-vt, and its tests on baud-server, so `core`
+        # baud-osc, baud-vt, baud-auth and baud-transport, and its tests on
+        # baud-server, so `core`
         # matches what baud-server does; the ghostty jobs build its ghostty
         # feature too, so they match crates/client-core/. baud-netsim's server_gate example runs
         # baud-server (and so everything it depends on) and, with --quic,
@@ -83,7 +84,8 @@ jobs:
         # crates/render/ and crates/vt/.
         #
         # baud-gtk (apps/linux/) depends on baud-client-core (and so
-        # baud-proto, baud-osc and baud-vt), baud-proto and baud-render, so
+        # baud-proto, baud-osc, baud-vt, baud-auth and baud-transport),
+        # baud-proto and baud-render, so
         # `linux` matches those crates' directories.
         #
         # `fuzz` is baud-auth's cargo-fuzz crate, which depends on baud-auth
@@ -102,7 +104,7 @@ jobs:
             [server]="crates/(server|proto|osc|auth|transport|cli|client-core|vt)/|spec/"
             [core]="crates/(client-core|ffi|vt|proto|osc|server|auth|transport)/"
             [render]="crates/(render|vt)/"
-            [linux]="apps/linux/|crates/(client-core|proto|osc|vt|render)/"
+            [linux]="apps/linux/|crates/(client-core|proto|osc|auth|transport|vt|render)/"
             [netsim]="crates/(netsim|server|proto|osc|auth|transport|vt)/"
             [vt]="crates/(vt|server|proto|osc|auth|transport|client-core)/"
             [xtask]="crates/xtask/"

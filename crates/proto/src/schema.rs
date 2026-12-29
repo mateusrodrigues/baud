@@ -58,6 +58,14 @@ pub fn generate() -> BTreeMap<String, String> {
             (m.result_schema)(),
         );
     }
+    put(
+        "pairing/pairing.enroll.params.json".into(),
+        schema_for!(crate::pairing::EnrollParams),
+    );
+    put(
+        "pairing/pairing.enroll.result.json".into(),
+        schema_for!(crate::pairing::EnrollResult),
+    );
     for n in methods::notifications() {
         put(
             format!("notifications/{}.params.json", n.name),

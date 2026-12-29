@@ -39,7 +39,9 @@ The words MUST, SHOULD and MAY are used as in RFC 2119.
 | SSH bridge (`ssh host baud proxy`) | remote over the user's SSH | one ordered byte stream (stdio, bridged to the local socket) | SSH, then the local socket's rules |
 
 A server MUST NOT accept connections on a network listener without key
-authentication.
+authentication. The one connection it takes from a key it doesn't trust yet
+is a [pairing](#pairing) one, which proves a single-use code and can do
+nothing but ask for that key to be trusted.
 
 Only QUIC gives each pane its own stream. On every other transport all panes,
 the input and the control plane share **one ordered stream**, so nothing in
@@ -62,7 +64,7 @@ and on loopback unless given an address.
   `ed25519` or `ecdsa_secp256r1_sha256`, the only two schemes either side
   advertises. The client accepts only a server key it pinned; the server only
   a device key its authorized_devices file lists. ALPN is `baud/1` and
-  required. The client sends no SNI.
+  required ([pairing](#pairing) has its own). The client sends no SNI.
 - **Resumption**: a resumed session skips both sides' key checks, so the
   server looks the key restored from the ticket up again on every connection
   before reading any stream (as soon as the ClientHello is in), and a client
@@ -138,7 +140,109 @@ check. A pin change means a new TLS config (see Resumption).
 
 A client that was offline during the rotation sees an unknown key in its
 next handshake and has no statement to check: it must refuse the key, show
-the fingerprint change in place, and pair again.
+the fingerprint change in place, and [pair](#pairing) again.
+
+#### Pairing
+
+Pairing gets a new device's key into the server's authorized_devices, and
+the server's host key into the device's pins, without either being typed.
+Someone who may manage the server's devices opens a pairing
+(`devices.pair`, [control-plane.md](control-plane.md#pairing-a-device);
+`baud pair` is its CLI) and gives the device what it shows: a link, usually
+as a QR code, or a server address and twelve words. Either carries the
+**pairing code**, 128 random bits that work once, for five minutes.
+
+**The link** is ASCII text:
+
+```text
+baud://pair?v=1&a=192.168.1.5:19200&a=desk.example:19200&k=<fingerprint>&c=<code>
+```
+
+| Parameter | Value |
+|---|---|
+| `v` | `1`. A device refuses a version it doesn't know |
+| `a` | 1 to 8 times, best first: an address of the server, `host:port`. An IPv6 address is in brackets, percent-encoded (`%5B2001:db8::1%5D:19200`) |
+| `k` | the host key's fingerprint: the SHA-256 digest of its OpenSSH wire blob, in unpadded URL-safe base64 |
+| `c` | the code's 16 bytes, in unpadded URL-safe base64 |
+
+A parameter a device doesn't know is ignored; one of these missing, or `v`,
+`k` or `c` repeated, makes the link invalid. A link is at most 4096 bytes.
+
+**The words** are the code in the BIP 39 English word list: its 128 bits,
+then the first 4 bits of their SHA-256 digest, in groups of 11 bits, the
+most significant first. Each word may be cut to its first four letters. A
+device with the words and an address, but no fingerprint, is as safe as one
+with the link: the server's proof below tells it that it reached the right
+server.
+
+**The connection** is QUIC on the server's usual port with the usual TLS
+rules, except that its ALPN is `baud-pair/1` and:
+
+- The device presents the key it wants trusted as its TLS key, so the
+  handshake proves that it holds it.
+- The server offers `baud-pair/1` only while a pairing is open; otherwise
+  the handshake fails with TLS's `no_application_protocol`. It lets an
+  untrusted key through only if the ClientHello offers `baud-pair/1` and
+  nothing else, so such a key never gets a `baud/1` connection.
+- With the link, the device accepts only the host key `k` names. With the
+  words it accepts any, provisionally, until the server's proof.
+- Neither side resumes it, and nothing is sent as early data.
+
+**Enrolling** is one request and its answer, a line each (at most 4096
+bytes), on the first bidirectional stream the device opens. The request is
+JSON-RPC, `pairing.enroll` ([params](schemas/pairing/pairing.enroll.params.json),
+[result](schemas/pairing/pairing.enroll.result.json)): the device's `label`
+and its `proof`. The result has the server's own `proof`, the label and
+scope the device was given, and what the server calls itself. Then the
+server closes the connection with code 0, and the device connects again
+with `baud/1`, like any other.
+
+The code itself is never sent. A proof is
+
+```text
+HMAC-SHA-256(key = code, message =
+  "baud pairing v1 device" 0x00     (the device's proof)
+  "baud pairing v1 server" 0x00     (the server's)
+  channel                           32 bytes
+  host key's fingerprint            32 bytes, the SHA-256 digest
+  device key's fingerprint          32 bytes, the SHA-256 digest
+)
+```
+
+in standard padded base64, with one of the first two lines, and `channel`
+32 bytes of TLS exported keying material (RFC 8446, section 7.5) with the
+label `EXPORTER-baud-pairing` and an empty context. Both sides
+compare proofs in constant time. A proof is worth nothing on another
+connection or between other keys, so someone relaying the connection gains
+nothing. The device MUST check the server's proof before it keeps the host
+key.
+
+**Confirmation digits.** Once paired, both ends show the same six digits,
+as `042 917`: 8 bytes exported with the label
+`EXPORTER-baud-pairing-confirmation` and both fingerprints, the host's
+first, as the context, read as a big-endian integer, modulo 1,000,000. They
+let a person see that the device the server just trusted is the one in
+their hand, and not one that read the code over their shoulder.
+
+**Limits.** The server has one pairing open at a time. The code is used up
+by the first right proof, before the device's key is written, whatever
+happens to that write. The pairing also ends after five minutes, after five
+wrong proofs, when the connection that opened it ends or may no longer
+manage devices, and when the host key is replaced. A device gets 10 seconds
+to send its request. The errors:
+
+| Error | Meaning |
+|---|---|
+| `permission_denied` | the proof is wrong |
+| `not_found` | no pairing is open any more: the code was used, expired, or was closed |
+| `invalid_params` | the label can't be used; the code isn't used up |
+| `internal_error` | the code was right, but the server couldn't save the key; the code is used up |
+
+A code isn't guessable, so the limit on wrong proofs is there to make
+someone trying visible. The cost is that anyone who can reach the port while
+a pairing is open can end it with five wrong proofs; the person then starts
+another. `baud_transport::pairing` and `baud_auth::pairing` implement both
+sides.
 
 ### Local socket
 
@@ -358,4 +462,5 @@ Open:
 | #29 | Input stream, output coalescing and flush on input |
 | #30 | Pane size policy for multiple clients |
 | #31 | Protocol version handshake |
+| #54 | Pairing a new device |
 | #56 | Key rotation, revocation and local recovery |

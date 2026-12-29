@@ -26,6 +26,8 @@
 //!
 //! - A host key changes only through a rotation the old key signed
 //!   ([`rotation`]); a client never trusts a new key otherwise.
+//! - A key nobody trusts yet gets through only to pair ([`pairing`]): on
+//!   ALPN [`pairing::PAIR_ALPN`], and only while the server is pairing.
 //!
 //! The server's listener is in `baud-server` (`network`); the client side,
 //! shared by every client, is [`client`]. The WebSocket fallback (#62)
@@ -34,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod pairing;
 pub mod resync;
 pub mod rotation;
 pub mod sign;
@@ -44,16 +47,19 @@ use std::sync::Arc;
 use baud_auth::PublicKey;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::AlwaysResolvesClientRawPublicKeys;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls::server::AlwaysResolvesServerRawPublicKeys;
+use rustls::server::danger::ClientCertVerifier;
+use rustls::server::{AlwaysResolvesServerRawPublicKeys, ResolvesServerCert};
 
 pub use crate::sign::{KeySigner, SignError, certified_key};
 pub use crate::verify::{
     ALLOWED_SCHEMES, DeviceLookup, DeviceVerifier, PinnedServerVerifier, Reject,
 };
 
-/// The ALPN protocol every Baud connection negotiates.
+/// The ALPN protocol every Baud connection negotiates, but for pairing's
+/// ([`pairing::PAIR_ALPN`]).
 pub const ALPN: &[u8] = b"baud/1";
 
 /// The default port: UDP for QUIC, TCP for the WebSocket fallback (decided
@@ -102,12 +108,21 @@ pub fn server_config(
     host: Arc<dyn KeySigner>,
     devices: Arc<dyn DeviceLookup>,
 ) -> Result<rustls::ServerConfig, rustls::Error> {
+    server_config_with(
+        Arc::new(DeviceVerifier::new(devices)),
+        Arc::new(AlwaysResolvesServerRawPublicKeys::new(certified_key(host))),
+    )
+}
+
+/// What every server config has in common.
+fn server_config_with(
+    devices: Arc<dyn ClientCertVerifier>,
+    host: Arc<dyn ResolvesServerCert>,
+) -> Result<rustls::ServerConfig, rustls::Error> {
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(Arc::new(DeviceVerifier::new(devices)))
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
-            certified_key(host),
-        )));
+        .with_client_cert_verifier(devices)
+        .with_cert_resolver(host);
     config.alpn_protocols = vec![ALPN.to_vec()];
     // QUIC allows only 0 or u32::MAX here, and quinn keeps the value as
     // given (only its own `with_single_cert` sets u32::MAX), so 0-RTT is on
@@ -132,19 +147,28 @@ pub fn client_config(
             "no pinned key for the server: refusing to connect".into(),
         ));
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(pins)))
-        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
-            certified_key(device),
-        )));
+    let mut config = client_config_with(device, Arc::new(PinnedServerVerifier::new(pins)))?;
     config.alpn_protocols = vec![ALPN.to_vec()];
-    config.enable_sni = false;
     // Offering early data needs a ticket from a server that allows it.
     // quinn sends none unless the connection is turned into a 0-RTT one,
     // which only `Connector::resync` does, with a resync request.
     config.enable_early_data = true;
+    Ok(config)
+}
+
+/// What every client config has in common. No ALPN and no early data yet.
+fn client_config_with(
+    device: Arc<dyn KeySigner>,
+    server: Arc<dyn ServerCertVerifier>,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(server)
+        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+            certified_key(device),
+        )));
+    config.enable_sni = false;
     Ok(config)
 }
 

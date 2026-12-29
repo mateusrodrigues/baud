@@ -107,6 +107,8 @@ Their shapes may change until protocol version 1.
 | `events.unsubscribe` | [params](schemas/methods/events.unsubscribe.params.json) | [result](schemas/methods/events.unsubscribe.result.json) | end an event subscription |
 | `devices.list` | [params](schemas/methods/devices.list.params.json) | [result](schemas/methods/devices.list.result.json) | the devices the server trusts, with their open connections |
 | `devices.add` | [params](schemas/methods/devices.add.params.json) | [result](schemas/methods/devices.add.result.json) | trust a device key with a label and a scope |
+| `devices.pair` | [params](schemas/methods/devices.pair.params.json) | [result](schemas/methods/devices.pair.result.json) | open a pairing for one new device, with a single-use code |
+| `devices.cancel_pairing` | [params](schemas/methods/devices.cancel_pairing.params.json) | [result](schemas/methods/devices.cancel_pairing.result.json) | close the pairing this connection opened |
 | `devices.revoke` | [params](schemas/methods/devices.revoke.params.json) | [result](schemas/methods/devices.revoke.result.json) | stop trusting a device and close its connections |
 | `devices.set_scope` | [params](schemas/methods/devices.set_scope.params.json) | [result](schemas/methods/devices.set_scope.result.json) | change a device's scope; its connections reconnect with it |
 | `server.rotate_host_key` | [params](schemas/methods/server.rotate_host_key.params.json) | [result](schemas/methods/server.rotate_host_key.result.json) | replace the host key, signed by the old one, and tell connected clients |
@@ -413,9 +415,9 @@ with `method_not_found`.
 - **Adding.** `devices.add` takes a key in OpenSSH form (`<type>
   <base64>`, Ed25519 or P-256, optionally followed by a comment as in a
   `.pub` file), a label and a scope, and dates the line today (UTC). A key
-  the file already mentions, on any line, is `invalid_params`. Pairing
-  (`baud pair`) will be the usual way in; this is for a device that can't
-  scan a code, and for recovery.
+  the file already mentions, on any line, is `invalid_params`.
+  [Pairing](#pairing-a-device) (`baud pair`) is the usual way in; this is
+  for a device that can't pair, and for recovery.
 - **Revoking.** `devices.revoke` removes the device's line, then closes
   its open connections with QUIC close code 2 before it answers. The result counts them (`closed`).
   What a revoked connection sent that the server hadn't handled yet is
@@ -434,6 +436,34 @@ with `method_not_found`.
   client that wasn't connected sees an unknown key next time and must not
   trust it: it shows the fingerprint change, and the device pairs again.
 
+### Pairing a device
+
+`devices.pair` opens a pairing, so that one new device can enroll its own
+key by proving that it knows a single-use code. The result has the code
+twice, as a link to show as a QR code and as twelve words;
+[protocol.md](protocol.md#pairing) says what they are and what the device
+does with them. Like the other `devices.*` methods it needs scope `full`,
+and it needs a frames connection, for the notification below.
+
+- The caller chooses the device's `scope`, and may choose its `label`;
+  otherwise the device names itself. `addresses` are where the device can
+  reach the server. Left out, the server gives the address it listens on,
+  or, if that is every address (`0.0.0.0`, `::`), up to four of its
+  interfaces' addresses.
+- One pairing at a time: while one is open, `devices.pair` is
+  `invalid_request`.
+- The pairing belongs to the connection that opened it, and ends with it.
+  `devices.cancel_pairing` closes it sooner; from any other connection it
+  is `not_found`.
+- When the pairing ends while that connection is open, it gets one
+  `client.pairing_ended` notification, whose `outcome` is `paired` (with
+  the `device` and the `confirmation` digits it shows too), `expired`,
+  `too_many_failures`, `cancelled` or `failed`.
+- A device that is already trusted may pair again, which is how it learns a
+  host key that changed: it gets the pairing's scope and keeps its label.
+  If its scope changed, its open connections close, as with
+  `devices.set_scope`.
+
 ## Notifications from the server
 
 The server sends notifications of its own: JSON-RPC notifications (no
@@ -446,6 +476,7 @@ notification it doesn't know.
 |---|---|---|
 | `client.set_clipboard` | [params](schemas/notifications/client.set_clipboard.params.json) | a program wrote the clipboard with OSC 52: put `data` (base64) in the named `selections` |
 | `client.host_key_rotated` | [params](schemas/notifications/client.host_key_rotated.params.json) | the server's host key is now `key`; `previous` signed it ([protocol.md](protocol.md#host-key-rotation)) |
+| `client.pairing_ended` | [params](schemas/notifications/client.pairing_ended.params.json) | the pairing this connection opened is over ([Pairing a device](#pairing-a-device)) |
 | `events.event` | [params](schemas/notifications/events.event.params.json) | an event for one of the connection's subscriptions ([Events](#events)) |
 | `events.lagged` | [params](schemas/notifications/events.lagged.params.json) | a subscription fell behind and lost `missed` events: read the state again |
 
@@ -570,7 +601,10 @@ the Rust types with `schemars`:
 - `jsonrpc/`: the envelope.
 - `methods/<method>.params.json` and `methods/<method>.result.json`: one pair
   per method.
+- `notifications/<name>.params.json`: the notifications the server sends.
 - `errors/<name>.data.json`: the `data` of errors that carry any.
+- `pairing/`: `pairing.enroll`, the one request of a pairing connection
+  ([protocol.md](protocol.md#pairing)).
 
 Don't edit them by hand. After changing a type in `crates/proto`, regenerate:
 

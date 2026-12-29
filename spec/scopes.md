@@ -27,7 +27,9 @@ for the rules.
 | `block.subscribe` | read output: the `block` param | yes | yes | yes | own session | own session |
 | `block.unsubscribe` | read output: a subscribed pane handle | yes | yes | yes | own session | own session |
 | `devices.add` | pair, revoke or rescope devices | yes | no | no | no | no |
+| `devices.cancel_pairing` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.list` | pair, revoke or rescope devices | yes | no | no | no | no |
+| `devices.pair` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.revoke` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `devices.set_scope` | pair, revoke or rescope devices | yes | no | no | no | no |
 | `events.subscribe` | read output: every session, filtered | yes | yes | yes | own session | own session |

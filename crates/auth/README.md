@@ -1,8 +1,9 @@
 # baud-auth
 
-Device keys, fingerprints, in-memory signing keys, access scopes, the
-authorized_devices parser, the opt-in `~/.ssh/authorized_keys` source and
-the merge of the two. Pairing and audit types come later; peer
+Device keys, fingerprints, signing keys and the files they are kept in,
+access scopes, the authorized_devices parser, the opt-in
+`~/.ssh/authorized_keys` source and the merge of the two, and the pairing
+code with its link and words. Audit types come later; peer
 verification is in `baud-transport`, and the scope checker, which decides
 what each scope may call, in `baud-server` (`network::scopes`, tabled in
 `spec/scopes.md`).

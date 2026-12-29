@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevicesPairParams",
+  "type": "object",
+  "properties": {
+    "addresses": {
+      "description": "Where the device can reach this server, best first: `host` or\n`host:port` (the port is the listener's if left out). Empty or left\nout, the server works them out from the address it listens on and\nits network interfaces.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 8
+    },
+    "label": {
+      "description": "The new device's label. Left out, the device names itself.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "description": "What the new device may do, as for `devices.add`.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scope"
+  ]
+}
