@@ -295,6 +295,12 @@ enum Msg {
     Created(Result<String, CallError>),
     /// The session the person asked for is there.
     NewSession(SessionId),
+    /// The client's thread got to a trip to a session, `there` if it is
+    /// attached to it.
+    Asked {
+        trip: u64,
+        there: bool,
+    },
     /// Answers to going to a tab, going to a pane and moving a divider.
     Selected(WindowId, Result<(), CallError>),
     Focused(BlockId, Result<(), CallError>),
@@ -378,6 +384,11 @@ struct State {
     at: usize,
     /// The session it is on its way to from the attached one.
     going: Option<SessionId>,
+    /// How many times the person went to a session, and which of those the
+    /// client's thread got to. What it says of a session until it gets to
+    /// the last is about one before.
+    trips: u64,
+    asked: u64,
     /// The session the command line named.
     wanted: Option<String>,
     /// A list or create to pick a session is under way.
@@ -445,6 +456,20 @@ impl SidebarButton {
     }
 }
 
+/// What the server refused to attach the window to.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// A session the person has gone on from since.
+    Old,
+    /// The one it was on its way to, from `back` if that is still there.
+    Going {
+        there: SessionId,
+        back: Option<SessionId>,
+    },
+    /// One it wasn't sent to by hand: the first, or after a reconnect.
+    First,
+}
+
 /// A tab.
 #[derive(Clone)]
 struct Page {
@@ -472,6 +497,57 @@ impl State {
     /// The session on screen, or the one it is on its way to.
     fn shown(&self) -> Option<&SessionId> {
         self.going.as_ref().or(self.attached.as_ref())
+    }
+
+    /// Sets off for a session: the trip's number.
+    fn set_off(&mut self, to: SessionId) -> u64 {
+        self.going = Some(to);
+        self.trips += 1;
+        self.trips
+    }
+
+    /// The client's thread got to a trip. `there` if it was attached to
+    /// that session still, and so has nothing more to say.
+    fn asked(&mut self, trip: u64, there: bool) {
+        self.asked = trip;
+        if there && trip == self.trips {
+            self.going = None;
+        }
+    }
+
+    fn arrived(&mut self, at: SessionId) {
+        if self.going.as_ref() == Some(&at) {
+            self.going = None;
+        }
+        self.attached = Some(at);
+        self.wanted = None;
+        self.attach_error = None;
+        // What was asked of the session before is nothing to this one.
+        self.to_window = Wish::default();
+        self.to_block = Wish::default();
+        self.drag = Drag::default();
+    }
+
+    /// It is attached to nothing now. The session that closed, unless it is
+    /// on its way to another anyway.
+    fn left(&mut self) -> Option<SessionId> {
+        self.attached.take().filter(|_| self.going.is_none())
+    }
+
+    /// The server refused to attach it. The session it was going to, unless
+    /// the person has gone elsewhere since.
+    fn turned_away(&mut self) -> Refusal {
+        if self.asked != self.trips {
+            return Refusal::Old;
+        }
+        match self.going.take() {
+            Some(there) => Refusal::Going {
+                there,
+                // It is attached to nothing now, and will say so.
+                back: self.attached.clone(),
+            },
+            None => Refusal::First,
+        }
     }
 
     /// The window on screen: the session's active one, or the one the
@@ -874,6 +950,9 @@ impl AppWindow {
                 }
             }
             Msg::NewSession(id) => self.go_to_session(id),
+            Msg::Asked { trip, there } => {
+                self.state.borrow_mut().asked(trip, there);
+            }
             Msg::Selected(window, r) => {
                 self.state.borrow_mut().to_window.answer(&window, r.is_ok());
                 self.refused(r);
@@ -932,59 +1011,42 @@ impl AppWindow {
                 self.update_session(false);
             }
             Event::Attached(Some(id)) => {
-                {
-                    let mut s = self.state.borrow_mut();
-                    if s.going.as_ref() == Some(&id) {
-                        s.going = None;
-                    }
-                    s.attached = Some(id);
-                    s.wanted = None;
-                    s.attach_error = None;
-                    // What was asked of the session before is nothing to
-                    // this one.
-                    s.to_window = Wish::default();
-                    s.to_block = Wish::default();
-                    s.drag = Drag::default();
-                }
+                self.state.borrow_mut().arrived(id);
                 self.update_session(true);
                 self.update_sidebar();
             }
             Event::Attached(None) => {
-                let closed = {
-                    let mut s = self.state.borrow_mut();
-                    let was = s.attached.take();
-                    // Unless it is on its way to another anyway.
-                    was.filter(|_| s.going.is_none())
-                };
+                let closed = self.state.borrow_mut().left();
                 if let Some(closed) = closed {
                     self.session_closed(&closed);
                 }
             }
             Event::AttachFailed(e) => {
-                let (going, back) = {
-                    let mut s = self.state.borrow_mut();
-                    let going = s.going.take();
-                    // It is attached to nothing now, and will say so.
-                    let back = s.attached.clone().filter(|_| going.is_some());
-                    s.going = back.clone();
-                    (going, back)
+                let refusal = self.state.borrow_mut().turned_away();
+                let (wanted, attached) = {
+                    let s = self.state.borrow();
+                    (s.wanted.clone(), s.attached.is_some())
                 };
-                let wanted = self.state.borrow().wanted.clone();
-                match (going, back, wanted) {
-                    (Some(_), Some(back), _) => {
+                match (refusal, wanted) {
+                    (Refusal::Old, _) => {}
+                    (
+                        Refusal::Going {
+                            back: Some(back), ..
+                        },
+                        _,
+                    ) => {
                         self.toast(&format!("Can't open the session: {}", e.message));
-                        self.client.attach(back.to_string());
-                        self.update_sidebar();
+                        self.set_off(back);
                     }
                     // The one before has gone as well.
-                    (Some(there), None, _) => self.session_closed(&there),
-                    (None, _, Some(wanted)) => {
+                    (Refusal::Going { there, back: None }, _) => self.session_closed(&there),
+                    (Refusal::First, Some(wanted)) => {
                         self.show_attach_error(format!("Can't open “{wanted}”: {}", e.message));
                     }
                     // Gone while the connection was lost, or before it
                     // could be opened.
-                    (None, _, None) if self.state.borrow().attached.is_some() => {}
-                    (None, _, None) => {
+                    (Refusal::First, None) if attached => {}
+                    (Refusal::First, None) => {
                         self.show_attach_error(format!("Can't open the session: {}", e.message));
                     }
                 }
@@ -1060,20 +1122,28 @@ impl AppWindow {
 
     /// Shows another session of the server in this window.
     fn go_to_session(self: &Rc<Self>, id: SessionId) {
-        let moves = {
-            let mut s = self.state.borrow_mut();
-            let moves = s.shown() != Some(&id);
-            s.going = Some(id.clone()).filter(|id| s.attached.as_ref() != Some(id));
-            moves
-        };
+        let moves = self.state.borrow().shown() != Some(&id);
         if self.split.is_collapsed() {
             self.split.set_show_sidebar(false);
         }
         if moves {
-            self.client.attach(id.to_string());
-            self.update_sidebar();
+            self.set_off(id);
         }
         self.focus_pane();
+    }
+
+    fn set_off(self: &Rc<Self>, to: SessionId) {
+        let trip = self.state.borrow_mut().set_off(to.clone());
+        let tx = self.tx.clone();
+        // What the client said until now comes before this.
+        self.client.post(move |e| {
+            let _ = tx.send_blocking(Msg::Asked {
+                trip,
+                there: e.attached() == Some(&to),
+            });
+            e.attach(to.to_string());
+        });
+        self.update_sidebar();
     }
 
     /// The session on screen closed: its last program exited, or someone
@@ -1205,6 +1275,13 @@ impl AppWindow {
                 win.focus_pane();
             }
             win.update_sidebar();
+        });
+        // One a person hid, and then asked for in a narrow window, was
+        // there for that moment only.
+        self.split.connect_collapsed_notify(|split| {
+            if !split.is_collapsed() && split.is_pin_sidebar() {
+                split.set_show_sidebar(false);
+            }
         });
     }
 
@@ -1897,6 +1974,67 @@ mod tests {
             s.window().unwrap().id.to_string(),
             s.block().unwrap().id.to_string(),
         )
+    }
+
+    #[test]
+    fn a_refused_session_goes_back_to_the_one_before() {
+        let mut s = state();
+        let trip = s.set_off("b".into());
+        assert_eq!(s.shown(), Some(&"b".into()));
+        s.asked(trip, false);
+        let refusal = Refusal::Going {
+            there: "b".into(),
+            back: Some("s".into()),
+        };
+        assert_eq!(s.turned_away(), refusal);
+        let back = s.set_off("s".into());
+        assert_eq!(s.left(), None);
+        s.asked(back, false);
+        s.arrived("s".into());
+        assert_eq!(
+            (s.attached.clone(), s.going.clone()),
+            (Some("s".into()), None)
+        );
+        // And when that closes, it has closed.
+        assert_eq!(s.left(), Some("s".into()));
+    }
+
+    #[test]
+    fn a_refusal_from_before_the_last_trip_changes_nothing() {
+        // To `b` and back before the news of `b`, which was refused.
+        let mut s = state();
+        let there = s.set_off("b".into());
+        let back = s.set_off("s".into());
+        s.asked(there, false);
+        assert_eq!(s.turned_away(), Refusal::Old);
+        assert_eq!(s.left(), None, "it didn't close");
+        s.asked(back, false);
+        assert_eq!(s.shown(), Some(&"s".into()));
+        s.arrived("s".into());
+        assert_eq!(s.going, None);
+
+        // To `b` and on to `c`: not back to where it was.
+        let mut s = state();
+        let first = s.set_off("b".into());
+        let second = s.set_off("c".into());
+        s.asked(first, false);
+        assert_eq!(s.turned_away(), Refusal::Old);
+        assert_eq!(s.left(), None);
+        s.asked(second, false);
+        assert_eq!(s.shown(), Some(&"c".into()));
+    }
+
+    #[test]
+    fn going_back_before_leaving_is_being_there() {
+        let mut s = state();
+        let there = s.set_off("b".into());
+        let back = s.set_off("s".into());
+        s.asked(there, false);
+        assert_eq!(s.shown(), Some(&"s".into()));
+        // The client never left, and will not say it arrived.
+        s.asked(back, true);
+        assert_eq!(s.going, None);
+        assert_eq!(s.left(), Some("s".into()));
     }
 
     #[test]
