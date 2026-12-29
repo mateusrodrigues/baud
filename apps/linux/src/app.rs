@@ -1079,8 +1079,11 @@ impl AppWindow {
                 .flat_map(|w| w.blocks.iter().map(|b| b.id.clone()))
                 .collect()
         };
-        if let [block] = blocks.as_slice() {
-            return self.close_block(block);
+        match blocks.as_slice() {
+            // It is gone already.
+            [] => return,
+            [block] => return self.close_block(block),
+            _ => {}
         }
         let dialog = adw::AlertDialog::new(
             Some("Close Tab?"),
@@ -1235,14 +1238,26 @@ fn show_menu(view: &TerminalView, x: f64, y: f64) {
     // Once the chosen item's action has run: it is found through the menu.
     menu.connect_closed(|m| {
         let m = m.clone();
-        glib::idle_add_local_once(move || m.unparent());
+        glib::idle_add_local_once(move || remove_menu(&m));
     });
     // GTK adds the lines between sections when it is next idle, and doesn't
     // make a menu on screen larger for them.
     glib::idle_add_local_full(glib::Priority::LOW, move || {
-        menu.popup();
+        // The pane may have closed since.
+        if menu.parent().is_some_and(|p| p.is_mapped()) {
+            menu.popup();
+        } else {
+            remove_menu(&menu);
+        }
         glib::ControlFlow::Break
     });
+}
+
+/// Takes a menu off its pane, unless the pane went first.
+fn remove_menu(menu: &gtk::PopoverMenu) {
+    if menu.parent().is_some() {
+        menu.unparent();
+    }
 }
 
 /// The local server's socket.

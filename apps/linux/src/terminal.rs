@@ -849,6 +849,10 @@ mod imp {
             {
                 inner.canvas.client.unwatch(b);
             }
+            // A menu may still be up.
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
         }
     }
 

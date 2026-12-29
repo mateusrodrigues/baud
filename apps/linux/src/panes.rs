@@ -219,16 +219,19 @@ impl PaneGrid {
     fn connect_dragging(&self) {
         let drag = gtk::GestureDrag::new();
         drag.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let dragged: Rc<RefCell<Option<Divider>>> = Rc::default();
+        // With the column or row it was last dragged to.
+        let dragged: Rc<RefCell<Option<(Divider, u16)>>> = Rc::default();
         let grid = self.downgrade();
         let start = Rc::clone(&dragged);
         drag.connect_drag_begin(move |g, x, y| {
             let found = grid.upgrade().and_then(|grid| {
                 let handles = grid.imp().handles.borrow();
+                // Where two cross, the later one is on top.
                 handles
                     .iter()
+                    .rev()
                     .find(|h| h.rect.contains_point(x as i32, y as i32))
-                    .map(|h| h.divider.clone())
+                    .map(|h| (h.divider.clone(), h.divider.at))
             });
             g.set_state(if found.is_some() {
                 gtk::EventSequenceState::Claimed
@@ -240,14 +243,17 @@ impl PaneGrid {
         let grid = self.downgrade();
         drag.connect_drag_update(move |_, dx, dy| {
             let Some(grid) = grid.upgrade() else { return };
-            let dragged = dragged.borrow();
-            let (Some(d), Some((x, y))) = (dragged.as_ref(), grid.axes()) else {
+            let mut dragged = dragged.borrow_mut();
+            let (Some((d, last)), Some((x, y))) = (dragged.as_mut(), grid.axes()) else {
                 return;
             };
             let to = match d.side {
                 Direction::Left | Direction::Right => x.dragged(d.at, dx),
                 Direction::Up | Direction::Down => y.dragged(d.at, dy),
             };
+            if std::mem::replace(last, to) == to {
+                return;
+            }
             grid.canvas().emit(PaneEvent::Dragged {
                 block: d.block.clone(),
                 side: d.side,
