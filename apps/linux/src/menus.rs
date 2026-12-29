@@ -3,7 +3,9 @@
 //!
 //! App shortcuts use Ctrl+Shift, which programs in a terminal can't expect
 //! to get. GTK gives a window's actions their shortcuts before the pane sees
-//! the key.
+//! the key. The desktop comes before both, and GNOME has some of its own with
+//! Ctrl+Shift: Ctrl+Shift+Alt with an arrow moves the window to another
+//! workspace, and with R records the screen.
 
 use baud_proto::methods::session::Direction;
 use gtk::prelude::*;
@@ -54,7 +56,7 @@ const fn entry(
     }
 }
 
-/// Those of a session are its tabs' with Alt, but for a new one.
+/// Those that a tab has too are the tab's with Alt.
 const SESSIONS: &[Entry] = &[
     entry(
         Action::NewSession,
@@ -72,7 +74,7 @@ const SESSIONS: &[Entry] = &[
         Action::RenameSession,
         "rename-session",
         "Rename Session…",
-        "<Ctrl><Shift><Alt>r",
+        "<Ctrl><Shift><Alt>n",
     ),
     entry(
         Action::NextSession,
@@ -164,25 +166,25 @@ const PANES: &[Entry] = &[
         Action::Resize(Direction::Left),
         "resize-left",
         "Move the Divider Left",
-        "<Ctrl><Shift><Alt>Left",
+        "<Ctrl><Shift><Super>Left",
     ),
     entry(
         Action::Resize(Direction::Right),
         "resize-right",
         "Move the Divider Right",
-        "<Ctrl><Shift><Alt>Right",
+        "<Ctrl><Shift><Super>Right",
     ),
     entry(
         Action::Resize(Direction::Up),
         "resize-up",
         "Move the Divider Up",
-        "<Ctrl><Shift><Alt>Up",
+        "<Ctrl><Shift><Super>Up",
     ),
     entry(
         Action::Resize(Direction::Down),
         "resize-down",
         "Move the Divider Down",
-        "<Ctrl><Shift><Alt>Down",
+        "<Ctrl><Shift><Super>Down",
     ),
 ];
 
@@ -382,6 +384,16 @@ mod tests {
         }
         let names: HashSet<_> = entries().map(|e| e.name).collect();
         assert_eq!(names.len(), entries().count());
+    }
+
+    #[test]
+    fn no_shortcut_is_one_gnome_takes() {
+        // The defaults with Ctrl+Shift in GNOME 46's schemas.
+        let theirs = ["Left", "Right", "Up", "Down", "r", "Tab", "Escape"];
+        for key in theirs {
+            let accel = format!("<Ctrl><Shift><Alt>{key}");
+            assert!(entries().all(|e| e.accel != accel), "{accel}");
+        }
     }
 
     #[test]
