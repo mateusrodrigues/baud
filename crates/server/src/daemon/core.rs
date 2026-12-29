@@ -542,10 +542,13 @@ impl Core {
             Call::NewSplit(p) => self.new_split(p),
             Call::ResizeBlock(p) => {
                 let block = self.resolve_block(&p.block)?;
-                let ratio = self
-                    .model
-                    .resize(block, direction(p.direction), p.delta)
-                    .map_err(model_error)?;
+                let side = direction(p.direction);
+                let ratio = match (p.delta, p.to) {
+                    (Some(delta), None) => self.model.resize(block, side, delta),
+                    (None, Some(to)) => self.model.place_divider(block, side, to),
+                    _ => return Err(invalid_params("give delta or to, one of them")),
+                }
+                .map_err(model_error)?;
                 self.commit(Vec::new());
                 json(&proto::ResizeBlockResult { ratio })
             }

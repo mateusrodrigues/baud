@@ -741,6 +741,18 @@ impl<H> Model<H> {
         Ok(w.layout.resize(block, direction, delta, Some(w.size))?)
     }
 
+    /// Moves the divider on `block`'s `direction` side to a column or row of
+    /// its window (see [`Layout::place_divider`]).
+    pub fn place_divider(
+        &mut self,
+        block: BlockId,
+        direction: Direction,
+        to: u16,
+    ) -> Result<f64, ModelError> {
+        let w = self.window_of(block)?;
+        Ok(w.layout.place_divider(block, direction, to, w.size)?)
+    }
+
     /// Sets the divider on `block`'s `direction` side (see
     /// [`Layout::set_divider`]), keeping every block at least [`MIN_BLOCK`]
     /// at the window's size.

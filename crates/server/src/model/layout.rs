@@ -585,6 +585,34 @@ impl Layout {
         self.move_divider(block, direction, size, |ratio| ratio + delta)
     }
 
+    /// Moves the divider on `block`'s `direction` side so that what is past
+    /// it (on its right, or below) starts at column or row `to` of a window
+    /// of `size`, as near as [`set_divider`](Self::set_divider) allows.
+    pub fn place_divider(
+        &mut self,
+        block: BlockId,
+        direction: Direction,
+        to: u16,
+        size: Size,
+    ) -> Result<f64, LayoutError> {
+        let (path, depth) = self.divider_path(block, direction)?;
+        let depth = depth.ok_or(LayoutError::NoDivider(block, direction))?;
+        let o = direction.orientation();
+        let split = self.cell_path(&path[..depth], size)[depth];
+        let start = match o {
+            Orientation::Horizontal => split.col,
+            Orientation::Vertical => split.row,
+        };
+        let first = to.saturating_sub(start).saturating_sub(DIVIDER_CELLS);
+        let avail = split.extent(o).saturating_sub(DIVIDER_CELLS).max(1);
+        self.set_divider(
+            block,
+            direction,
+            f64::from(first) / f64::from(avail),
+            Some(size),
+        )
+    }
+
     /// Sets the ratio of the split whose divider is on `block`'s `direction`
     /// side, as a client does when the user drags that divider. The ratio is
     /// the first child's share and is clamped to the allowed range.
@@ -1088,6 +1116,44 @@ mod tests {
             l.resize(a, Direction::Right, f64::NAN, None),
             Err(LayoutError::BadRatio(_))
         ));
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn a_divider_goes_to_a_column_or_row() {
+        let (mut l, [a, b, c]) = three();
+        let size = Size::new(83, 25);
+        let start = |l: &Layout, block| {
+            let cells = l.cells(size);
+            let (_, r) = cells.iter().find(|(id, _)| *id == block).unwrap();
+            (r.col, r.row)
+        };
+        // Exactly there, whichever side it is moved from.
+        for col in 5..79 {
+            l.place_divider(a, Direction::Right, col, size).unwrap();
+            assert_eq!(start(&l, b), (col, 0));
+            l.place_divider(c, Direction::Left, col - 1, size).unwrap();
+            assert_eq!(start(&l, c).0, col - 1);
+        }
+        for row in 2..24 {
+            l.place_divider(b, Direction::Down, row, size).unwrap();
+            assert_eq!(start(&l, c).1, row);
+        }
+        // Not past where every block has room.
+        l.place_divider(b, Direction::Down, 900, size).unwrap();
+        assert_eq!(start(&l, c).1, 24);
+        l.place_divider(b, Direction::Down, 0, size).unwrap();
+        assert_eq!(start(&l, c).1, 1);
+        assert_eq!(
+            l.place_divider(a, Direction::Left, 3, size),
+            Err(LayoutError::NoDivider(a, Direction::Left))
+        );
+        // A split inside another counts from its own start.
+        l.place_divider(a, Direction::Right, 40, size).unwrap();
+        let d = BlockId::new();
+        l.split(b, Direction::Right, d, Some(size)).unwrap();
+        l.place_divider(d, Direction::Left, 70, size).unwrap();
+        assert_eq!(start(&l, d).0, 70);
         l.validate().unwrap();
     }
 

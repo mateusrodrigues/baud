@@ -567,8 +567,16 @@ pub struct ResizeBlockParams {
     pub direction: Direction,
     /// How far, as a fraction of the enclosing split's extent: 0.1 grows the
     /// block by a tenth of it, a negative value shrinks it. The divider stops
-    /// where a block would get smaller than the minimum.
-    pub delta: f64,
+    /// where a block would get smaller than the minimum. Give this or `to`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f64>,
+    /// Where to move the divider: the window's column (or row, for `up` and
+    /// `down`) that the block on its right (or below) then starts at, as a
+    /// client does when it is dragged. It stops where `delta` would. Give
+    /// this or `delta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = u16::MAX))]
+    pub to: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
