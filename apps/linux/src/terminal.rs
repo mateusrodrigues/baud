@@ -11,22 +11,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use baud_client_core::BlockId;
-use baud_client_core::client::Client;
 use baud_client_core::vt::{
     InputModes, KeyAction, KeyEvent, MouseAction, MouseButton, MouseEvent, SelectBy, StyledScreen,
     Terminal, ViewPoint,
 };
-use baud_proto::methods::session::CellSize;
-use baud_render::{FontConfig, Renderer, Theme, View};
+use baud_render::View;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene};
 
-use crate::gpu::{self, Gpu};
-use crate::keys;
-
-/// Space around the grid, in logical pixels.
-const PADDING: f64 = 4.0;
+use crate::canvas::{Canvas, PaneEvent};
+use crate::layout::PADDING;
+use crate::{gpu, keys};
 
 /// How long each half of a blinking cursor's blink lasts.
 const BLINK: Duration = Duration::from_millis(600);
@@ -38,9 +34,6 @@ const DRAG_SCROLL: Duration = Duration::from_millis(50);
 /// Lines a wheel notch scrolls the scrollback.
 const WHEEL_LINES: usize = 3;
 
-/// The size a pane asks for before it knows better, in cells.
-const NATURAL: (u32, u32) = (80, 24);
-
 glib::wrapper! {
     pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
         @extends gtk::Widget,
@@ -48,23 +41,12 @@ glib::wrapper! {
 }
 
 impl TerminalView {
-    /// A pane drawn on `gpu`, sending input through `client`. Fails if the
-    /// renderer finds no font.
-    pub fn new(
-        client: Rc<Client>,
-        gpu: Rc<Gpu>,
-        font: FontConfig,
-        theme: Theme,
-    ) -> Result<Self, baud_render::Error> {
-        let renderer = Renderer::new(&gpu.device, gpu::FORMAT, font.clone(), theme)?;
+    /// A pane with nothing in it yet.
+    pub fn new(canvas: Rc<Canvas>) -> Self {
         let view: Self = glib::Object::new();
         let im = gtk::IMMulticontext::new();
         *view.imp().inner.borrow_mut() = Some(Inner {
-            client,
-            gpu,
-            renderer,
-            font,
-            scale: 1.0,
+            canvas,
             target: None,
             screen: Some(StyledScreen::default()),
             has_screen: false,
@@ -72,21 +54,20 @@ impl TerminalView {
             block: None,
             fetch: false,
             render: true,
+            generation: 0,
             texture: None,
             scroll: 0,
             history: 0,
             blink_on: true,
-            grid: None,
             pressed: HashSet::new(),
             held: None,
             selecting: false,
             scroll_left: 0.0,
             pointer: (0.0, 0.0),
             im: im.clone(),
-            error: None,
         });
         view.connect_input(&im);
-        Ok(view)
+        view
     }
 
     /// Shows `block`, or nothing. Watches it, and stops watching the one
@@ -98,12 +79,12 @@ impl TerminalView {
                 return;
             }
             if let Some(old) = i.block.take() {
-                i.client.unwatch(old);
+                i.canvas.client.unwatch(old);
             }
             if let Some(new) = &block {
-                i.client.watch(new.clone());
+                i.canvas.client.watch(new.clone());
                 if focused {
-                    i.client.focus(new.clone(), true);
+                    i.canvas.client.focus(new.clone(), true);
                 }
             }
             i.block = block;
@@ -126,32 +107,6 @@ impl TerminalView {
         self.queue_draw();
     }
 
-    pub fn set_theme(&self, theme: Theme) {
-        self.with(|i| {
-            i.renderer.set_theme(theme);
-            i.render = true;
-        });
-        self.queue_draw();
-    }
-
-    /// Switches fonts (at a scale factor of 1; the widget's own is applied).
-    pub fn set_font(&self, font: FontConfig) {
-        let changed = self.with(|i| {
-            i.font = font;
-            let config = FontConfig {
-                scale: i.scale as f32,
-                ..i.font.clone()
-            };
-            let r = i.renderer.set_font(config).map_err(|e| e.to_string());
-            i.render = true;
-            i.note(r)
-        });
-        self.error_changed(changed);
-        self.update_grid();
-        self.queue_resize();
-        self.queue_draw();
-    }
-
     /// Copies the selected text to the clipboard. Without any, the
     /// clipboard keeps what it has.
     pub fn copy_clipboard(&self) {
@@ -163,7 +118,7 @@ impl TerminalView {
     fn selected_text(&self) -> Option<String> {
         self.with(|i| {
             let block = i.block.clone()?;
-            i.client.with(move |e| e.selection_text(&block))
+            i.canvas.client.with(move |e| e.selection_text(&block))
         })
         // GLib would cut the text at a NUL; a terminal's cells have none.
         .filter(|t| !t.contains('\0'))
@@ -184,7 +139,7 @@ impl TerminalView {
             if let Some(view) = view.upgrade() {
                 view.with(|i| {
                     if let Some(b) = &i.block {
-                        i.client.paste(b.clone(), text.to_string());
+                        i.canvas.client.paste(b.clone(), text.to_string());
                     }
                 });
                 view.typed();
@@ -199,63 +154,6 @@ impl TerminalView {
             .expect("a TerminalView is made with TerminalView::new"))
     }
 
-    /// The scale factor of the screen the widget is on: fractional where
-    /// the compositor scales so.
-    fn surface_scale(&self) -> f64 {
-        self.native()
-            .and_then(|n| n.surface())
-            .map(|s| s.scale())
-            .filter(|s| *s > 0.0)
-            .unwrap_or_else(|| f64::from(self.scale_factor().max(1)))
-    }
-
-    /// Follows a change of scale factor: glyphs are rasterized for it.
-    fn update_scale(&self) {
-        let scale = self.surface_scale();
-        let changed = self.with(|i| {
-            if (i.scale - scale).abs() < f64::EPSILON {
-                return None;
-            }
-            i.scale = scale;
-            let config = FontConfig {
-                scale: scale as f32,
-                ..i.font.clone()
-            };
-            let r = i.renderer.set_font(config).map_err(|e| e.to_string());
-            i.render = true;
-            Some(i.note(r))
-        });
-        if let Some(error_changed) = changed {
-            self.error_changed(error_changed);
-            self.update_grid();
-        }
-    }
-
-    /// Tells the server how many cells the pane has room for, when that
-    /// changed.
-    fn update_grid(&self) {
-        let (w, h) = (self.width(), self.height());
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        self.with(|i| {
-            let pad = 2.0 * (PADDING * i.scale).round();
-            let px = |logical: i32| ((f64::from(logical) * i.scale) - pad).max(1.0) as u32;
-            let size = i.renderer.grid_size(px(w), px(h));
-            let grid = CellSize {
-                cols: size.cols,
-                rows: size.rows,
-            };
-            if i.grid != Some(grid) {
-                i.grid = Some(grid);
-                // The person sized the window: this is the client the
-                // server fits windows to.
-                i.client.set_viewport(Some(grid), true);
-            }
-            i.render = true;
-        });
-    }
-
     /// Copies what a person sees out of the block's terminal.
     fn fetch(&self) {
         self.with(|i| {
@@ -267,7 +165,7 @@ impl TerminalView {
             };
             let mut screen = i.screen.take().unwrap_or_default();
             let (mut scroll, before) = (i.scroll, i.history);
-            let (screen, modes, history) = i.client.with(move |e| {
+            let (screen, modes, history) = i.canvas.client.with(move |e| {
                 let history = e
                     .pane(&block)
                     .and_then(|p| p.terminal)
@@ -290,17 +188,17 @@ impl TerminalView {
     }
 
     fn draw(&self, snapshot: &gtk::Snapshot) {
-        self.update_scale();
         if self.with(|i| i.fetch) {
             self.fetch();
         }
         let focused = self.has_focus();
         let (w, h) = (self.width(), self.height());
-        let mut error_changed = false;
         self.with(|i| {
-            if i.render || i.texture.is_none() {
+            let (scale, generation) = (i.canvas.scale(), i.canvas.generation());
+            if i.render || i.texture.is_none() || i.generation != generation {
                 i.render = false;
-                let pad = (PADDING * i.scale).round() as i32;
+                i.generation = generation;
+                let pad = padding(scale) as i32;
                 let empty = StyledScreen::default();
                 let screen = match (&i.screen, i.has_screen) {
                     (Some(s), true) => s,
@@ -309,49 +207,26 @@ impl TerminalView {
                 let view = View {
                     screen,
                     target_size: (
-                        (f64::from(w) * i.scale).ceil().max(1.0) as u32,
-                        (f64::from(h) * i.scale).ceil().max(1.0) as u32,
+                        (f64::from(w) * scale).ceil().max(1.0) as u32,
+                        (f64::from(h) * scale).ceil().max(1.0) as u32,
                     ),
                     origin: (pad, pad),
                     focused,
                     cursor_blink_on: i.blink_on,
                     selection: screen.selection,
                 };
-                let r = gpu::Target::draw(&mut i.target, &i.gpu, &mut i.renderer, &view)
-                    .map(|t| i.texture = Some(t));
-                error_changed = i.note(r);
+                if let Some(t) = i.canvas.draw(&mut i.target, &view) {
+                    i.texture = Some(t);
+                }
             }
             if let Some(t) = &i.texture {
                 let rect = graphene::Rect::new(
                     0.0,
                     0.0,
-                    (f64::from(t.width()) / i.scale) as f32,
-                    (f64::from(t.height()) / i.scale) as f32,
+                    (f64::from(t.width()) / scale) as f32,
+                    (f64::from(t.height()) / scale) as f32,
                 );
                 snapshot.append_texture(t, &rect);
-            }
-        });
-        self.error_changed(error_changed);
-    }
-
-    /// Calls `f` (on the main loop, not during drawing) whenever the
-    /// pane's drawing failure starts, changes or ends: see [`error`].
-    ///
-    /// [`error`]: Self::error
-    pub fn connect_error_changed(&self, f: impl Fn(&Self) + 'static) {
-        self.imp().on_error.replace(Some(Box::new(f)));
-    }
-
-    fn error_changed(&self, changed: bool) {
-        if !changed {
-            return;
-        }
-        let view = self.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(view) = view.upgrade()
-                && let Some(f) = view.imp().on_error.borrow().as_ref()
-            {
-                f(&view);
             }
         });
     }
@@ -391,7 +266,7 @@ impl TerminalView {
             }
             view.with(|i| {
                 if let Some(b) = &i.block {
-                    i.client.key(b.clone(), KeyEvent::text(text));
+                    i.canvas.client.key(b.clone(), KeyEvent::text(text));
                 }
             });
             view.typed();
@@ -498,20 +373,8 @@ impl TerminalView {
         if !pressed && !self.with(|i| i.pressed.remove(&keycode)) {
             return glib::Propagation::Stop;
         }
-        // The app's own shortcuts, as GNOME's terminals have them.
-        if pressed && mods.ctrl && mods.shift && !mods.alt && !mods.logo {
-            match keyval.to_lower() {
-                gdk::Key::v => {
-                    self.paste_clipboard();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::c => {
-                    self.copy_clipboard();
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
-            }
-        }
+        // Ctrl+Shift belongs to the app: its shortcuts are the window's
+        // actions, which got the key before this did.
         if pressed
             && mods.shift
             && !mods.ctrl
@@ -519,7 +382,10 @@ impl TerminalView {
             && !mods.logo
             && matches!(keyval, gdk::Key::Page_Up | gdk::Key::Page_Down)
         {
-            let rows = self.with(|i| i.grid.map_or(1, |g| usize::from(g.rows.max(2)) - 1));
+            let rows = self.with(|i| match &i.screen {
+                Some(s) => usize::from(s.size.rows.max(2)) - 1,
+                None => 1,
+            });
             self.scroll_back(if keyval == gdk::Key::Page_Up {
                 rows as isize
             } else {
@@ -571,7 +437,7 @@ impl TerminalView {
         }
         self.with(|i| {
             if let Some(b) = &i.block {
-                i.client.key(b.clone(), ev);
+                i.canvas.client.key(b.clone(), ev);
             }
         });
         if pressed && !keys::is_modifier(key) {
@@ -594,11 +460,16 @@ impl TerminalView {
                 i.pressed.clear();
             }
             if let Some(b) = &i.block {
-                i.client.focus(b.clone(), focused);
+                i.canvas.client.focus(b.clone(), focused);
             }
             i.blink_on = true;
             i.render = true;
         });
+        if focused
+            && let (Some(block), canvas) = self.with(|i| (i.block.clone(), Rc::clone(&i.canvas)))
+        {
+            canvas.emit(PaneEvent::Focused(block));
+        }
         let imp = self.imp();
         if let Some(source) = imp.blink.take() {
             source.remove();
@@ -640,17 +511,17 @@ impl TerminalView {
     ) -> Option<(BlockId, MouseEvent)> {
         self.with(|i| {
             let block = i.block.clone()?;
-            let m = i.renderer.metrics();
-            let pad = (PADDING * i.scale).round();
+            let scale = i.canvas.scale();
+            let pad = padding(scale);
             Some((
                 block,
                 MouseEvent {
                     action,
                     button,
                     mods: keys::mods(state, false),
-                    x: (x * i.scale - pad) as f32,
-                    y: (y * i.scale - pad) as f32,
-                    cell: (m.width.max(1), m.height.max(1)),
+                    x: (x * scale - pad) as f32,
+                    y: (y * scale - pad) as f32,
+                    cell: i.canvas.cell_px(),
                 },
             ))
         })
@@ -684,14 +555,18 @@ impl TerminalView {
                     // In a program that takes the mouse, Shift is how to
                     // select at all.
                     if shift && clicks == 1 && !i.modes.mouse {
-                        i.client.extend_or_select(block, at, block_of_cells);
+                        i.canvas.client.extend_or_select(block, at, block_of_cells);
                     } else {
-                        i.client.select(block, at, by, block_of_cells);
+                        i.canvas.client.select(block, at, by, block_of_cells);
                     }
                 });
             }
             MouseButton::Middle if self.settings().is_gtk_enable_primary_paste() => {
                 self.paste_from(&self.primary_clipboard());
+            }
+            MouseButton::Right => {
+                let canvas = self.with(|i| Rc::clone(&i.canvas));
+                canvas.emit(PaneEvent::Menu(self.clone(), x, y));
             }
             _ => {}
         }
@@ -739,7 +614,7 @@ impl TerminalView {
         y: f64,
     ) {
         if let Some((block, ev)) = self.mouse_event(action, button, state, x, y) {
-            self.with(|i| i.client.mouse(block, ev));
+            self.with(|i| i.canvas.client.mouse(block, ev));
         }
     }
 
@@ -747,10 +622,11 @@ impl TerminalView {
     /// selecting.
     fn view_point(&self, x: f64, y: f64) -> ViewPoint {
         self.with(|i| {
-            let m = i.renderer.metrics();
-            let cell = (f64::from(m.width.max(1)), f64::from(m.height.max(1)));
-            let pad = (PADDING * i.scale).round();
-            let at = (x * i.scale - pad, y * i.scale - pad);
+            let (w, h) = i.canvas.cell_px();
+            let cell = (f64::from(w), f64::from(h));
+            let scale = i.canvas.scale();
+            let pad = padding(scale);
+            let at = (x * scale - pad, y * scale - pad);
             ViewPoint {
                 scroll: i.scroll,
                 ..point_at(at, cell)
@@ -765,7 +641,7 @@ impl TerminalView {
         let to = self.view_point(x, y);
         self.with(|i| {
             if let Some(b) = &i.block {
-                i.client.extend_selection(b.clone(), to);
+                i.canvas.client.extend_selection(b.clone(), to);
             }
         });
         let imp = self.imp();
@@ -777,9 +653,8 @@ impl TerminalView {
             let Some(view) = view.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let ((_, y), selecting) = view.with(|i| (i.pointer, i.selecting));
-            let cell =
-                view.with(|i| f64::from(i.renderer.metrics().height.max(1)) / i.scale.max(0.1));
+            let ((_, y), selecting, (_, cell)) =
+                view.with(|i| (i.pointer, i.selecting, i.canvas.cell()));
             let past = past_edge(y, f64::from(view.height()));
             if !selecting || past == 0 {
                 view.imp().drag_scroll.take();
@@ -798,7 +673,7 @@ impl TerminalView {
         // Touchpads scroll in pixels, wheels in notches.
         let smooth = controller.unit() == gdk::ScrollUnit::Surface;
         let steps = self.with(|i| {
-            let cell = f64::from(i.renderer.metrics().height.max(1)) / i.scale;
+            let (_, cell) = i.canvas.cell();
             i.scroll_left += if smooth { dy / cell } else { dy };
             let steps = i.scroll_left.trunc();
             i.scroll_left -= steps;
@@ -822,7 +697,7 @@ impl TerminalView {
                 if let Some((block, ev)) =
                     self.mouse_event(MouseAction::Press, Some(button), state, x, y)
                 {
-                    self.with(|i| i.client.mouse(block, ev));
+                    self.with(|i| i.canvas.client.mouse(block, ev));
                 }
             }
             return;
@@ -839,22 +714,11 @@ impl TerminalView {
         });
         self.queue_draw();
     }
+}
 
-    fn natural_size(&self, orientation: gtk::Orientation) -> (i32, i32) {
-        self.with(|i| {
-            let m = i.renderer.metrics();
-            let pad = 2.0 * PADDING;
-            let (cells, cell) = match orientation {
-                gtk::Orientation::Horizontal => (NATURAL.0, m.width),
-                _ => (NATURAL.1, m.height),
-            };
-            let cell = f64::from(cell) / i.scale;
-            (
-                (cell + pad).ceil() as i32,
-                (cell * f64::from(cells) + pad).ceil() as i32,
-            )
-        })
-    }
+/// The space around the text, in device pixels.
+fn padding(scale: f64) -> f64 {
+    (f64::from(PADDING) * scale).round()
 }
 
 fn mouse_button(button: u32) -> Option<MouseButton> {
@@ -899,25 +763,9 @@ fn num_lock(event: &gdk::KeyEvent) -> bool {
     event.device().is_some_and(|d| d.is_num_locked())
 }
 
-impl Inner {
-    /// Keeps the outcome of drawing or of a font change: the error, or
-    /// none once one succeeds. Returns whether that changed.
-    fn note(&mut self, r: Result<(), String>) -> bool {
-        let error = r.err();
-        let changed = self.error != error;
-        self.error = error;
-        changed
-    }
-}
-
 /// A pane's state on the main thread.
 pub struct Inner {
-    client: Rc<Client>,
-    gpu: Rc<Gpu>,
-    renderer: Renderer,
-    /// The font, at a scale factor of 1.
-    font: FontConfig,
-    scale: f64,
+    canvas: Rc<Canvas>,
     target: Option<gpu::Target>,
     /// What a person sees. Lent to the client's thread while it is filled.
     screen: Option<StyledScreen>,
@@ -929,14 +777,14 @@ pub struct Inner {
     fetch: bool,
     /// `texture` is out of date.
     render: bool,
+    /// The canvas's when `texture` was drawn.
+    generation: u64,
     texture: Option<gdk::MemoryTexture>,
     /// Lines the view is scrolled back.
     scroll: usize,
     /// Lines of scrollback there were when `screen` was copied.
     history: usize,
     blink_on: bool,
-    /// The size last reported to the server.
-    grid: Option<CellSize>,
     /// Keys held down, to tell a repeat from a press.
     pressed: HashSet<u32>,
     /// The mouse button held down whose press the program got.
@@ -948,14 +796,10 @@ pub struct Inner {
     /// Where the pointer is over the widget, in logical pixels.
     pointer: (f64, f64),
     im: gtk::IMMulticontext,
-    /// The last drawing failure, for the app to show.
-    error: Option<String>,
 }
 
 mod imp {
     use super::*;
-
-    pub type ErrorHandler = Box<dyn Fn(&super::TerminalView)>;
 
     #[derive(Default)]
     pub struct TerminalView {
@@ -967,8 +811,6 @@ mod imp {
         pub in_filter: Cell<bool>,
         /// What the input method committed while it was.
         pub committed: RefCell<Option<String>>,
-        /// Told when the drawing failure changes.
-        pub on_error: RefCell<Option<ErrorHandler>>,
     }
 
     #[glib::object_subclass]
@@ -1005,39 +847,20 @@ mod imp {
             if let Some(inner) = self.inner.borrow_mut().as_mut()
                 && let Some(b) = inner.block.take()
             {
-                inner.client.unwatch(b);
+                inner.canvas.client.unwatch(b);
             }
         }
     }
 
     impl WidgetImpl for TerminalView {
-        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            let (min, natural) = self.obj().natural_size(orientation);
-            (min, natural, -1, -1)
-        }
-
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            let obj = self.obj();
-            obj.update_scale();
-            obj.update_grid();
+            self.obj().with(|i| i.render = true);
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             self.obj().draw(snapshot);
         }
-
-        fn realize(&self) {
-            self.parent_realize();
-            self.obj().update_scale();
-        }
-    }
-}
-
-impl TerminalView {
-    /// The last drawing failure, if any.
-    pub fn error(&self) -> Option<String> {
-        self.with(|i| i.error.clone())
     }
 }
 
