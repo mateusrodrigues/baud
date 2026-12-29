@@ -3,19 +3,27 @@
 //! lavapipe in CI). Without one the tests are skipped, unless
 //! `BAUD_REQUIRE_GPU` is set, as CI sets it on Linux.
 
+use std::sync::OnceLock;
+
 use baud_render::headless::{FORMAT, Headless, Image};
 use baud_render::{CellPoint, FontConfig, Renderer, Selection, Theme, View};
 use baud_vt::{Config, DefaultTerminal, Rgb, Size, StyledScreen, Terminal};
 
-fn gpu() -> Option<Headless> {
-    match Headless::new() {
+/// The one GPU device every test draws with. It is never destroyed: the
+/// Vulkan loader looks devices up in a list that destroying a device changes
+/// under a different lock, so a test that ended while another was making its
+/// device or a buffer crashed the process (seen with loader 1.4.341).
+fn gpu() -> Option<&'static Headless> {
+    static GPU: OnceLock<Option<Headless>> = OnceLock::new();
+    GPU.get_or_init(|| match Headless::new() {
         Ok(g) => Some(g),
         Err(e) if std::env::var_os("BAUD_REQUIRE_GPU").is_some() => panic!("{e}"),
         Err(e) => {
             eprintln!("skipped: {e}");
             None
         }
-    }
+    })
+    .as_ref()
 }
 
 fn fonts() -> FontConfig {
@@ -151,7 +159,7 @@ fn blank_screen_is_the_background_with_a_block_cursor() {
     let Some(gpu) = gpu() else { return };
     let t = Theme::baud_night();
     let s = screen(4, 2, b"");
-    let f = render(&gpu, &s, Options::default());
+    let f = render(gpu, &s, Options::default());
     assert!(f.cell_is(0, 0, t.cursor), "the cursor is a solid block");
     for (c, r) in [(1, 0), (3, 0), (0, 1), (3, 1)] {
         assert!(f.cell_is(c, r, t.background), "cell {c},{r}");
@@ -168,7 +176,7 @@ fn text_is_drawn_in_its_colors() {
         2,
         b"\x1b[31mM\x1b[0m \x1b[32;44mM\x1b[0m\x1b[7mM\x1b[0m\x1b[2;6H",
     );
-    let f = render(&gpu, &s, Options::default());
+    let f = render(gpu, &s, Options::default());
     assert!(f.count(0, 0, t.ansi[1]) > 5, "red text");
     assert!(f.cell_middle_is(1, 0, t.background), "a blank cell");
     assert!(f.count(2, 0, t.ansi[2]) > 5, "green text");
@@ -187,7 +195,7 @@ fn text_is_drawn_in_its_colors() {
 fn faint_text_is_lighter() {
     let Some(gpu) = gpu() else { return };
     let s = screen(4, 1, b"M\x1b[2mM\x1b[0m\x1b[1;4H");
-    let f = render(&gpu, &s, Options::default());
+    let f = render(gpu, &s, Options::default());
     let brightest = |col| {
         f.cell_pixels(col, 0)
             .iter()
@@ -207,7 +215,7 @@ fn underline_and_strikethrough_cross_the_cell() {
         1,
         b"\x1b[4;31m \x1b[0m\x1b[9;32m \x1b[0m\x1b[4:3;34m \x1b[0m\x1b[1;4H",
     );
-    let f = render(&gpu, &s, Options::default());
+    let f = render(gpu, &s, Options::default());
     let (cw, _) = f.cell;
     // A space: only the line is drawn, a full row of it.
     assert!(f.count(0, 0, t.ansi[1]) >= cw as usize);
@@ -222,7 +230,7 @@ fn selection_and_unfocused_cursor() {
     let t = Theme::baud_night();
     let s = screen(5, 2, b"ab");
     let f = render(
-        &gpu,
+        gpu,
         &s,
         Options {
             focused: false,
@@ -251,7 +259,7 @@ fn selection_and_unfocused_cursor() {
 fn bar_cursor_and_hidden_cursor() {
     let Some(gpu) = gpu() else { return };
     let t = Theme::baud_night();
-    let f = render(&gpu, &screen(3, 1, b"\x1b[6 q"), Options::default());
+    let f = render(gpu, &screen(3, 1, b"\x1b[6 q"), Options::default());
     let px = f.cell_pixels(0, 0);
     let (cw, ch) = f.cell;
     assert!(close(px[(ch / 2 * cw) as usize], t.cursor, 2), "left edge");
@@ -259,7 +267,7 @@ fn bar_cursor_and_hidden_cursor() {
         close(px[(ch / 2 * cw + cw - 1) as usize], t.background, 2),
         "right edge"
     );
-    let f = render(&gpu, &screen(3, 1, b"\x1b[?25l"), Options::default());
+    let f = render(gpu, &screen(3, 1, b"\x1b[?25l"), Options::default());
     assert!(f.cell_is(0, 0, t.background));
 }
 
@@ -269,7 +277,7 @@ fn origin_offsets_the_grid_and_the_rest_is_background() {
     let t = Theme::baud_night();
     let s = screen(2, 1, b"");
     let f = render(
-        &gpu,
+        gpu,
         &s,
         Options {
             origin: (7, 5),
@@ -297,7 +305,7 @@ fn srgb_targets_get_the_same_colors() {
     let t = Theme::baud_day();
     let s = screen(3, 1, b"\x1b[41m \x1b[0m");
     let f = render(
-        &gpu,
+        gpu,
         &s,
         Options {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -316,7 +324,7 @@ fn reverse_video_swaps_the_defaults() {
     let t = Theme::baud_night();
     let mut s = screen(2, 1, b"\x1b[?25l");
     s.reverse_video = true;
-    let f = render(&gpu, &s, Options::default());
+    let f = render(gpu, &s, Options::default());
     assert!(f.cell_is(0, 0, t.foreground));
 }
 
@@ -344,7 +352,7 @@ fn a_full_atlas_grows_and_the_frame_still_draws() {
     }
     let s = screen(24, 5, &out);
     assert_eq!(r.atlas_sizes().0, 1024);
-    let f = render_with(&gpu, &mut r, &s, &Options::default());
+    let f = render_with(gpu, &mut r, &s, &Options::default());
     assert!(r.atlas_sizes().0 > 1024, "{:?}", r.atlas_sizes());
     // Every printed cell has ink.
     for (i, _) in text.chars().enumerate() {
