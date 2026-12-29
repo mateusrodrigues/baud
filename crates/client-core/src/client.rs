@@ -130,10 +130,14 @@ impl Client {
         self.input(block, Input::Paste(text.into()));
     }
 
-    /// [`Engine::input`], or [`Event::InputRefused`].
+    /// [`Engine::input`], or [`Event::InputRefused`]: not for a key let go
+    /// or a modifier by itself, which the person didn't mean to type.
     pub fn input(&self, block: BlockId, input: Input) {
         self.post(move |e| {
-            if let Err(why) = e.input(&block, input) {
+            let typing = input.is_typing();
+            if let Err(why) = e.input(&block, input)
+                && typing
+            {
                 e.report_refused(block, why);
             }
         });

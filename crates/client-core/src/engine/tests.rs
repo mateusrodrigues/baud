@@ -553,6 +553,32 @@ fn offline_refuses_input_and_drops_what_was_held() {
 }
 
 #[test]
+fn only_what_was_typed_counts_as_lost() {
+    let release = |k| {
+        Input::Key(KeyEvent {
+            action: KeyAction::Release,
+            ..KeyEvent::press(k, Mods::NONE)
+        })
+    };
+    let shift = || Input::Key(KeyEvent::press(Key::ShiftLeft, Mods::NONE));
+    // The person let go of Enter after the connection broke, and types "X".
+    for (typed, count) in [(vec![], None), (vec![key('X')], Some(1))] {
+        let mut r = Rig::live("");
+        r.engine.disconnected("gone".into());
+        let held = [release(Key::Enter), shift()].into_iter().chain(typed);
+        for input in held.chain([release(Key::X), release(Key::ShiftLeft)]) {
+            r.engine.input(&b(1), input).unwrap();
+        }
+        r.wait(30_000);
+        let lost = r.engine.take_events().into_iter().find_map(|e| match e {
+            Event::InputDiscarded { count, .. } => Some(count),
+            _ => None,
+        });
+        assert_eq!(lost, count);
+    }
+}
+
+#[test]
 fn held_input_has_a_limit() {
     let mut r = Rig::live("");
     r.engine.disconnected("gone".into());

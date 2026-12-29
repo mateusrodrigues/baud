@@ -13,6 +13,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 
 use crate::canvas::{Canvas, PaneEvent};
+use crate::connection::Chip;
 use crate::layout::{self, Axis, Divider, PADDING};
 use crate::terminal::TerminalView;
 
@@ -37,6 +38,8 @@ pub struct Pane {
     holder: gtk::Overlay,
     /// Says why there is no program to see.
     notice: gtk::Label,
+    /// Says how the connection is, when it isn't fine.
+    chip: Chip,
 }
 
 /// A divider on screen.
@@ -155,6 +158,25 @@ impl PaneGrid {
         {
             p.notice.set_text(text.as_deref().unwrap_or_default());
             p.notice.set_visible(text.is_some());
+            p.chip.set_pane(state);
+        }
+    }
+
+    /// Follows the connection the canvas has.
+    pub fn connection_changed(&self) {
+        for p in self.imp().panes.borrow().iter() {
+            p.chip.update();
+        }
+    }
+
+    /// Something typed into a block went nowhere: there is no connection.
+    pub fn refuse(&self, block: &BlockId) {
+        let panes = self.imp().panes.borrow();
+        if let Some(p) = panes
+            .iter()
+            .find(|p| p.view.block().as_ref() == Some(block))
+        {
+            p.chip.refuse();
         }
     }
 
@@ -195,6 +217,7 @@ impl PaneGrid {
             let (left, width) = x.span(block.area.col, block.area.cols);
             let (top, height) = y.span(block.area.row, block.area.rows);
             place(&pane.holder, left, top, width, height);
+            pane.chip.fit(width);
         }
         for h in imp.handles.borrow_mut().iter_mut() {
             let (at, along) = (h.divider.at, h.divider.along);
@@ -266,15 +289,21 @@ impl PaneGrid {
 
 impl Pane {
     fn new(canvas: Rc<Canvas>, block: &BlockId) -> Self {
-        let view = TerminalView::new(canvas);
+        let view = TerminalView::new(Rc::clone(&canvas));
         view.set_block(Some(block.clone()));
         let notice = notice();
-        let holder = gtk::Overlay::builder().child(&view).build();
+        let holder = gtk::Overlay::builder()
+            .child(&view)
+            .overflow(gtk::Overflow::Hidden)
+            .build();
         holder.add_overlay(&notice);
+        let chip = Chip::new(canvas, &view);
+        holder.add_overlay(chip.widget());
         Self {
             view,
             holder,
             notice,
+            chip,
         }
     }
 }

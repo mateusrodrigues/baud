@@ -8,3 +8,14 @@ tabbar tab spinner {
 tabbar tab indicator {
   background: #f0a43a;
 }
+.connection {
+  border-color: #2c3033;
+  background: #1e2123;
+  color: #eceeef;
+}
+.connection.refused {
+  border-color: #eceeef;
+}
+.connection .reason {
+  color: #9aa3a8;
+}
