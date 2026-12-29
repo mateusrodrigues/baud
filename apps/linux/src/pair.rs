@@ -519,7 +519,8 @@ fn spinner() -> gtk::Spinner {
 fn status(icon: &str, title: &str, about: &str) -> adw::StatusPage {
     adw::StatusPage::builder()
         .icon_name(icon)
-        .title(glib::markup_escape_text(title))
+        // Only the description is markup.
+        .title(title)
         .description(glib::markup_escape_text(about))
         .css_classes(["compact"])
         .build()
