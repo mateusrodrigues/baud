@@ -549,7 +549,8 @@ With --json, a result is one line of JSON on stdout, shaped as
                     let r = client.call::<ResizeBlock>(&ResizeBlockParams {
                         block,
                         direction: direction.into(),
-                        delta,
+                        delta: Some(delta),
+                        to: None,
                     })?;
                     Ok(out.typed(&r, |r| format!("ratio {}\n", r.ratio)))
                 }

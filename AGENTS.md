@@ -189,13 +189,16 @@ Outside the crates:
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
   `apps/linux` (`baud-gtk`) is the GTK4 and libadwaita app, a workspace
   member that builds to a stub off Linux: one window on a session of the
-  local server, showing its focused pane (`terminal`: the widget, drawn
-  offscreen with `baud-render` and handed to GTK as a texture (`gpu`),
-  with keys from scan codes (`keys`), the input method, and selecting,
-  copying and pasting), the connection shown in place (`app`), and the
-  desktop's monospace font and dark style (`desktop`). Building it needs
-  the GTK 4 (4.14 or later) and libadwaita (1.5 or later) development
-  files. See its README.
+  local server, with a tab for each of its windows (`app`), which shows
+  the window's panes where the server has them and the dividers to drag
+  (`panes`, over the pixel geometry in `layout`), a pane being the
+  terminal widget (`terminal`: keys from scan codes (`keys`), the input
+  method, the mouse, and selecting, copying and pasting), drawn offscreen
+  with one `baud-render` renderer per window (`canvas`) and handed to GTK
+  as a texture (`gpu`), the actions with their shortcuts and menus
+  (`menus`), and the desktop's monospace font and dark style (`desktop`).
+  Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
+  later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors, and
   `scopes.md`, the table of every method against every scope, generated

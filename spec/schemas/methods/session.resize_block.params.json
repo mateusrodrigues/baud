@@ -8,20 +8,32 @@
       "type": "string"
     },
     "delta": {
-      "description": "How far, as a fraction of the enclosing split's extent: 0.1 grows the\nblock by a tenth of it, a negative value shrinks it. The divider stops\nwhere a block would get smaller than the minimum.",
-      "type": "number",
+      "description": "How far, as a fraction of the enclosing split's extent: 0.1 grows the\nblock by a tenth of it, a negative value shrinks it. The divider stops\nwhere a block would get smaller than the minimum. Give this or `to`.",
+      "type": [
+        "number",
+        "null"
+      ],
       "format": "double"
     },
     "direction": {
       "description": "The side whose divider moves.",
       "$ref": "#/$defs/Direction"
+    },
+    "to": {
+      "description": "Where to move the divider: the window's column (or row, for `up` and\n`down`) that the block on its right (or below) then starts at, as a\nclient does when it is dragged. It stops where `delta` would. Give\nthis or `delta`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
     }
   },
   "additionalProperties": false,
   "required": [
     "block",
-    "direction",
-    "delta"
+    "direction"
   ],
   "$defs": {
     "Direction": {

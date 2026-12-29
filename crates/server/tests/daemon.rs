@@ -610,6 +610,21 @@ fn windows_splits_resizes_and_closes() {
         .map(|b| b.area.cols)
         .collect();
     assert_eq!(cols, [20, 60]);
+    // To a column, as a dragged divider goes.
+    c.ok(
+        "session.resize_block",
+        json!({"block": s.block, "direction": "right", "to": 33}),
+    );
+    assert_eq!(c.list().sessions[0].windows[0].blocks[1].area.col, 33);
+    for params in [
+        json!({"block": "side", "direction": "left"}),
+        json!({"block": "side", "direction": "left", "delta": 0.1, "to": 3}),
+    ] {
+        assert_eq!(
+            c.err("session.resize_block", params),
+            code(ErrorCode::InvalidParams)
+        );
+    }
 
     // Closing the window's other block leaves the split block alone in it;
     // closing that closes the window but not the session.

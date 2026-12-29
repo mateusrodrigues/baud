@@ -1,27 +1,48 @@
 //! The application and its window: a header bar, the connection shown in
-//! place, and the focused pane of the attached session's active window.
+//! place, and a tab for each window of the attached session, with its panes.
+//!
+//! Which tab is active and which pane has focus are the server's, shared by
+//! every client of the session. Going somewhere shows it at once and tells
+//! the server; going there from elsewhere shows it here.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
-use baud_client_core::SessionId;
 use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
-use baud_client_core::engine::{CallError, EngineConfig, Event, PaneState, Refused};
+use baud_client_core::engine::{CallError, EngineConfig, Event, Refused};
 use baud_client_core::link::local::LocalDialer;
-use baud_client_core::session::{Block, Session};
+use baud_client_core::session::{Block, Session, Window};
+use baud_client_core::status::sanitize;
+use baud_client_core::{BlockId, SessionId, WindowId};
+use baud_proto::ErrorCode;
 use baud_proto::local;
 use baud_proto::methods::client::{Selection, SetClipboardParams};
-use baud_proto::methods::session::{SessionCreate, SessionCreateParams, SessionList};
-use baud_proto::methods::{NoParams, Software};
+use baud_proto::methods::session::{
+    CellSize, CloseBlock, CloseBlockParams, FocusBlock, FocusBlockParams, NewSplit, NewSplitParams,
+    NewWindow, NewWindowParams, ResizeBlock, ResizeBlockParams, SelectWindow, SelectWindowParams,
+    SessionCreate, SessionCreateParams, SessionList,
+};
+use baud_proto::methods::{Method, NoParams, Software};
 use gtk::{gdk, gio, glib};
 
-use crate::desktop;
+use crate::canvas::{Canvas, PaneEvent};
 use crate::gpu::Gpu;
+use crate::menus::{self, Action};
+use crate::panes::{self, Area, PaneGrid};
 use crate::terminal::TerminalView;
+use crate::{desktop, layout};
+
+/// The longest title shown, in characters.
+const MAX_TITLE: usize = 200;
+
+/// How long the room for the panes must stay the same, while something
+/// slides in or out, before the server hears of it.
+const SETTLE: Duration = Duration::from_millis(120);
 
 /// The application ID. Provisional: the reverse-DNS prefix waits on the
 /// project's domain (#172).
@@ -81,6 +102,7 @@ pub fn run(options: Options) -> glib::ExitCode {
         // Each launch is its own window on its own connection, for now.
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    app.connect_startup(menus::set_shortcuts);
     app.connect_activate(move |app| AppWindow::open(app, &options));
     // The command line was read already.
     app.run_with_args::<&str>(&[])
@@ -91,27 +113,49 @@ enum Msg {
     Core(Event),
     Listed(Result<Vec<String>, CallError>),
     Created(Result<String, CallError>),
+    /// Answers to going to a tab, going to a pane and moving a divider.
+    Selected(WindowId, Result<(), CallError>),
+    Focused(BlockId, Result<(), CallError>),
+    Resized(Result<(), CallError>),
+    /// Something else the person asked for failed.
+    Failed(CallError),
 }
 
-/// The block a window shows for the attached session: the focused block of
-/// its active window.
-pub fn focused_block<'a>(sessions: &'a [Session], attached: &SessionId) -> Option<&'a Block> {
-    let session = sessions.iter().find(|s| &s.id == attached)?;
-    let window = session
-        .windows
-        .iter()
-        .find(|w| w.id == session.active_window)?;
-    window.blocks.iter().find(|b| b.id == window.focused)
-}
-
-/// The window's title: the program's title, else the block's or the
+/// The app window's title: the program's title, else the block's or the
 /// session's label.
 pub fn title(session: Option<&Session>, block: Option<&Block>) -> String {
-    block
-        .and_then(|b| b.title.clone().or_else(|| b.label.clone()))
-        .or_else(|| session.and_then(|s| s.label.clone()))
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "Baud".to_owned())
+    shown_name(
+        [
+            block.and_then(|b| b.title.as_deref()),
+            block.and_then(|b| b.label.as_deref()),
+            session.and_then(|s| s.label.as_deref()),
+        ],
+        "Baud",
+    )
+}
+
+/// A tab's title: the label a person gave it, else what its focused pane
+/// is called.
+pub fn window_title(window: &Window) -> String {
+    let block = window.blocks.iter().find(|b| b.id == window.focused);
+    shown_name(
+        [
+            window.label.as_deref(),
+            block.and_then(|b| b.title.as_deref()),
+            block.and_then(|b| b.label.as_deref()),
+        ],
+        "Terminal",
+    )
+}
+
+/// The first of these names that says something, safe to show: a program
+/// can put anything in its title.
+fn shown_name(names: [Option<&str>; 3], otherwise: &str) -> String {
+    names
+        .into_iter()
+        .flatten()
+        .find(|t| !t.trim().is_empty())
+        .map_or_else(|| otherwise.to_owned(), |t| sanitize(t, MAX_TITLE))
 }
 
 /// What the person should know about the connection: a line under the
@@ -125,6 +169,19 @@ pub fn connection_text(state: &ConnectionState) -> (&'static str, Option<String>
             Some("Reconnecting to the server on this computer. What you type is sent once it's back.".to_owned()),
         ),
         ConnectionState::Offline { reason, .. } => ("Offline", Some(format!("Offline: {reason}"))),
+    }
+}
+
+/// Why something the person did had no effect.
+fn call_error_text(e: &CallError) -> String {
+    match e {
+        CallError::Disconnected => "There is no connection to the server".to_owned(),
+        CallError::Server(e) => match e.code {
+            ErrorCode::NoSpace => "There is no room to split this pane".to_owned(),
+            ErrorCode::PermissionDenied => "This device may not do that".to_owned(),
+            _ => e.message.clone(),
+        },
+        CallError::BadAnswer(_) => e.to_string(),
     }
 }
 
@@ -143,10 +200,17 @@ struct AppWindow {
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
     notice: gtk::Label,
-    view: TerminalView,
+    tabs: adw::TabView,
+    area: Area,
+    canvas: Rc<Canvas>,
     client: Rc<Client>,
     tx: async_channel::Sender<Msg>,
     state: RefCell<State>,
+    /// The tabs are being made to match the session: what they say
+    /// meanwhile isn't the person's doing.
+    updating: Cell<bool>,
+    /// Reports the viewport once it stops changing.
+    settling: RefCell<Option<glib::SourceId>>,
     /// The toast on screen, so a burst of refused keys shows one.
     toast: Rc<RefCell<Option<adw::Toast>>>,
     /// Kept so its change signal keeps coming.
@@ -162,9 +226,129 @@ struct State {
     /// A list or create to pick a session is under way.
     choosing: bool,
     connection: Option<ConnectionState>,
-    /// The shown block's state, from its last event.
-    pane: Option<PaneState>,
     attach_error: Option<String>,
+    /// The session's windows, in tab order.
+    pages: Vec<Page>,
+    /// The tab and the pane the person went to, until the server says so.
+    to_window: Wish<WindowId>,
+    to_block: Wish<BlockId>,
+    /// A divider being dragged.
+    drag: Drag,
+    /// The viewport last reported, and the size the app's window had then.
+    viewport: Option<CellSize>,
+    window_size: (i32, i32),
+}
+
+/// A tab.
+#[derive(Clone)]
+struct Page {
+    window: WindowId,
+    tab: adw::TabPage,
+    grid: PaneGrid,
+}
+
+/// The place of a divider being dragged: one call at a time, then one for
+/// where the pointer has got to since.
+#[derive(Debug, Default)]
+struct Drag {
+    asking: bool,
+    next: Option<ResizeBlockParams>,
+}
+
+impl State {
+    fn session(&self) -> Option<&Session> {
+        let id = self.attached.as_ref()?;
+        self.sessions.iter().find(|s| &s.id == id)
+    }
+
+    /// The window on screen: the session's active one, or the one the
+    /// person just went to.
+    fn window(&self) -> Option<&Window> {
+        let session = self.session()?;
+        let id = self.to_window.get().unwrap_or(&session.active_window);
+        session.windows.iter().find(|w| &w.id == id)
+    }
+
+    /// The block to type into in the window on screen.
+    fn block(&self) -> Option<&Block> {
+        let window = self.window()?;
+        let id = self.to_block.get().unwrap_or(&window.focused);
+        window
+            .blocks
+            .iter()
+            .find(|b| &b.id == id)
+            .or_else(|| window.blocks.iter().find(|b| b.id == window.focused))
+    }
+
+    /// Lets go of wishes the server has answered.
+    fn settle(&mut self) {
+        let (active, focused) = match self.session() {
+            None => (None, None),
+            Some(s) => {
+                let active = s.active_window.clone();
+                let focused = self
+                    .to_block
+                    .get()
+                    .and_then(|b| {
+                        s.windows
+                            .iter()
+                            .find(|w| w.blocks.iter().any(|x| &x.id == b))
+                    })
+                    .map(|w| w.focused.clone());
+                let exists = |id: &WindowId| s.windows.iter().any(|w| &w.id == id);
+                let gone = self.to_window.get().is_some_and(|w| !exists(w));
+                (if gone { None } else { Some(active) }, focused)
+            }
+        };
+        self.to_window.settle(active.as_ref());
+        self.to_block.settle(focused.as_ref());
+    }
+}
+
+/// A place the person went to that the server hasn't confirmed: shown at
+/// once, and dropped when the server gets there or refuses.
+#[derive(Debug)]
+struct Wish<T> {
+    to: Option<T>,
+    answered: bool,
+}
+
+impl<T> Default for Wish<T> {
+    fn default() -> Self {
+        Self {
+            to: None,
+            answered: false,
+        }
+    }
+}
+
+impl<T: PartialEq> Wish<T> {
+    fn get(&self) -> Option<&T> {
+        self.to.as_ref()
+    }
+
+    fn make(&mut self, to: T) {
+        self.to = Some(to);
+        self.answered = false;
+    }
+
+    /// The server did as asked, or refused. The event that says where it is
+    /// now may still be on its way.
+    fn answer(&mut self, to: &T, ok: bool) {
+        if self.to.as_ref() == Some(to) {
+            self.answered = true;
+            if !ok {
+                self.to = None;
+            }
+        }
+    }
+
+    /// The server is at `now`; `None` if there is no such place any more.
+    fn settle(&mut self, now: Option<&T>) {
+        if self.answered || now.is_none() || self.to.as_ref() == now {
+            self.to = None;
+        }
+    }
 }
 
 impl AppWindow {
@@ -219,32 +403,55 @@ impl AppWindow {
                 let _ = events.send_blocking(Msg::Core(e));
             },
         ));
-
-        let view = TerminalView::new(
+        let canvas = Canvas::new(
             Rc::clone(&client),
             gpu,
             desktop::font(interface.as_ref()),
             desktop::theme(style.is_dark()),
         )
         .map_err(|e| e.to_string())?;
+        let canvas = Rc::new(canvas);
 
         let title = adw::WindowTitle::new("Baud", "Connecting…");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
+        let button = |icon: &str, tip: &str, action: &str| {
+            gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tip)
+                .action_name(action)
+                // The keyboard stays with the pane.
+                .focus_on_click(false)
+                .build()
+        };
+        header.pack_start(&button("tab-new-symbolic", "New Tab", "win.new-tab"));
+        let main_menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .menu_model(&menus::main_menu())
+            .primary(true)
+            .focus_on_click(false)
+            .build();
+        header.pack_end(&main_menu);
+        header.pack_end(&button(
+            "view-dual-symbolic",
+            "Split Pane",
+            "win.split-right",
+        ));
         let banner = adw::Banner::builder()
             .use_markup(false)
             .button_label("Retry Now")
             .build();
-        let notice = gtk::Label::builder()
-            .wrap(true)
-            .justify(gtk::Justification::Center)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
-            .margin_start(24)
-            .margin_end(24)
-            .visible(false)
-            .css_classes(["title-4", "dim-label"])
-            .build();
-        let overlay = gtk::Overlay::builder().child(&view).build();
+
+        let tabs = adw::TabView::new();
+        // Its own shortcuts are Ctrl and Alt ones, which belong to programs.
+        tabs.set_shortcuts(adw::TabViewShortcuts::NONE);
+        // Nor the focus: the keyboard stays with the pane, and every tab is
+        // reached with the window's shortcuts.
+        let bar = adw::TabBar::builder().view(&tabs).can_focus(false).build();
+        bar.add_controller(no_tab_dragging());
+        let area = Area::new(Rc::clone(&canvas), &tabs);
+        let notice = panes::notice();
+        let overlay = gtk::Overlay::builder().child(&area).build();
         overlay.add_overlay(&notice);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&overlay));
@@ -253,8 +460,10 @@ impl AppWindow {
             .top_bar_style(adw::ToolbarStyle::Raised)
             .build();
         toolbar.add_top_bar(&header);
+        toolbar.add_top_bar(&bar);
         toolbar.add_top_bar(&banner);
         window.set_content(Some(&toolbar));
+        window.set_help_overlay(menus::shortcuts_window().as_ref());
 
         let win = Rc::new(AppWindow {
             window: window.clone(),
@@ -262,13 +471,17 @@ impl AppWindow {
             banner,
             toasts,
             notice,
-            view: view.clone(),
+            tabs,
+            area,
+            canvas: Rc::clone(&canvas),
             client: Rc::clone(&client),
             tx,
             state: RefCell::new(State {
                 wanted: options.session.clone(),
                 ..State::default()
             }),
+            updating: Cell::new(false),
+            settling: RefCell::default(),
             toast: Rc::default(),
             _interface: interface.clone(),
         });
@@ -280,37 +493,51 @@ impl AppWindow {
         let c = Rc::clone(&client);
         win.banner.connect_button_clicked(move |_| c.retry_now());
         let w = Rc::downgrade(&win);
-        view.connect_error_changed(move |_| {
+        canvas.connect(move |e| {
             if let Some(win) = w.upgrade() {
-                win.update_notice();
+                win.pane_event(e);
             }
         });
+        win.connect_tabs();
+        win.add_actions();
+        if let Some(menu) = main_menu.popover() {
+            let w = Rc::downgrade(&win);
+            menu.connect_closed(move |_| {
+                let w = w.clone();
+                // GTK gives the button the focus as the menu closes.
+                glib::idle_add_local_once(move || {
+                    if let Some(win) = w.upgrade() {
+                        win.focus_pane();
+                    }
+                });
+            });
+        }
 
-        // Handlers on the app-wide style and GTK settings hold the view
-        // weakly, and go when the window does.
+        // Handlers on the app-wide style and GTK settings hold the window
+        // weakly, and go when it does.
         let mut globals: Vec<(glib::Object, glib::SignalHandlerId)> = Vec::new();
-        let v = view.downgrade();
+        let w = Rc::downgrade(&win);
         let id = style.connect_dark_notify(move |s| {
-            if let Some(v) = v.upgrade() {
-                v.set_theme(desktop::theme(s.is_dark()));
+            if let Some(win) = w.upgrade() {
+                win.canvas.set_theme(desktop::theme(s.is_dark()));
+                win.refresh();
             }
         });
         globals.push((style.upcast(), id));
         if let Some(settings) = &interface {
-            let v = view.downgrade();
+            let w = Rc::downgrade(&win);
             desktop::on_font_changed(settings, move |s| {
-                if let Some(v) = v.upgrade() {
-                    v.set_font(desktop::font(Some(s)));
+                if let Some(win) = w.upgrade() {
+                    win.set_font(Some(s));
                 }
             });
         }
         if let Some(gtk_settings) = gtk::Settings::default() {
-            let v = view.downgrade();
+            let w = Rc::downgrade(&win);
             let s = interface.as_ref().map(|i| i.downgrade());
             let id = gtk_settings.connect_gtk_xft_dpi_notify(move |_| {
-                if let Some(v) = v.upgrade() {
-                    let s = s.as_ref().and_then(|s| s.upgrade());
-                    v.set_font(desktop::font(s.as_ref()));
+                if let Some(win) = w.upgrade() {
+                    win.set_font(s.as_ref().and_then(|s| s.upgrade()).as_ref());
                 }
             });
             globals.push((gtk_settings.upcast(), id));
@@ -334,8 +561,22 @@ impl AppWindow {
             }
             glib::Propagation::Proceed
         });
-        view.grab_focus();
         Ok(())
+    }
+
+    fn set_font(&self, settings: Option<&gio::Settings>) {
+        self.canvas.set_font(desktop::font(settings));
+        self.report_viewport();
+        self.refresh();
+    }
+
+    /// Draws every pane again.
+    fn refresh(&self) {
+        self.area.queue_resize();
+        self.area.queue_draw();
+        for p in &self.state.borrow().pages {
+            p.grid.refresh();
+        }
     }
 
     fn handle(&self, msg: Msg) {
@@ -359,6 +600,40 @@ impl AppWindow {
                     self.show_attach_error(format!("Can't open a session: {e}"));
                 }
             }
+            Msg::Selected(window, r) => {
+                self.state.borrow_mut().to_window.answer(&window, r.is_ok());
+                self.refused(r);
+            }
+            Msg::Focused(block, r) => {
+                self.state.borrow_mut().to_block.answer(&block, r.is_ok());
+                self.refused(r);
+            }
+            Msg::Resized(r) => {
+                let next = {
+                    let mut s = self.state.borrow_mut();
+                    s.drag.asking = false;
+                    if r.is_err() {
+                        s.drag.next = None;
+                    }
+                    s.drag.next.take()
+                };
+                if let Err(e) = r {
+                    self.toast(&call_error_text(&e));
+                }
+                if let Some(p) = next {
+                    self.move_divider(p);
+                }
+            }
+            Msg::Failed(e) => self.toast(&call_error_text(&e)),
+        }
+    }
+
+    /// After a call that moved the view failed: back to where the server
+    /// is.
+    fn refused(&self, r: Result<(), CallError>) {
+        if let Err(e) = r {
+            self.toast(&call_error_text(&e));
+            self.update_session(true);
         }
     }
 
@@ -373,8 +648,12 @@ impl AppWindow {
                 }
             }
             Event::Sessions(sessions) => {
-                self.state.borrow_mut().sessions = sessions;
-                self.update_block();
+                {
+                    let mut s = self.state.borrow_mut();
+                    s.sessions = sessions;
+                    s.settle();
+                }
+                self.update_session(false);
             }
             Event::Attached(Some(id)) => {
                 {
@@ -382,7 +661,7 @@ impl AppWindow {
                     s.attached = Some(id);
                     s.attach_error = None;
                 }
-                self.update_block();
+                self.update_session(true);
             }
             Event::Attached(None) => {
                 // The session closed: its last program exited, as when a
@@ -398,14 +677,13 @@ impl AppWindow {
                 self.show_attach_error(format!("Can't open {what}: {}", e.message));
             }
             Event::Pane { block, state } => {
-                if self.view.block().as_ref() == Some(&block) {
-                    self.state.borrow_mut().pane = Some(state);
-                    self.update_notice();
+                for p in &self.state.borrow().pages {
+                    p.grid.set_state(&block, &state);
                 }
             }
             Event::PaneChanged(block) => {
-                if self.view.block().as_ref() == Some(&block) {
-                    self.view.changed();
+                if let Some(view) = self.view(&block) {
+                    view.changed();
                 }
             }
             Event::SetClipboard(p) => self.set_clipboard(&p),
@@ -416,7 +694,7 @@ impl AppWindow {
             )),
             Event::ServerError(e) => self.toast(&e.message),
             // Program status (badges, notifications) and host keys come
-            // with the tabs and remote servers.
+            // with later work.
             Event::Status(_) | Event::Exited { .. } | Event::HostKeyRotated(_) => {}
         }
     }
@@ -445,28 +723,414 @@ impl AppWindow {
             });
     }
 
-    /// Shows the block the attached session has in focus.
-    fn update_block(&self) {
-        let (block, title) = {
+    // ---- Tabs and panes ----
+
+    /// Makes the tabs and the panes what the session has. `take_focus` puts
+    /// the keyboard in the focused pane wherever it is now; otherwise only
+    /// if it is in a pane already, or nowhere.
+    fn update_session(&self, take_focus: bool) {
+        let (session, shown) = {
             let s = self.state.borrow();
-            let session = s
-                .attached
-                .as_ref()
-                .and_then(|id| s.sessions.iter().find(|x| &x.id == id));
-            let block = s
-                .attached
-                .as_ref()
-                .and_then(|id| focused_block(&s.sessions, id));
-            (block.map(|b| b.id.clone()), title(session, block))
+            let Some(session) = s.session() else { return };
+            (session.clone(), s.window().map(|w| w.id.clone()))
         };
-        if block != self.view.block() {
-            self.state.borrow_mut().pane = None;
-            self.view.set_block(block.clone());
+        let focus = GtkWindowExt::focus(&self.window);
+        let take_focus = take_focus || focus.is_none_or(|f| f.is::<TerminalView>());
+
+        self.updating.set(true);
+        let mut pages = std::mem::take(&mut self.state.borrow_mut().pages);
+        pages.retain(|p| {
+            let kept = session.windows.iter().any(|w| w.id == p.window);
+            if !kept {
+                self.tabs.close_page(&p.tab);
+            }
+            kept
+        });
+        for (i, w) in session.windows.iter().enumerate() {
+            let at = pages.iter().position(|p| p.window == w.id);
+            let page = match at {
+                Some(at) => pages.remove(at),
+                None => {
+                    let grid = PaneGrid::new(Rc::clone(&self.canvas));
+                    Page {
+                        window: w.id.clone(),
+                        tab: self.tabs.append(&grid),
+                        grid,
+                    }
+                }
+            };
+            self.tabs.reorder_page(&page.tab, i as i32);
+            page.tab.set_title(&window_title(w));
+            // A tab's panes are watched from the first time it is shown,
+            // and stay watched: going back to it is instant, and keeps
+            // where it was scrolled to.
+            if shown.as_ref() == Some(&w.id) || page.grid.is_populated() {
+                page.grid.update(w);
+            }
+            if shown.as_ref() == Some(&w.id)
+                && self.tabs.selected_page().as_ref() != Some(&page.tab)
+            {
+                self.tabs.set_selected_page(&page.tab);
+            }
+            pages.insert(i, page);
         }
+        self.state.borrow_mut().pages = pages;
+        self.updating.set(false);
+
+        let title = {
+            let s = self.state.borrow();
+            title(s.session(), s.block())
+        };
         self.title.set_title(&title);
         self.window.set_title(Some(&title));
+        self.report_viewport();
         self.update_notice();
+        if take_focus {
+            self.focus_pane();
+        }
     }
+
+    /// Puts the keyboard in the pane that has the window's focus.
+    fn focus_pane(&self) {
+        let block = self.state.borrow().block().map(|b| b.id.clone());
+        if let Some(view) = block.and_then(|b| self.view(&b))
+            && !view.is_focus()
+        {
+            view.grab_focus();
+        }
+    }
+
+    fn view(&self, block: &BlockId) -> Option<TerminalView> {
+        let s = self.state.borrow();
+        s.pages.iter().find_map(|p| p.grid.view(block))
+    }
+
+    fn focused_view(&self) -> Option<TerminalView> {
+        let block = self.state.borrow().block()?.id.clone();
+        self.view(&block)
+    }
+
+    fn connect_tabs(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        self.tabs.connect_selected_page_notify(move |tabs| {
+            let (Some(win), Some(tab)) = (w.upgrade(), tabs.selected_page()) else {
+                return;
+            };
+            if win.updating.get() {
+                return;
+            }
+            let window = {
+                let s = win.state.borrow();
+                s.pages
+                    .iter()
+                    .find(|p| p.tab == tab)
+                    .map(|p| p.window.clone())
+            };
+            if let Some(window) = window {
+                win.go_to_window(window);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.tabs.connect_close_page(move |tabs, tab| {
+            let Some(win) = w.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            // The tab goes when the server says the window did.
+            let gone = win.updating.get();
+            tabs.close_page_finish(tab, gone);
+            if !gone {
+                let window = {
+                    let s = win.state.borrow();
+                    s.pages
+                        .iter()
+                        .find(|p| &p.tab == tab)
+                        .map(|p| p.window.clone())
+                };
+                if let Some(window) = window {
+                    win.close_window(&window);
+                }
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    /// Shows a tab, for every client of the session.
+    fn go_to_window(&self, window: WindowId) {
+        {
+            let mut s = self.state.borrow_mut();
+            if s.window().is_some_and(|w| w.id == window) {
+                return;
+            }
+            s.to_window.make(window.clone());
+            s.to_block = Wish::default();
+        }
+        self.update_session(true);
+        let tx = self.tx.clone();
+        let params = SelectWindowParams {
+            window: window.to_string(),
+        };
+        self.client.call::<SelectWindow>(params, move |r| {
+            let _ = tx.send_blocking(Msg::Selected(window, r.map(drop)));
+        });
+    }
+
+    /// Focuses a pane of the window on screen, for every client of the
+    /// session.
+    fn go_to_block(&self, block: BlockId) {
+        {
+            let mut s = self.state.borrow_mut();
+            let here = s
+                .window()
+                .is_some_and(|w| w.blocks.iter().any(|b| b.id == block));
+            if !here || s.block().is_some_and(|b| b.id == block) {
+                return;
+            }
+            s.to_block.make(block.clone());
+        }
+        self.update_session(true);
+        let tx = self.tx.clone();
+        let params = FocusBlockParams {
+            block: block.to_string(),
+        };
+        self.client.call::<FocusBlock>(params, move |r| {
+            let _ = tx.send_blocking(Msg::Focused(block, r.map(drop)));
+        });
+    }
+
+    fn pane_event(self: &Rc<Self>, event: PaneEvent) {
+        match event {
+            PaneEvent::Focused(block) => {
+                if !self.updating.get() {
+                    self.go_to_block(block);
+                }
+            }
+            PaneEvent::Menu(view, x, y) => show_menu(&view, x, y),
+            PaneEvent::Dragged { block, side, to } => self.move_divider(ResizeBlockParams {
+                block: block.to_string(),
+                direction: side,
+                delta: None,
+                to: Some(to),
+            }),
+            PaneEvent::Room => {
+                let size = (self.window.width(), self.window.height());
+                if self.state.borrow().window_size != size {
+                    self.report_viewport();
+                } else {
+                    // The tab bar or the banner is sliding in or out.
+                    self.settle_viewport();
+                }
+            }
+            PaneEvent::Error => self.update_notice(),
+        }
+    }
+
+    fn move_divider(&self, params: ResizeBlockParams) {
+        {
+            let mut s = self.state.borrow_mut();
+            if s.drag.asking {
+                s.drag.next = Some(params);
+                return;
+            }
+            s.drag.asking = true;
+        }
+        let tx = self.tx.clone();
+        self.client.call::<ResizeBlock>(params, move |r| {
+            let _ = tx.send_blocking(Msg::Resized(r.map(drop)));
+        });
+    }
+
+    fn settle_viewport(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(SETTLE, move || {
+            if let Some(win) = w.upgrade() {
+                win.settling.take();
+                win.report_viewport();
+            }
+        });
+        if let Some(old) = self.settling.replace(Some(source)) {
+            old.remove();
+        }
+    }
+
+    /// Tells the server how many cells there is room for, when that
+    /// changed.
+    fn report_viewport(&self) {
+        let room = (self.area.width(), self.area.height());
+        if room.0 <= 0 || room.1 <= 0 {
+            return;
+        }
+        let mut s = self.state.borrow_mut();
+        let (cols, rows) = layout::viewport(s.session(), self.canvas.cell(), room);
+        let viewport = CellSize { cols, rows };
+        let window_size = (self.window.width(), self.window.height());
+        // Only a person sizing the window makes this the client the server
+        // fits windows to: not a split, or a tab bar that takes a row.
+        let person = std::mem::replace(&mut s.window_size, window_size) != window_size;
+        if s.viewport != Some(viewport) {
+            s.viewport = Some(viewport);
+            self.client.set_viewport(Some(viewport), person);
+        }
+    }
+
+    // ---- What the person can do ----
+
+    fn add_actions(self: &Rc<Self>) {
+        for e in menus::entries() {
+            let action = gio::SimpleAction::new(e.name, None);
+            let w = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(win) = w.upgrade() {
+                    win.act(e.action);
+                }
+            });
+            self.window.add_action(&action);
+        }
+    }
+
+    fn act(&self, action: Action) {
+        let (session, window, block) = {
+            let s = self.state.borrow();
+            (
+                s.session().cloned(),
+                s.window().cloned(),
+                s.block().map(|b| b.id.clone()),
+            )
+        };
+        if action == Action::About {
+            return self.about();
+        }
+        let (Some(session), Some(window), Some(block)) = (session, window, block) else {
+            return;
+        };
+        let along = |by| layout::window_along(&session, &window.id, by);
+        match action {
+            Action::NewTab => self.call::<NewWindow>(NewWindowParams {
+                session: session.id.to_string(),
+                label: None,
+                command: None,
+            }),
+            Action::CloseTab => self.close_window(&window.id),
+            Action::NextTab => along(1).into_iter().for_each(|w| self.go_to_window(w)),
+            Action::PreviousTab => along(-1).into_iter().for_each(|w| self.go_to_window(w)),
+            Action::Split(direction) => self.call::<NewSplit>(NewSplitParams {
+                block: block.to_string(),
+                direction,
+                label: None,
+                command: None,
+            }),
+            Action::ClosePane => self.close_block(&block),
+            Action::Focus(towards) => {
+                if let Some(b) = layout::neighbor(&window.blocks, &block, towards) {
+                    self.go_to_block(b.clone());
+                }
+            }
+            Action::Resize(towards) => {
+                let found = layout::divider_to_move(&window.blocks, &block, towards);
+                if let Some((direction, at, by)) = found {
+                    self.move_divider(ResizeBlockParams {
+                        block: block.to_string(),
+                        direction,
+                        delta: None,
+                        to: Some(at.saturating_add_signed(by as i16)),
+                    });
+                }
+            }
+            Action::Copy => {
+                if let Some(v) = self.focused_view() {
+                    v.copy_clipboard();
+                }
+            }
+            Action::Paste => {
+                if let Some(v) = self.focused_view() {
+                    v.paste_clipboard();
+                }
+            }
+            Action::About => {}
+        }
+    }
+
+    /// Makes a call whose effect comes as events, and says if it fails.
+    fn call<M: Method>(&self, params: M::Params)
+    where
+        M::Params: Send + 'static,
+    {
+        let tx = self.tx.clone();
+        self.client.call::<M>(params, move |r| {
+            if let Err(e) = r {
+                let _ = tx.send_blocking(Msg::Failed(e));
+            }
+        });
+    }
+
+    fn close_block(&self, block: &BlockId) {
+        self.call::<CloseBlock>(CloseBlockParams {
+            block: block.to_string(),
+        });
+    }
+
+    /// Closes a tab: every pane in it. Asks first if it has several, which
+    /// a tab doesn't show.
+    fn close_window(&self, window: &WindowId) {
+        let blocks: Vec<BlockId> = {
+            let s = self.state.borrow();
+            let windows = s.session().into_iter().flat_map(|s| &s.windows);
+            windows
+                .filter(|w| &w.id == window)
+                .flat_map(|w| w.blocks.iter().map(|b| b.id.clone()))
+                .collect()
+        };
+        match blocks.as_slice() {
+            // It is gone already.
+            [] => return,
+            [block] => return self.close_block(block),
+            _ => {}
+        }
+        let dialog = adw::AlertDialog::new(
+            Some("Close Tab?"),
+            Some(&format!(
+                "It has {} panes. The programs in them will stop.",
+                blocks.len()
+            )),
+        );
+        dialog.add_responses(&[("cancel", "_Cancel"), ("close", "_Close Tab")]);
+        dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("close"));
+        dialog.set_close_response("cancel");
+        let client = Rc::downgrade(&self.client);
+        let tx = self.tx.clone();
+        dialog.connect_response(Some("close"), move |_, _| {
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            for b in &blocks {
+                let tx = tx.clone();
+                let params = CloseBlockParams {
+                    block: b.to_string(),
+                };
+                client.call::<CloseBlock>(params, move |r| {
+                    // One that exited meanwhile is closed already.
+                    if let Err(e) = r
+                        && !matches!(&e, CallError::Server(e) if e.code == ErrorCode::NotFound)
+                    {
+                        let _ = tx.send_blocking(Msg::Failed(e));
+                    }
+                });
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn about(&self) {
+        adw::AboutDialog::builder()
+            .application_name("Baud")
+            .version(env!("CARGO_PKG_VERSION"))
+            .website(env!("CARGO_PKG_REPOSITORY"))
+            .license_type(gtk::License::MitX11)
+            .build()
+            .present(Some(&self.window));
+    }
+
+    // ---- What the window says ----
 
     fn update_connection(&self) {
         let s = self.state.borrow();
@@ -485,30 +1149,16 @@ impl AppWindow {
         }
     }
 
-    /// Says why the pane shows no program, over it, when it doesn't.
+    /// Says over the panes why there are none, or why they aren't drawn. A
+    /// pane says itself what is wrong with it alone.
     fn update_notice(&self) {
-        let s = self.state.borrow();
-        let text = if let Some(e) = &s.attach_error {
-            Some(e.clone())
-        } else {
-            match &s.pane {
-                Some(PaneState::NotRunning) => {
-                    Some("The program in this pane isn't running.".to_owned())
-                }
-                Some(PaneState::Failed(why)) => Some(format!("Can't show this pane: {why}")),
-                _ => self
-                    .view
-                    .error()
-                    .map(|e| format!("Can't draw this pane: {e}")),
-            }
-        };
-        match text {
-            Some(t) => {
-                self.notice.set_text(&t);
-                self.notice.set_visible(true);
-            }
-            None => self.notice.set_visible(false),
-        }
+        let error = self.state.borrow().attach_error.clone();
+        let text = error.or_else(|| {
+            let e = self.canvas.error()?;
+            Some(format!("Can't draw the terminal: {e}"))
+        });
+        self.notice.set_text(text.as_deref().unwrap_or_default());
+        self.notice.set_visible(text.is_some());
     }
 
     fn show_attach_error(&self, text: String) {
@@ -561,6 +1211,55 @@ impl AppWindow {
     }
 }
 
+/// Keeps tabs where they are. Their order is the server's and no call
+/// changes it yet, and a tab can't leave its session. (On X11, one dragged
+/// off the bar would be lost as well: libadwaita 1.5 waits for a drop that
+/// the window manager took.)
+fn no_tab_dragging() -> gtk::GestureDrag {
+    let drag = gtk::GestureDrag::builder()
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    drag.connect_drag_update(|drag, x, y| {
+        let bar = drag.widget();
+        if bar.is_some_and(|b| b.drag_check_threshold(0, 0, x as i32, y as i32)) {
+            drag.set_state(gtk::EventSequenceState::Claimed);
+        }
+    });
+    drag
+}
+
+/// The menu of a pane, at a point in it.
+fn show_menu(view: &TerminalView, x: f64, y: f64) {
+    let menu = gtk::PopoverMenu::from_model(Some(&menus::pane_menu()));
+    menu.set_parent(view);
+    menu.set_has_arrow(false);
+    menu.set_halign(gtk::Align::Start);
+    menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    // Once the chosen item's action has run: it is found through the menu.
+    menu.connect_closed(|m| {
+        let m = m.clone();
+        glib::idle_add_local_once(move || remove_menu(&m));
+    });
+    // GTK adds the lines between sections when it is next idle, and doesn't
+    // make a menu on screen larger for them.
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        // The pane may have closed since.
+        if menu.parent().is_some_and(|p| p.is_mapped()) {
+            menu.popup();
+        } else {
+            remove_menu(&menu);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Takes a menu off its pane, unless the pane went first.
+fn remove_menu(menu: &gtk::PopoverMenu) {
+    if menu.parent().is_some() {
+        menu.unparent();
+    }
+}
+
 /// The local server's socket.
 fn socket_path(server: &str) -> Result<PathBuf, String> {
     let dir = local::runtime_dir().ok_or(
@@ -572,6 +1271,7 @@ fn socket_path(server: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baud_proto::methods::session::CellArea;
 
     fn args(a: &[&str]) -> Result<Option<Options>, String> {
         parse_args(a.iter().map(|s| s.to_string()))
@@ -602,5 +1302,126 @@ mod tests {
         assert!(args(&["--bogus"]).is_err());
         assert!(args(&["a", "b"]).is_err());
         assert!(args(&["--server", "../x"]).is_err());
+    }
+
+    fn block(id: &str, title: Option<&str>) -> Block {
+        Block {
+            id: id.into(),
+            label: None,
+            area: CellArea {
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 24,
+            },
+            running: true,
+            title: title.map(str::to_owned),
+            cwd: None,
+        }
+    }
+
+    fn window(id: &str, blocks: Vec<Block>) -> Window {
+        Window {
+            id: id.into(),
+            label: None,
+            size: CellSize { cols: 80, rows: 24 },
+            focused: blocks[0].id.clone(),
+            blocks,
+        }
+    }
+
+    /// Tabs `1` (panes `a` and `b`) and `2` (pane `c`), on the first.
+    fn state() -> State {
+        let session = Session {
+            id: "s".into(),
+            label: None,
+            active_window: "1".into(),
+            windows: vec![
+                window("1", vec![block("a", None), block("b", None)]),
+                window("2", vec![block("c", None)]),
+            ],
+        };
+        State {
+            sessions: vec![session].into(),
+            attached: Some("s".into()),
+            ..State::default()
+        }
+    }
+
+    fn change(s: &mut State, f: impl FnOnce(&mut Session)) {
+        let mut session = s.session().unwrap().clone();
+        f(&mut session);
+        s.sessions = vec![session].into();
+        s.settle();
+    }
+
+    fn at(s: &State) -> (String, String) {
+        (
+            s.window().unwrap().id.to_string(),
+            s.block().unwrap().id.to_string(),
+        )
+    }
+
+    #[test]
+    fn going_to_a_tab_shows_before_the_server_answers() {
+        let mut s = state();
+        s.to_window.make("2".into());
+        assert_eq!(at(&s), ("2".into(), "c".into()));
+        // Something else changed: still on the way there.
+        change(&mut s, |x| x.windows[0].label = Some("x".into()));
+        assert_eq!(at(&s).0, "2");
+        // The answer can come before the event.
+        s.to_window.answer(&"2".into(), true);
+        assert_eq!(at(&s).0, "2");
+        change(&mut s, |x| x.active_window = "2".into());
+        assert_eq!(at(&s).0, "2");
+        // From then on the server's, whoever moves it.
+        change(&mut s, |x| x.active_window = "1".into());
+        assert_eq!(at(&s).0, "1");
+    }
+
+    #[test]
+    fn a_refused_or_closed_tab_goes_back() {
+        let mut s = state();
+        s.to_window.make("2".into());
+        s.to_window.answer(&"2".into(), false);
+        assert_eq!(at(&s).0, "1");
+
+        s.to_window.make("2".into());
+        // An answer about an earlier wish says nothing about this one.
+        s.to_window.answer(&"1".into(), false);
+        assert_eq!(at(&s).0, "2");
+        change(&mut s, |x| {
+            x.windows.pop();
+        });
+        assert_eq!(at(&s).0, "1");
+    }
+
+    #[test]
+    fn going_to_a_pane_shows_before_the_server_answers() {
+        let mut s = state();
+        s.to_block.make("b".into());
+        assert_eq!(at(&s).1, "b");
+        change(&mut s, |x| x.windows[0].focused = "b".into());
+        change(&mut s, |x| x.windows[0].focused = "a".into());
+        assert_eq!(at(&s).1, "a");
+        // It closed on the way.
+        s.to_block.make("b".into());
+        change(&mut s, |x| {
+            x.windows[0].blocks.pop();
+        });
+        assert_eq!(at(&s).1, "a");
+    }
+
+    #[test]
+    fn titles_are_shown_safely() {
+        let mut w = window("1", vec![block("a", Some("vim \u{202e}x"))]);
+        assert_eq!(window_title(&w), "vim <U+202E>x");
+        assert_eq!(title(None, w.blocks.first()), "vim <U+202E>x");
+        w.label = Some("logs".into());
+        assert_eq!(window_title(&w), "logs");
+        let w = window("1", vec![block("a", Some("  "))]);
+        assert_eq!(window_title(&w), "Terminal");
+        assert_eq!(title(None, None), "Baud");
     }
 }

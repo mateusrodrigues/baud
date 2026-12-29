@@ -95,7 +95,7 @@ Their shapes may change until protocol version 1.
 | `session.set_label` | [params](schemas/methods/session.set_label.params.json) | [result](schemas/methods/session.set_label.result.json) | set or clear a session's label |
 | `session.set_window_label` | [params](schemas/methods/session.set_window_label.params.json) | [result](schemas/methods/session.set_window_label.result.json) | set or clear a window's label |
 | `session.new_split` | [params](schemas/methods/session.new_split.params.json) | [result](schemas/methods/session.new_split.result.json) | split a block; the new half runs a program and takes the window's focus |
-| `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block |
+| `session.resize_block` | [params](schemas/methods/session.resize_block.params.json) | [result](schemas/methods/session.resize_block.result.json) | move the divider on one side of a block, by a fraction of its split or to a column or row |
 | `session.close_block` | [params](schemas/methods/session.close_block.params.json) | [result](schemas/methods/session.close_block.result.json) | close a block and stop its program |
 | `block.subscribe` | [params](schemas/methods/block.subscribe.params.json) | [result](schemas/methods/block.subscribe.result.json) | attach: stream a block's snapshot and output to this connection; returns its pane handle and starting offset |
 | `block.unsubscribe` | [params](schemas/methods/block.unsubscribe.params.json) | [result](schemas/methods/block.unsubscribe.result.json) | stop streaming a block's output |

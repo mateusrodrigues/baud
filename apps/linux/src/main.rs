@@ -4,11 +4,19 @@
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod canvas;
+#[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
 mod keys;
+#[cfg(target_os = "linux")]
+mod layout;
+#[cfg(target_os = "linux")]
+mod menus;
+#[cfg(target_os = "linux")]
+mod panes;
 #[cfg(target_os = "linux")]
 mod terminal;
 
