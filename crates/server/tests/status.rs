@@ -173,6 +173,43 @@ fn status_reports_become_events() {
     // The second report that set a record.
     assert_eq!(records[0]["record"]["seq"], 2);
 
+    // A person views the block, which drops the done record. A second view
+    // has nothing left to drop, so it publishes nothing.
+    for id in [4, 5] {
+        let r = call(
+            &mut stream,
+            &mut reader,
+            id,
+            "block.mark_viewed",
+            json!({"block": s.block}),
+        );
+        assert_eq!(r, json!({"block": s.block}));
+    }
+    call(
+        &mut stream,
+        &mut reader,
+        6,
+        "block.set_label",
+        json!({"block": s.block, "label": "after"}),
+    );
+    let mut dropped = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left).expect("the label event") {
+            Delivery::Event(e) => match e.event {
+                Event::StatusChanged { changes, state, .. } => {
+                    dropped.extend(changes.into_iter().map(|c| (c.id, c.record, state)));
+                }
+                Event::LabelChanged { .. } => break,
+                _ => {}
+            },
+            Delivery::Lagged { .. } => panic!("lagged"),
+        }
+    }
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].0.as_str(), "build");
+    assert_eq!((&dropped[0].1, dropped[0].2), (&None, None));
+
     shutdown.shutdown();
     server.join().unwrap().unwrap();
 }

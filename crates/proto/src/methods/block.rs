@@ -317,3 +317,32 @@ impl Method for SetLabel {
     type Params = SetLabelParams;
     type Result = SetLabelResult;
 }
+
+// ---- block.mark_viewed ----
+
+/// `block.mark_viewed`: a person viewed a block, so what its program
+/// reported as done or failed is no longer news.
+pub struct MarkViewed;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkViewedParams {
+    /// Target: the block a person viewed.
+    pub block: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkViewedResult {
+    /// The block `block` resolved to.
+    pub block: String,
+}
+
+impl Method for MarkViewed {
+    const NAME: &'static str = "block.mark_viewed";
+    const ACCESS: Access = Access::Input(Target::BlockParam);
+    const SUMMARY: &'static str =
+        "Say a person viewed a block: its done and error status records go";
+    type Params = MarkViewedParams;
+    type Result = MarkViewedResult;
+}

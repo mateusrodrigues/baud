@@ -13,8 +13,8 @@ pub const VIEWED_AFTER: Duration = Duration::from_secs(1);
 
 /// Tells when the pane the person is looking at counts as viewed: focused,
 /// in a visible, active window, for [`VIEWED_AFTER`]. Viewing a pane clears
-/// its done and error records on the server (the "viewed" call, not in the
-/// protocol yet), so a glance while switching tabs doesn't.
+/// its done and error records on the server (`block.mark_viewed`), so a glance
+/// while switching tabs doesn't.
 ///
 /// The shell calls [`set`](Self::set) whenever focus or visibility changes,
 /// arms a timer for [`deadline`](Self::deadline), and calls

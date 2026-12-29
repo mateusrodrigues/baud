@@ -2574,6 +2574,11 @@ fn events_follow_layout_focus_and_labels() {
             ErrorCode::NotFound,
         ),
         (
+            "block.mark_viewed",
+            json!({"block": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
             "session.set_label",
             json!({"session": "play", "label": "12"}),
             ErrorCode::InvalidParams,
