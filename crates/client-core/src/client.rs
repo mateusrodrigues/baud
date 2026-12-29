@@ -478,6 +478,7 @@ fn write(shared: &Shared, n: u64, mut sink: Box<dyn FrameSink>, rx: &Receiver<Ve
             return;
         }
     }
+    sink.finish();
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {

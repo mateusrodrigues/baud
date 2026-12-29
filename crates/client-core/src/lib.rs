@@ -11,8 +11,8 @@
 //! - [`client`]: the threads that run an engine on a real connection.
 //! - [`connection`]: when to dial, back off and give up.
 //! - [`link`]: a connection past its handshake, whatever transport it is
-//!   on: the local socket, or ssh to another machine (`ssh host baud
-//!   proxy`).
+//!   on: the local socket, ssh to another machine (`ssh host baud
+//!   proxy`), or QUIC to a server this device has paired with.
 //! - [`servers`]: this device's key, and the servers it has paired with.
 //! - [`pairing`]: pairing with a server, from its link or its words.
 //! - [`pane`]: one pane's stream: snapshots, offsets, acks, input frames.

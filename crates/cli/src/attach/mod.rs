@@ -22,14 +22,15 @@ mod tty;
 mod view;
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+use baud_client_core::link::{FrameSink, FrameSource};
 use baud_client_core::pane::{Applied, PaneStream, Update};
-use baud_proto::frame::{self, Frame};
+use baud_proto::frame::Frame;
 use baud_proto::methods::block::{Subscribe, SubscribeParams};
 use baud_proto::methods::client::SetClipboardParams;
 use baud_proto::methods::session::{
@@ -39,7 +40,7 @@ use baud_proto::methods::{Framing, Method, NoParams};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Outcome, Request, Response};
 use serde::Serialize;
 
-use crate::client::{Opened, Target, connect};
+use crate::client::{Opened, Target, Wire, connect};
 use crate::failure::Failure;
 
 use view::Event;
@@ -201,6 +202,8 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
         args.detach_key,
     );
     shared.finish(end);
+    // What was typed just before the detach key goes out first.
+    lock(&writer).finish();
     // Stop the reader: ending the connection ends its read.
     stop();
     let _ = reader.join();
@@ -366,7 +369,7 @@ impl Reader {
             }
         }
         loop {
-            let frame = match frame::read_frame(&mut self.conn.reader) {
+            let frame = match self.conn.source.read() {
                 Ok(Some(f)) => f,
                 Ok(None) => return lost("the server closed the connection".into()),
                 Err(e) => return lost(format!("the connection to the server broke: {e}")),
@@ -591,19 +594,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn send(writer: &Mutex<Writer>, frame: &Frame) -> Result<(), Failure> {
-    let bytes = frame
-        .to_bytes()
-        .map_err(|e| Failure::Failed(format!("cannot encode a frame: {e:?}")))?;
     lock(writer)
-        .write_all(&bytes)
+        .write(std::slice::from_ref(frame))
         .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))
 }
 
-type Writer = Box<dyn Write + Send>;
+type Writer = Box<dyn FrameSink>;
 
 /// A frames connection to the server.
 struct Conn {
-    reader: Box<dyn BufRead + Send>,
+    source: Box<dyn FrameSource>,
     writer: Arc<Mutex<Writer>>,
     /// Ends the connection, from any thread.
     stop: Arc<dyn Fn() + Send + Sync>,
@@ -614,15 +614,13 @@ struct Conn {
 
 impl Conn {
     fn connect(target: &Target) -> Result<Self, Failure> {
-        let Opened {
-            reader,
-            writer,
-            stop,
-            ..
-        } = connect(target, Framing::Frames)?;
+        let Opened { wire, stop, .. } = connect(target, Framing::Frames)?;
+        let Wire::Frames(source, sink) = wire else {
+            unreachable!("frames were asked for");
+        };
         Ok(Self {
-            reader,
-            writer: Arc::new(Mutex::new(writer)),
+            source,
+            writer: Arc::new(Mutex::new(sink)),
             stop,
             next_id: 1,
             pending: VecDeque::new(),
@@ -653,7 +651,7 @@ impl Conn {
     fn call<M: Method>(&mut self, params: &M::Params) -> Result<M::Result, Failure> {
         let id = self.send_request::<M>(params)?;
         loop {
-            let frame = match frame::read_frame(&mut self.reader) {
+            let frame = match self.source.read() {
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     return Err(Failure::Failed(

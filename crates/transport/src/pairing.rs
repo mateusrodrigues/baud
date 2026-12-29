@@ -30,7 +30,6 @@
 //! code.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -44,11 +43,11 @@ use quinn::{ConnectionError, TransportErrorCode};
 use rustls::client::Resumption;
 use rustls::server::{ClientHello, ResolvesServerCert, StoresServerSessions};
 use rustls::sign::CertifiedKey;
-use tokio::task::JoinSet;
 
+use crate::reach::{self, Endpoints, Unreached, plain};
 use crate::verify::{PairingDeviceVerifier, PairingServerVerifier};
 use crate::{
-    ALPN, DeviceLookup, KeySigner, SERVER_NAME, certified_key, client_config_with, close, peer_key,
+    ALPN, DeviceLookup, KeySigner, certified_key, client_config_with, close, peer_key,
     quic_client_crypto, server_config_with,
 };
 
@@ -64,9 +63,7 @@ const CONFIRMATION_LABEL: &[u8] = b"EXPORTER-baud-pairing-confirmation";
 /// answers a pairing connection with.
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 
-/// How long the client waits for a handshake, name lookup included.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long it waits for the answer to its request.
+/// How long the client waits for the answer to its request.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long it waits for its last packets to go out.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -349,7 +346,7 @@ pub async fn pair(
     label: &str,
 ) -> Result<Paired, PairError> {
     let config = client_config(Arc::clone(&device), invitation.host).map_err(PairError::Setup)?;
-    let endpoints = Endpoints::bind()?;
+    let endpoints = Endpoints::bind().map_err(|e| PairError::Setup(e.to_string()))?;
     let paired = async {
         let (connection, address) = connect(&endpoints, &config, &invitation.addresses).await?;
         let paired = enroll(
@@ -368,37 +365,6 @@ pub async fn pair(
     paired
 }
 
-/// A client endpoint per IP version; a machine may lack either.
-struct Endpoints {
-    v4: Result<quinn::Endpoint, String>,
-    v6: Result<quinn::Endpoint, String>,
-}
-
-impl Endpoints {
-    fn bind() -> Result<Self, PairError> {
-        let bind = |local: SocketAddr| quinn::Endpoint::client(local).map_err(|e| e.to_string());
-        let v4 = bind((Ipv4Addr::UNSPECIFIED, 0).into());
-        let v6 = bind((Ipv6Addr::UNSPECIFIED, 0).into());
-        if let (Err(e), Err(_)) = (&v4, &v6) {
-            return Err(PairError::Setup(format!("cannot open a UDP socket: {e}")));
-        }
-        Ok(Self { v4, v6 })
-    }
-
-    fn for_address(&self, addr: &SocketAddr) -> Result<quinn::Endpoint, String> {
-        match addr {
-            SocketAddr::V4(_) => self.v4.clone(),
-            SocketAddr::V6(_) => self.v6.clone(),
-        }
-    }
-
-    async fn idle(&self) {
-        for endpoint in [&self.v4, &self.v6].into_iter().flatten() {
-            endpoint.wait_idle().await;
-        }
-    }
-}
-
 /// Connects to every address at once. The first to complete a handshake
 /// wins, and the others are dropped before anything is sent on them. With
 /// the host key's fingerprint only the right server can win.
@@ -407,91 +373,27 @@ async fn connect(
     config: &quinn::ClientConfig,
     addresses: &[Address],
 ) -> Result<(quinn::Connection, Address), PairError> {
-    let mut attempts = JoinSet::new();
-    for (i, address) in addresses.iter().enumerate() {
-        let (address, config) = (address.clone(), config.clone());
-        let endpoints = [endpoints.v4.clone(), endpoints.v6.clone()];
-        attempts.spawn(async move {
-            let [v4, v6] = endpoints;
-            let reached = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                connect_one(&Endpoints { v4, v6 }, &config, &address),
-            )
-            .await
-            .unwrap_or(Err(ConnectFailure::Timeout));
-            (i, address, reached)
-        });
-    }
-    let mut failed = Vec::new();
-    while let Some(done) = attempts.join_next().await {
-        match done {
-            Ok((_, address, Ok(connection))) => return Ok((connection, address)),
-            Ok((i, address, Err(why))) => failed.push((i, address, why)),
-            Err(e) => return Err(PairError::Setup(e.to_string())),
-        }
-    }
-    failed.sort_by_key(|(i, ..)| *i);
-    Err(PairError::Connect(
-        failed.into_iter().map(|(_, a, why)| (a, why)).collect(),
-    ))
-}
-
-/// Connects to one address: to every IP address its name has, at once.
-async fn connect_one(
-    endpoints: &Endpoints,
-    config: &quinn::ClientConfig,
-    address: &Address,
-) -> Result<quinn::Connection, ConnectFailure> {
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((address.host(), address.port()))
+    reach::first(endpoints, config, addresses, Duration::ZERO)
         .await
-        .map_err(|e| ConnectFailure::Other(format!("cannot look it up: {e}")))?
-        .collect();
-    let mut failure = ConnectFailure::Other("the name has no address".into());
-    let mut attempts = JoinSet::new();
-    for addr in found {
-        let connecting = endpoints.for_address(&addr).and_then(|endpoint| {
-            endpoint
-                .connect_with(config.clone(), addr, SERVER_NAME)
-                .map_err(|e| e.to_string())
-        });
-        match connecting {
-            Ok(c) => drop(attempts.spawn(c)),
-            Err(e) => failure = ConnectFailure::Other(e),
-        }
-    }
-    while let Some(done) = attempts.join_next().await {
-        match done {
-            Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(e)) => failure = classify(&e),
-            Err(e) => failure = ConnectFailure::Other(e.to_string()),
-        }
-    }
-    Err(failure)
+        .map_err(|tried| {
+            let tried = tried.into_iter().map(|(a, why)| (a, why.into()));
+            PairError::Connect(tried.collect())
+        })
 }
 
-fn classify(e: &ConnectionError) -> ConnectFailure {
-    match e {
-        ConnectionError::ConnectionClosed(close)
-            if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL) =>
-        {
-            ConnectFailure::NotPairing
+impl From<Unreached> for ConnectFailure {
+    fn from(e: Unreached) -> Self {
+        match e {
+            Unreached::Connection(ConnectionError::ConnectionClosed(close))
+                if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL) =>
+            {
+                Self::NotPairing
+            }
+            Unreached::OtherHost(_) => Self::OtherHost,
+            Unreached::Timeout => Self::Timeout,
+            e => Self::Other(e.to_string()),
         }
-        // The verifier refuses only a key that isn't the link's, or no
-        // Baud key at all.
-        ConnectionError::TransportError(e) if is_crypto(e.code) => ConnectFailure::OtherHost,
-        ConnectionError::TimedOut => ConnectFailure::Timeout,
-        e => ConnectFailure::Other(plain(&e.to_string())),
     }
-}
-
-/// Text the other end had a hand in, fit to show: it may be anyone, and
-/// what it says may end up on a terminal.
-fn plain(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(300).collect()
-}
-
-fn is_crypto(code: TransportErrorCode) -> bool {
-    (0x100..0x200).contains(&u64::from(code))
 }
 
 /// Sends the request and checks the answer.

@@ -113,6 +113,18 @@ and on loopback unless given an address.
   3 the server is shutting down. A key refused in the handshake itself ends
   with a TLS alert instead, which a client can't tell from other handshake
   failures.
+- **Closing**: the end of the client's control stream ends the connection:
+  the server reads the input that has arrived to the end of its stream (for
+  at most 2 seconds, if that stream is left open), finishes what it is
+  sending on the control stream and closes with code 0. A client that wants
+  its last input to arrive finishes the input stream first, and the control
+  stream once the input stream was acknowledged.
+- **Keeping it open**: a connection with nothing on it for 30 seconds ends,
+  on either side. A client sends a keep-alive every 10 seconds, so it keeps a
+  quiet connection and notices a dead one.
+- **Addresses**: a client may know several addresses for a server. It may
+  try them side by side: the first to complete a handshake with a pinned key
+  is the one it uses, and it sends nothing on the others.
 - **Connection migration** is allowed: the device key, not the address, is
   the identity.
 
@@ -352,7 +364,8 @@ snapshot if the server still has the output since
 
 - **TODO**: reconnecting after a network change on QUIC (connection
   migration may keep the connection, so no resume is needed).
-- **TODO**: keepalives and idle timeouts.
+- **TODO**: keepalives and idle timeouts, but for QUIC's
+  ([QUIC](#quic)).
 
 ## Version handshake
 

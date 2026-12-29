@@ -27,6 +27,7 @@ use baud_auth::key_file::{self, Kind};
 use baud_auth::pairing::Address;
 use baud_auth::{PublicKey, SigningKey};
 use baud_proto::local;
+use baud_transport::rotation::Rotation;
 use serde::{Deserialize, Serialize};
 
 const DEVICE_KEY: &str = "device_key";
@@ -45,7 +46,9 @@ pub struct SavedServer {
     /// What this client calls it: a [valid name](is_valid_name), and no
     /// other saved server's.
     pub name: String,
-    /// The host keys it may present. Never empty.
+    /// The host keys it may present, the newest last. Never empty. There is
+    /// more than one only between a host key's rotation and the first
+    /// connection to the server with its new key.
     pub keys: Vec<PublicKey>,
     /// Where it may be reached, the best first. Never empty.
     pub addresses: Vec<Address>,
@@ -185,6 +188,78 @@ impl Servers {
         servers.insert(at, saved.clone());
         self.write(&servers)?;
         Ok(saved)
+    }
+
+    /// The saved server called `name`.
+    pub fn get(&self, name: &str) -> Result<Option<SavedServer>, StoreError> {
+        Ok(self.list()?.into_iter().find(|s| s.name == name))
+    }
+
+    /// Forgets the server called `name`, and returns what was saved. The
+    /// server still trusts this device: only `devices.revoke` there ends
+    /// that.
+    pub fn remove(&self, name: &str) -> Result<Option<SavedServer>, StoreError> {
+        let _lock = self.lock()?;
+        let mut servers = self.list()?;
+        let Some(at) = servers.iter().position(|s| s.name == name) else {
+            return Ok(None);
+        };
+        let removed = servers.remove(at);
+        self.write(&servers)?;
+        Ok(Some(removed))
+    }
+
+    /// A server said that it replaced its host key. Trusts the new key too,
+    /// if a key saved for that server signed the change. False, with
+    /// nothing changed, if not.
+    pub fn rotated(&self, rotation: &Rotation) -> Result<bool, StoreError> {
+        let _lock = self.lock()?;
+        let mut servers = self.list()?;
+        let Some(server) = servers
+            .iter_mut()
+            .find(|s| rotation.verify(&s.keys).is_ok())
+        else {
+            return Ok(false);
+        };
+        if !server.keys.contains(&rotation.key) {
+            server.keys.push(rotation.key.clone());
+            self.write(&servers)?;
+        }
+        Ok(true)
+    }
+
+    /// `server` was reached at `address`, where it proved that it has
+    /// `key`. The address goes first from now on, and if the key is the
+    /// newest the server has, the ones it replaced aren't trusted any more.
+    pub fn reached(
+        &self,
+        server: &SavedServer,
+        key: &PublicKey,
+        address: &Address,
+    ) -> Result<(), StoreError> {
+        let settled = |s: &SavedServer| {
+            s.addresses.first() == Some(address)
+                && (s.keys.len() == 1 || s.keys.last() != Some(key))
+        };
+        if settled(server) {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut servers = self.list()?;
+        // It may have been removed or paired again meanwhile.
+        let Some(s) = servers.iter_mut().find(|s| s.keys.contains(key)) else {
+            return Ok(());
+        };
+        if settled(s) {
+            return Ok(());
+        }
+        if s.keys.last() == Some(key) {
+            s.keys = vec![key.clone()];
+        }
+        if let Some(at) = s.addresses.iter().position(|a| a == address) {
+            s.addresses[..=at].rotate_right(1);
+        }
+        self.write(&servers)
     }
 
     fn make_dir(&self) -> Result<(), StoreError> {
@@ -466,6 +541,86 @@ mod tests {
             servers.save(a, at("10.0.0.1"), Name::Exactly("not a name")),
             Err(StoreError::Name(_))
         ));
+    }
+
+    #[test]
+    fn removes_a_server() {
+        let dir = Scratch::new();
+        let servers = dir.servers();
+        assert_eq!(servers.remove("desk").unwrap(), None);
+        for name in ["desk", "nas"] {
+            servers
+                .save(key(), at("10.0.0.1"), Name::Exactly(name))
+                .unwrap();
+        }
+        let desk = servers.get("desk").unwrap();
+        assert!(desk.is_some());
+        assert_eq!(servers.remove("desk").unwrap(), desk);
+        assert_eq!(servers.get("desk").unwrap(), None);
+        assert_eq!(names(&servers), ["nas"]);
+    }
+
+    /// A new host key counts only if a saved one signed it, and the old one
+    /// goes once the server has shown the new one.
+    #[test]
+    fn follows_host_key_rotations() {
+        let generate = || SigningKey::generate(KeyAlgorithm::Ed25519).unwrap();
+        let (a, b, c) = (generate(), generate(), generate());
+        let rotation =
+            |from: &SigningKey, to: &SigningKey| Rotation::sign(from, to.public_key().clone());
+        let dir = Scratch::new();
+        let servers = dir.servers();
+        servers
+            .save(key(), at("10.0.0.1"), Name::Exactly("other"))
+            .unwrap();
+        servers
+            .save(
+                a.public_key().clone(),
+                at("10.0.0.2"),
+                Name::Exactly("desk"),
+            )
+            .unwrap();
+        let desk = || servers.get("desk").unwrap().unwrap();
+        let other = servers.get("other").unwrap();
+
+        // Signed by a key nobody saved, and by one with a forged signature.
+        assert!(!servers.rotated(&rotation(&b, &c).unwrap()).unwrap());
+        let mut forged = rotation(&b, &c).unwrap();
+        forged.previous = a.public_key().clone();
+        assert!(!servers.rotated(&forged).unwrap());
+        assert_eq!(desk().keys, [a.public_key().clone()]);
+
+        // Twice before the client connects again, and heard twice.
+        for _ in 0..2 {
+            assert!(servers.rotated(&rotation(&a, &b).unwrap()).unwrap());
+        }
+        assert!(servers.rotated(&rotation(&b, &c).unwrap()).unwrap());
+        let all = [&a, &b, &c].map(|k| k.public_key().clone());
+        assert_eq!(desk().keys, all);
+        let address = &at("10.0.0.2")[0];
+        servers.reached(&desk(), &all[0], address).unwrap();
+        assert_eq!(desk().keys, all);
+        servers.reached(&desk(), &all[2], address).unwrap();
+        assert_eq!(desk().keys, all[2..]);
+        assert_eq!(servers.get("other").unwrap(), other);
+    }
+
+    #[test]
+    fn the_address_that_worked_goes_first() {
+        let dir = Scratch::new();
+        let servers = dir.servers();
+        let [a, b, c] = ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(|t| at(t).remove(0));
+        let saved = servers
+            .save(
+                key(),
+                vec![a.clone(), b.clone(), c.clone()],
+                Name::Exactly("desk"),
+            )
+            .unwrap();
+        servers.reached(&saved, &saved.keys[0], &c).unwrap();
+        let now = servers.get("desk").unwrap().unwrap();
+        assert_eq!(now.addresses, [c, a, b]);
+        assert_eq!(now.keys, saved.keys);
     }
 
     #[test]
