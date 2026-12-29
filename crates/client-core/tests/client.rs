@@ -290,13 +290,21 @@ fn typing_shows_up_on_the_screen() {
     shell.type_text(&block, "hello\n");
     // Echoed by the terminal, then by cat.
     shell.wait_screen(&block, |s| s == "hello\nhello");
-    let listed = shell.client.with({
-        let block = block.clone();
-        move |e| {
-            let (session, _, b) = e.sessions().block(&block)?;
-            Some((Some(&session.id) == e.attached(), b.running))
+    // The sessions are listed again after the pane is live, maybe later.
+    let deadline = Instant::now() + TIMEOUT;
+    let listed = loop {
+        let listed = shell.client.with({
+            let block = block.clone();
+            move |e| {
+                let (session, _, b) = e.sessions().block(&block)?;
+                Some((Some(&session.id) == e.attached(), b.running))
+            }
+        });
+        if listed.is_some() || Instant::now() > deadline {
+            break listed;
         }
-    });
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(listed, Some((true, true)));
 }
 
