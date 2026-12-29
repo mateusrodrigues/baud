@@ -24,8 +24,9 @@ every packaging target have Zig.
   rows), `styled_screen` (what a person sees, the screen or scrolled back
   into the scrollback, with each cell's colors as the program set them,
   its attributes and underline style, the cursor's shape and blink, and
-  reverse video; the renderer's input, filled into a reused
-  `StyledScreen`), `replay` (the terminal's state as VT bytes that rebuild it in a new
+  reverse video, and the selection; the renderer's input, filled into a
+  reused `StyledScreen`), `select`, `extend_selection`, `clear_selection`
+  and `selection_text` (see [Selecting](#selecting)), `replay` (the terminal's state as VT bytes that rebuild it in a new
   terminal: the screen, the newest scrollback lines, styles, hyperlinks,
   cursor, modes and the parser's pending bytes; the server's attach
   snapshot), `scrollback_vt` (scrollback lines as VT bytes),
@@ -72,6 +73,17 @@ cargo test -p baud-vt                       # fallback only, no Zig
 cargo test -p baud-vt --features ghostty    # both backends, needs Zig 0.17
 cargo run --release -p baud-vt --features ghostty --example throughput
 ```
+
+## Selecting
+
+A client's terminal selects text for a pointer: by cell, word or line,
+or a rectangle, over the screen and its scrollback. `src/select.rs` holds
+all of it, so both backends select the same; a backend only keeps the two
+end cells where their text is (libghostty-vt's tracked grid references,
+alacritty's own selection) as lines scroll and are trimmed. What is
+selected on the screen is compared with what is there each time the screen
+is read, and the selection goes once its text is written over, so a copy
+is always what the highlight shows.
 
 ## Input
 

@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection as TermSelection, SelectionType};
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorStyle, NamedColor, Processor, Timeout};
 
 use crate::input::{self, MouseFormat, MouseTracking};
+use crate::select::{self, Lines, Pos, SelectBy, Selecting, ViewPoint};
 use crate::style::{self, Attrs, CursorShape, CursorView, StyledRow, StyledScreen, Underline};
 use crate::{
     Cell, Config, Cursor, InputModes, KeyEvent, MouseEvent, OscHandler, OscTap, PtyWriter, Replay,
@@ -76,6 +78,67 @@ pub struct AlacrittyTerminal {
     size: Size,
     /// The cell of the last mouse event encoded.
     mouse_cell: Option<(u16, u16)>,
+    selecting: Option<Selecting>,
+    /// The two cells the selection tracks are in the engine's own, which
+    /// puts them in order: whether each one's line and column come second.
+    tracked_after: (bool, bool),
+}
+
+impl Lines for AlacrittyTerminal {
+    fn grid_size(&self) -> Size {
+        self.size
+    }
+
+    fn history(&self) -> usize {
+        self.scrollback_len()
+    }
+
+    fn line(&self, line: usize) -> Row {
+        self.row(AlacrittyTerminal::line(self, line))
+    }
+
+    fn track(&mut self, cells: Option<(Pos, Pos)>, rectangular: bool) {
+        let Some((a, b)) = cells else {
+            self.term.selection = None;
+            return;
+        };
+        let (ty, first, last) = if rectangular {
+            self.tracked_after = (a.line > b.line, a.col > b.col);
+            (
+                SelectionType::Block,
+                Pos::new(a.line.min(b.line), a.col.min(b.col)),
+                Pos::new(a.line.max(b.line), a.col.max(b.col)),
+            )
+        } else {
+            self.tracked_after = (a > b, a > b);
+            (SelectionType::Simple, a.min(b), a.max(b))
+        };
+        let point =
+            |p: Pos| Point::new(AlacrittyTerminal::line(self, p.line), Column(p.col.into()));
+        let mut selection = TermSelection::new(ty, point(first), Side::Left);
+        selection.update(point(last), Side::Right);
+        self.term.selection = Some(selection);
+    }
+
+    fn tracked(&self) -> Option<(Pos, Pos)> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let history = self.scrollback_len() as i32;
+        let line = |l: Line| usize::try_from(l.0 + history).unwrap_or(0);
+        let col = |c: Column| u16::try_from(c.0).unwrap_or(u16::MAX);
+        let mut a = Pos::new(line(range.start.line), col(range.start.column));
+        let mut b = Pos::new(line(range.end.line), col(range.end.column));
+        if self.tracked_after.0 {
+            std::mem::swap(&mut a.line, &mut b.line);
+        }
+        if self.tracked_after.1 {
+            std::mem::swap(&mut a.col, &mut b.col);
+        }
+        Some((a, b))
+    }
+
+    fn selecting(&mut self) -> &mut Option<Selecting> {
+        &mut self.selecting
+    }
 }
 
 impl AlacrittyTerminal {
@@ -324,6 +387,8 @@ impl Terminal for AlacrittyTerminal {
             pty_writer: None,
             size,
             mouse_cell: None,
+            selecting: None,
+            tracked_after: (false, false),
         }
     }
 
@@ -353,6 +418,9 @@ impl Terminal for AlacrittyTerminal {
 
     fn resize(&mut self, size: Size) {
         let size = clamp_size(size);
+        if size.cols != self.size.cols {
+            select::clear(self);
+        }
         self.term.resize(Dims(size));
         self.size = size;
     }
@@ -384,6 +452,8 @@ impl Terminal for AlacrittyTerminal {
         let scroll = scroll.min(self.scrollback_len());
         out.reset(self.size);
         out.scroll = scroll;
+        select::check(self);
+        out.selection = select::in_view(self, scroll);
         for (y, row) in out.rows.iter_mut().enumerate() {
             self.styled_row(Line(y as i32 - scroll as i32), row);
         }
@@ -414,6 +484,22 @@ impl Terminal for AlacrittyTerminal {
         };
         // alacritty_terminal has no reverse video mode (DECSCNM).
         out.reverse_video = false;
+    }
+
+    fn select(&mut self, at: ViewPoint, by: SelectBy, rectangular: bool) {
+        select::start(self, at, by, rectangular);
+    }
+
+    fn extend_selection(&mut self, to: ViewPoint) {
+        select::extend(self, to);
+    }
+
+    fn clear_selection(&mut self) {
+        select::clear(self);
+    }
+
+    fn selection_text(&mut self) -> Option<String> {
+        select::text(self)
     }
 
     fn scrollback_len(&self) -> usize {

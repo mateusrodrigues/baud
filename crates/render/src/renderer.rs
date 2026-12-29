@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use baud_vt::{Attrs, Color, CursorShape, Rgb, Size, Style, StyledScreen, Underline};
+use baud_vt::{Attrs, Color, CursorShape, Rgb, Selection, Size, Style, StyledScreen, Underline};
 use bytemuck::{Pod, Zeroable};
 
 use crate::atlas::{Atlas, Full, Key, Slot};
@@ -10,47 +10,6 @@ use crate::font::{CellMetrics, Error, FontConfig, Fonts};
 use crate::raster::{self, Rasterizer, Sprite};
 use crate::shape::Shaper;
 use crate::theme::Theme;
-
-/// A cell of the view: column and row, from the top left.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CellPoint {
-    pub row: u16,
-    pub col: u16,
-}
-
-impl CellPoint {
-    pub const fn new(col: u16, row: u16) -> Self {
-        Self { row, col }
-    }
-}
-
-/// Selected cells, in the view's coordinates: from `start` to `end`, both
-/// included, in either order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Selection {
-    pub start: CellPoint,
-    pub end: CellPoint,
-    /// A rectangle of cells, rather than running from line to line.
-    pub rectangular: bool,
-}
-
-impl Selection {
-    pub fn contains(&self, col: u16, row: u16) -> bool {
-        let (a, b) = if self.start <= self.end {
-            (self.start, self.end)
-        } else {
-            (self.end, self.start)
-        };
-        if row < a.row || row > b.row {
-            return false;
-        }
-        if self.rectangular {
-            let (l, r) = (a.col.min(b.col), a.col.max(b.col));
-            return (l..=r).contains(&col);
-        }
-        (row > a.row || col >= a.col) && (row < b.row || col <= b.col)
-    }
-}
 
 /// What to draw, and where.
 #[derive(Clone, Copy, Debug)]
@@ -757,38 +716,6 @@ fn push_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn selection_runs_line_to_line() {
-        let s = Selection {
-            start: CellPoint::new(5, 1),
-            end: CellPoint::new(2, 3),
-            rectangular: false,
-        };
-        assert!(!s.contains(4, 1));
-        assert!(s.contains(5, 1) && s.contains(79, 1));
-        assert!(s.contains(0, 2));
-        assert!(s.contains(2, 3) && !s.contains(3, 3));
-        assert!(!s.contains(0, 0) && !s.contains(0, 4));
-        // Either order.
-        let r = Selection {
-            start: s.end,
-            end: s.start,
-            ..s
-        };
-        assert!(r.contains(5, 1) && !r.contains(3, 3));
-    }
-
-    #[test]
-    fn rectangular_selection() {
-        let s = Selection {
-            start: CellPoint::new(5, 1),
-            end: CellPoint::new(2, 3),
-            rectangular: true,
-        };
-        assert!(s.contains(2, 1) && s.contains(5, 3) && s.contains(3, 2));
-        assert!(!s.contains(6, 2) && !s.contains(1, 2));
-    }
 
     #[test]
     fn cell_colors_follow_attributes() {

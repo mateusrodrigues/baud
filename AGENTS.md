@@ -164,8 +164,10 @@ Push relay and distro packaging live in separate repos.
 - `crates/vt` (`baud-vt`): the VT engine behind the `Terminal` trait:
   libghostty-vt (feature `ghostty`, needs Zig) and the `alacritty_terminal`
   fallback (default). It also encodes a client's input (keys, mouse,
-  pastes, focus) for the terminal's modes, and reads what a person sees
-  with styles (`styled_screen`), the renderer's input. See its README.
+  pastes, focus) for the terminal's modes, selects text with the pointer
+  (`select`, the same on both backends), and reads what a person sees
+  with styles and the selection (`styled_screen`), the renderer's input.
+  See its README.
 - `crates/render` (`baud-render`): the terminal renderer every shell
   embeds, part of the client core but its own crate so the CLI doesn't
   build wgpu: draws a `StyledScreen` with wgpu into a texture view the
@@ -189,10 +191,11 @@ Outside the crates:
   member that builds to a stub off Linux: one window on a session of the
   local server, showing its focused pane (`terminal`: the widget, drawn
   offscreen with `baud-render` and handed to GTK as a texture (`gpu`),
-  with keys from scan codes (`keys`) and the input method), the
-  connection shown in place (`app`), and the desktop's monospace font and
-  dark style (`desktop`). Building it needs the GTK 4 (4.14 or later) and
-  libadwaita (1.5 or later) development files. See its README.
+  with keys from scan codes (`keys`), the input method, and selecting,
+  copying and pasting), the connection shown in place (`app`), and the
+  desktop's monospace font and dark style (`desktop`). Building it needs
+  the GTK 4 (4.14 or later) and libadwaita (1.5 or later) development
+  files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors, and
   `scopes.md`, the table of every method against every scope, generated

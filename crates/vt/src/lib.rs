@@ -27,6 +27,8 @@
 
 mod input;
 mod osc;
+#[cfg_attr(not(any(feature = "alacritty", feature = "ghostty")), allow(dead_code))]
+mod select;
 mod style;
 
 use std::ops::Range;
@@ -38,9 +40,10 @@ mod ghostty;
 
 pub use input::{InputModes, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent};
 pub use osc::{DEFAULT_MAX_OSC_LEN, MAX_PENDING, Osc, OscTap, OscTerminator};
+pub use select::{SelectBy, ViewPoint};
 pub use style::{
-    Attrs, Color, CursorShape, CursorView, Rgb, Style, StyledCell, StyledRow, StyledScreen,
-    Underline,
+    Attrs, CellPoint, Color, CursorShape, CursorView, Rgb, Selection, Style, StyledCell, StyledRow,
+    StyledScreen, Underline,
 };
 
 /// Replay bytes that wrap a line ending in the spacer a wide character that
@@ -217,8 +220,32 @@ pub trait Terminal {
     /// scrollback stops at its oldest line.
     ///
     /// The cursor is the screen's, moved down with it; it isn't visible
-    /// once it has scrolled out of view.
+    /// once it has scrolled out of view. The selection is what
+    /// [`select`](Self::select) made, if some of it is in view.
     fn styled_screen(&mut self, scroll: usize, out: &mut StyledScreen);
+
+    /// Starts selecting text at `at`, in place of any other selection: the
+    /// person pressed there. By cell nothing is selected until
+    /// [`extend_selection`](Self::extend_selection) moves the end; by word
+    /// or line, the one there is selected at once. `rectangular` selects a
+    /// block of cells instead of running from line to line, by cell only.
+    ///
+    /// The selection stays on its text as the screen scrolls. It goes away
+    /// when that text changes, when the program switches to or from the
+    /// alternate screen and when the terminal gets another width.
+    fn select(&mut self, at: ViewPoint, by: SelectBy, rectangular: bool);
+
+    /// Moves the end of the selection to `to`: the pointer was dragged
+    /// there. Does nothing if there is no selection.
+    fn extend_selection(&mut self, to: ViewPoint);
+
+    fn clear_selection(&mut self);
+
+    /// The text selected, for the clipboard: soft-wrapped lines are joined,
+    /// other lines end in a newline, but for the last, and the blanks after
+    /// a line's text are left out. `None` if nothing is selected, or only
+    /// such blanks.
+    fn selection_text(&mut self) -> Option<String>;
 
     /// Lines of scrollback above the active screen, at most
     /// [`Config::scrollback_lines`]: the lines [`scrollback`] can read.

@@ -51,6 +51,7 @@ mod renderer;
 mod shape;
 pub mod theme;
 
+pub use baud_vt::{CellPoint, Selection};
 pub use font::{CellMetrics, Error, FontConfig, Fonts};
-pub use renderer::{CellPoint, Renderer, Selection, View};
+pub use renderer::{Renderer, View};
 pub use theme::Theme;

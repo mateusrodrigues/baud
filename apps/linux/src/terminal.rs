@@ -13,7 +13,8 @@ use std::time::Duration;
 use baud_client_core::BlockId;
 use baud_client_core::client::Client;
 use baud_client_core::vt::{
-    InputModes, KeyAction, KeyEvent, MouseAction, MouseButton, MouseEvent, StyledScreen,
+    InputModes, KeyAction, KeyEvent, MouseAction, MouseButton, MouseEvent, SelectBy, StyledScreen,
+    Terminal, ViewPoint,
 };
 use baud_proto::methods::session::CellSize;
 use baud_render::{FontConfig, Renderer, Theme, View};
@@ -29,6 +30,10 @@ const PADDING: f64 = 4.0;
 
 /// How long each half of a blinking cursor's blink lasts.
 const BLINK: Duration = Duration::from_millis(600);
+
+/// How often the view scrolls while text is selected past its top or
+/// bottom edge.
+const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
 /// Lines a wheel notch scrolls the scrollback.
 const WHEEL_LINES: usize = 3;
@@ -69,10 +74,12 @@ impl TerminalView {
             render: true,
             texture: None,
             scroll: 0,
+            history: 0,
             blink_on: true,
             grid: None,
             pressed: HashSet::new(),
             held: None,
+            selecting: false,
             scroll_left: 0.0,
             pointer: (0.0, 0.0),
             im: im.clone(),
@@ -102,6 +109,7 @@ impl TerminalView {
             i.block = block;
             i.has_screen = false;
             i.scroll = 0;
+            i.selecting = false;
             i.fetch = true;
             i.render = true;
         });
@@ -144,9 +152,30 @@ impl TerminalView {
         self.queue_draw();
     }
 
+    /// Copies the selected text to the clipboard. Without any, the
+    /// clipboard keeps what it has.
+    pub fn copy_clipboard(&self) {
+        if let Some(text) = self.selected_text() {
+            self.clipboard().set_text(&text);
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        self.with(|i| {
+            let block = i.block.clone()?;
+            i.client.with(move |e| e.selection_text(&block))
+        })
+        // GLib would cut the text at a NUL; a terminal's cells have none.
+        .filter(|t| !t.contains('\0'))
+    }
+
     /// Pastes the clipboard into the pane.
     pub fn paste_clipboard(&self) {
-        let clipboard = self.clipboard();
+        self.paste_from(&self.clipboard());
+    }
+
+    fn paste_from(&self, clipboard: &gdk::Clipboard) {
+        let clipboard = clipboard.clone();
         let view = self.downgrade();
         glib::spawn_future_local(async move {
             let Ok(Some(text)) = clipboard.read_text_future().await else {
@@ -237,11 +266,21 @@ impl TerminalView {
                 return;
             };
             let mut screen = i.screen.take().unwrap_or_default();
-            let scroll = i.scroll;
-            let (screen, modes) = i.client.with(move |e| {
+            let (mut scroll, before) = (i.scroll, i.history);
+            let (screen, modes, history) = i.client.with(move |e| {
+                let history = e
+                    .pane(&block)
+                    .and_then(|p| p.terminal)
+                    .map_or(0, Terminal::scrollback_len);
+                // Scrolled back, the view stays on what it shows as lines
+                // go by below it.
+                if scroll > 0 {
+                    scroll += history.saturating_sub(before);
+                }
                 let modes = e.styled_screen(&block, scroll, &mut screen);
-                (screen, modes)
+                (screen, modes, history)
             });
+            i.history = history;
             i.has_screen = modes.is_some();
             i.modes = modes.unwrap_or_default();
             // Scrolling back past the oldest line stops there.
@@ -276,7 +315,7 @@ impl TerminalView {
                     origin: (pad, pad),
                     focused,
                     cursor_blink_on: i.blink_on,
-                    selection: None,
+                    selection: screen.selection,
                 };
                 let r = gpu::Target::draw(&mut i.target, &i.gpu, &mut i.renderer, &view)
                     .map(|t| i.texture = Some(t));
@@ -392,16 +431,22 @@ impl TerminalView {
         let click = gtk::GestureClick::new();
         click.set_button(0);
         let view = self.downgrade();
-        click.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |g, clicks, x, y| {
             if let Some(view) = view.upgrade() {
                 view.grab_focus();
-                view.button(g, x, y, MouseAction::Press);
+                view.pressed(g, clicks, x, y);
             }
         });
         let view = self.downgrade();
         click.connect_released(move |g, _, x, y| {
             if let Some(view) = view.upgrade() {
-                view.button(g, x, y, MouseAction::Release);
+                view.released(g, x, y);
+            }
+        });
+        let view = self.downgrade();
+        click.connect_cancel(move |_, _| {
+            if let Some(view) = view.upgrade() {
+                view.with(|i| (i.held, i.selecting) = (None, false));
             }
         });
         self.add_controller(click);
@@ -460,9 +505,10 @@ impl TerminalView {
                     self.paste_clipboard();
                     return glib::Propagation::Stop;
                 }
-                // Copying needs a selection, which comes later. Taken here
-                // so that habit doesn't send Ctrl+C to the program.
-                gdk::Key::c => return glib::Propagation::Stop,
+                gdk::Key::c => {
+                    self.copy_clipboard();
+                    return glib::Propagation::Stop;
+                }
                 _ => {}
             }
         }
@@ -610,52 +656,141 @@ impl TerminalView {
         })
     }
 
-    fn button(&self, gesture: &gtk::GestureClick, x: f64, y: f64, action: MouseAction) {
-        let button = match gesture.current_button() {
-            1 => MouseButton::Left,
-            2 => MouseButton::Middle,
-            3 => MouseButton::Right,
-            8 => MouseButton::Back,
-            9 => MouseButton::Forward,
-            _ => return,
+    /// A button was pressed for the `clicks`th time in a row.
+    fn pressed(&self, gesture: &gtk::GestureClick, clicks: i32, x: f64, y: f64) {
+        let Some(button) = mouse_button(gesture.current_button()) else {
+            return;
         };
-        self.with(|i| {
-            i.held = match action {
-                MouseAction::Press => Some(button),
-                _ => None,
-            }
-        });
-        // Without mouse reporting a click is the app's: selection comes
-        // later.
-        if !self.with(|i| i.modes.mouse) {
+        let state = gesture.current_event_state();
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        // Shift keeps a click from a program that takes the mouse.
+        if self.with(|i| i.modes.mouse) && !shift {
+            self.with(|i| i.held = Some(button));
+            self.report_mouse(MouseAction::Press, Some(button), state, x, y);
             return;
         }
-        if let Some((block, ev)) =
-            self.mouse_event(action, Some(button), gesture.current_event_state(), x, y)
-        {
-            self.with(|i| i.client.mouse(block, ev));
+        match button {
+            MouseButton::Left => {
+                let at = self.view_point(x, y);
+                let by = match (clicks - 1) % 3 {
+                    0 => SelectBy::Cell,
+                    1 => SelectBy::Word,
+                    _ => SelectBy::Line,
+                };
+                self.with(|i| {
+                    let Some(block) = i.block.clone() else { return };
+                    i.selecting = true;
+                    let selected = i.screen.as_ref().is_some_and(|s| s.selection.is_some());
+                    if shift && clicks == 1 && selected {
+                        i.client.extend_selection(block, at);
+                    } else {
+                        let block_of_cells = state.contains(gdk::ModifierType::CONTROL_MASK);
+                        i.client.select(block, at, by, block_of_cells);
+                    }
+                });
+            }
+            MouseButton::Middle if self.settings().is_gtk_enable_primary_paste() => {
+                self.paste_from(&self.primary_clipboard());
+            }
+            _ => {}
+        }
+    }
+
+    /// A button was released. It goes where its press went.
+    fn released(&self, gesture: &gtk::GestureClick, x: f64, y: f64) {
+        let Some(button) = mouse_button(gesture.current_button()) else {
+            return;
+        };
+        if button == MouseButton::Left && self.with(|i| std::mem::take(&mut i.selecting)) {
+            // What is selected is what a middle click pastes.
+            if let Some(text) = self.selected_text() {
+                self.primary_clipboard().set_text(&text);
+            }
+            return;
+        }
+        if self.with(|i| i.held.take()).is_some() {
+            let state = gesture.current_event_state();
+            self.report_mouse(MouseAction::Release, Some(button), state, x, y);
         }
     }
 
     fn motion(&self, controller: &gtk::EventControllerMotion, x: f64, y: f64) {
-        let (mouse, held) = self.with(|i| {
+        let (mouse, held, selecting) = self.with(|i| {
             i.pointer = (x, y);
-            (i.modes.mouse, i.held)
+            (i.modes.mouse, i.held, i.selecting)
         });
-        if !mouse {
-            return;
+        if selecting {
+            self.drag_selection();
+        } else if mouse {
+            // The terminal's encoder reports only the motions its mode
+            // asks for.
+            let state = controller.current_event_state();
+            self.report_mouse(MouseAction::Motion, held, state, x, y);
         }
-        // The terminal's encoder reports only the motions its mode asks
-        // for.
-        if let Some((block, ev)) = self.mouse_event(
-            MouseAction::Motion,
-            held,
-            controller.current_event_state(),
-            x,
-            y,
-        ) {
+    }
+
+    fn report_mouse(
+        &self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        state: gdk::ModifierType,
+        x: f64,
+        y: f64,
+    ) {
+        if let Some((block, ev)) = self.mouse_event(action, button, state, x, y) {
             self.with(|i| i.client.mouse(block, ev));
         }
+    }
+
+    /// The cell the pointer is on at (`x`, `y`) in the widget, for
+    /// selecting.
+    fn view_point(&self, x: f64, y: f64) -> ViewPoint {
+        self.with(|i| {
+            let m = i.renderer.metrics();
+            let cell = (f64::from(m.width.max(1)), f64::from(m.height.max(1)));
+            let pad = (PADDING * i.scale).round();
+            let at = (x * i.scale - pad, y * i.scale - pad);
+            ViewPoint {
+                scroll: i.scroll,
+                ..point_at(at, cell)
+            }
+        })
+    }
+
+    /// Moves the end of the selection to the pointer, and scrolls while it
+    /// is held past the top or bottom.
+    fn drag_selection(&self) {
+        let (x, y) = self.with(|i| i.pointer);
+        let to = self.view_point(x, y);
+        self.with(|i| {
+            if let Some(b) = &i.block {
+                i.client.extend_selection(b.clone(), to);
+            }
+        });
+        let imp = self.imp();
+        if past_edge(y, f64::from(self.height())) == 0 || imp.drag_scroll.borrow().is_some() {
+            return;
+        }
+        let view = self.downgrade();
+        let source = glib::timeout_add_local(DRAG_SCROLL, move || {
+            let Some(view) = view.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let ((_, y), selecting) = view.with(|i| (i.pointer, i.selecting));
+            let cell =
+                view.with(|i| f64::from(i.renderer.metrics().height.max(1)) / i.scale.max(0.1));
+            let past = past_edge(y, f64::from(view.height()));
+            if !selecting || past == 0 {
+                view.imp().drag_scroll.take();
+                return glib::ControlFlow::Break;
+            }
+            // Faster the further out it is.
+            let lines = (past.unsigned_abs() as f64 / cell).ceil().min(10.0) as isize;
+            view.scroll_back(if past < 0 { lines } else { -lines });
+            view.drag_selection();
+            glib::ControlFlow::Continue
+        });
+        imp.drag_scroll.replace(Some(source));
     }
 
     fn wheel(&self, controller: &gtk::EventControllerScroll, dy: f64) {
@@ -721,6 +856,43 @@ impl TerminalView {
     }
 }
 
+fn mouse_button(button: u32) -> Option<MouseButton> {
+    Some(match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        8 => MouseButton::Back,
+        9 => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+/// The cell `(x, y)` is in, both in pixels from the first cell of a grid of
+/// `cell`-sized ones. Outside the grid it is the nearest: the terminal knows
+/// where the grid ends.
+fn point_at((x, y): (f64, f64), cell: (f64, f64)) -> ViewPoint {
+    let col = (x / cell.0).max(0.0);
+    ViewPoint {
+        // Casts saturate.
+        col: col as u16,
+        row: (y / cell.1).max(0.0) as u16,
+        right: col.fract() >= 0.5 || col >= f64::from(u16::MAX),
+        scroll: 0,
+    }
+}
+
+/// How far `y` is above (negative) or below a view `height` tall, in whole
+/// pixels away from zero.
+fn past_edge(y: f64, height: f64) -> i32 {
+    if y < 0.0 {
+        y.floor() as i32
+    } else if y > height {
+        (y - height).ceil() as i32
+    } else {
+        0
+    }
+}
+
 /// Whether Num Lock is on, as the keyboard that sent `event` says.
 fn num_lock(event: &gdk::KeyEvent) -> bool {
     event.device().is_some_and(|d| d.is_num_locked())
@@ -759,13 +931,17 @@ pub struct Inner {
     texture: Option<gdk::MemoryTexture>,
     /// Lines the view is scrolled back.
     scroll: usize,
+    /// Lines of scrollback there were when `screen` was copied.
+    history: usize,
     blink_on: bool,
     /// The size last reported to the server.
     grid: Option<CellSize>,
     /// Keys held down, to tell a repeat from a press.
     pressed: HashSet<u32>,
-    /// The mouse button held down, for motion reports.
+    /// The mouse button held down whose press the program got.
     held: Option<MouseButton>,
+    /// The left button is held down to select text.
+    selecting: bool,
     /// Smooth scrolling not yet a whole step.
     scroll_left: f64,
     /// Where the pointer is over the widget, in logical pixels.
@@ -784,6 +960,8 @@ mod imp {
     pub struct TerminalView {
         pub inner: RefCell<Option<Inner>>,
         pub blink: RefCell<Option<glib::SourceId>>,
+        /// Scrolls while text is selected past an edge.
+        pub drag_scroll: RefCell<Option<glib::SourceId>>,
         /// A key press is being filtered through the input method.
         pub in_filter: Cell<bool>,
         /// What the input method committed while it was.
@@ -817,7 +995,10 @@ mod imp {
         }
 
         fn dispose(&self) {
-            if let Some(source) = self.blink.take() {
+            for source in [self.blink.take(), self.drag_scroll.take()]
+                .into_iter()
+                .flatten()
+            {
                 source.remove();
             }
             if let Some(inner) = self.inner.borrow_mut().as_mut()
@@ -856,5 +1037,33 @@ impl TerminalView {
     /// The last drawing failure, if any.
     pub fn error(&self) -> Option<String> {
         self.with(|i| i.error.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_is_on_a_half_of_a_cell() {
+        let at = |x, y| {
+            let p = point_at((x, y), (10.0, 20.0));
+            (p.col, p.row, p.right)
+        };
+        assert_eq!(at(0.0, 0.0), (0, 0, false));
+        assert_eq!(at(4.9, 19.9), (0, 0, false));
+        assert_eq!(at(5.0, 20.0), (0, 1, true));
+        assert_eq!(at(31.0, 45.0), (3, 2, false));
+        // Left of and above the grid is its edge.
+        assert_eq!(at(-7.0, -30.0), (0, 0, false));
+        assert_eq!(at(1e9, 1e9), (u16::MAX, u16::MAX, true));
+    }
+
+    #[test]
+    fn dragging_past_an_edge_scrolls() {
+        assert_eq!(past_edge(0.0, 100.0), 0);
+        assert_eq!(past_edge(100.0, 100.0), 0);
+        assert_eq!(past_edge(-0.5, 100.0), -1);
+        assert_eq!(past_edge(112.2, 100.0), 13);
     }
 }

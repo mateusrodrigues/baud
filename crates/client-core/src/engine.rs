@@ -49,7 +49,7 @@ use baud_proto::methods::{HelloResult, Method, NoParams, ServerNotification, eve
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
 use baud_vt::{
     Config, DefaultTerminal, InputModes, Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent,
-    Size, StyledScreen, Terminal,
+    SelectBy, Size, StyledScreen, Terminal, ViewPoint,
 };
 use serde_json::Value;
 
@@ -617,6 +617,16 @@ impl Engine {
         Some(terminal.input_modes())
     }
 
+    /// The text selected in a watched pane, to copy it
+    /// ([`Terminal::selection_text`]).
+    pub fn selection_text(&mut self, block: &BlockId) -> Option<String> {
+        self.panes
+            .get_mut(block)?
+            .terminal
+            .as_mut()?
+            .selection_text()
+    }
+
     // ---- For the shell: doing ----
 
     /// The person asked to connect now, or the network came back.
@@ -760,6 +770,30 @@ impl Engine {
         };
         self.out.extend(stream.input(&bytes));
         true
+    }
+
+    /// The person pressed the pointer on a pane to select text there
+    /// ([`Terminal::select`]). The selection is this client's alone, and
+    /// comes with the pane's [`styled_screen`](Self::styled_screen). It
+    /// goes when a snapshot replaces the terminal.
+    pub fn select(&mut self, block: &BlockId, at: ViewPoint, by: SelectBy, rectangular: bool) {
+        self.change_selection(block, |t| t.select(at, by, rectangular));
+    }
+
+    /// The pointer was dragged to `to` ([`Terminal::extend_selection`]).
+    pub fn extend_selection(&mut self, block: &BlockId, to: ViewPoint) {
+        self.change_selection(block, |t| t.extend_selection(to));
+    }
+
+    pub fn clear_selection(&mut self, block: &BlockId) {
+        self.change_selection(block, Terminal::clear_selection);
+    }
+
+    fn change_selection(&mut self, block: &BlockId, f: impl FnOnce(&mut DefaultTerminal)) {
+        if let Some(t) = self.panes.get_mut(block).and_then(|p| p.terminal.as_mut()) {
+            f(t);
+            self.pane_changed(block);
+        }
     }
 
     /// The pane got or lost keyboard focus. Its program is told if it
