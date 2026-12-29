@@ -11,6 +11,10 @@ tabbar tab spinner,
 tabbar tab indicator {
   background: #f0a43a;
 }
+.sessions image,
+.sidebar-toggle .mark {
+  color: #9aa3a8;
+}
 .session-note.needs-you {
   color: #f0a43a;
 }
@@ -19,7 +23,4 @@ tabbar tab indicator {
 }
 .picker row.blocked:selected {
   background-color: mix(#33260f, #f0a43a, 0.22);
-}
-.picker image {
-  color: #9aa3a8;
 }
