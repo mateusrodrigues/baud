@@ -6,12 +6,18 @@
 //! the key.
 
 use baud_proto::methods::session::Direction;
-use gtk::gio;
 use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
 
 /// Something the person can do in a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    NewSession,
+    CloseSession,
+    RenameSession,
+    NextSession,
+    PreviousSession,
+    ToggleSidebar,
     NewTab,
     CloseTab,
     NextTab,
@@ -46,6 +52,46 @@ const fn entry(
         accel,
     }
 }
+
+/// Those of a session are its tabs' with Alt, but for a new one.
+const SESSIONS: &[Entry] = &[
+    entry(
+        Action::NewSession,
+        "new-session",
+        "New Session",
+        "<Ctrl><Shift>n",
+    ),
+    entry(
+        Action::CloseSession,
+        "close-session",
+        "Close Session",
+        "<Ctrl><Shift><Alt>q",
+    ),
+    entry(
+        Action::RenameSession,
+        "rename-session",
+        "Rename Session…",
+        "<Ctrl><Shift><Alt>r",
+    ),
+    entry(
+        Action::NextSession,
+        "next-session",
+        "Next Session",
+        "<Ctrl><Shift><Alt>Page_Down",
+    ),
+    entry(
+        Action::PreviousSession,
+        "previous-session",
+        "Previous Session",
+        "<Ctrl><Shift><Alt>Page_Up",
+    ),
+    entry(
+        Action::ToggleSidebar,
+        "toggle-sidebar",
+        "Show or Hide the Sidebar",
+        "<Ctrl><Shift>b",
+    ),
+];
 
 const TABS: &[Entry] = &[
     entry(Action::NewTab, "new-tab", "New Tab", "<Ctrl><Shift>t"),
@@ -153,7 +199,9 @@ const PANE_KEYS: &[(&str, &str)] = &[
 ];
 
 pub fn entries() -> impl Iterator<Item = &'static Entry> {
-    TABS.iter()
+    SESSIONS
+        .iter()
+        .chain(TABS)
         .chain(PANES)
         .chain(TEXT)
         .chain(std::iter::once(&ABOUT))
@@ -171,8 +219,14 @@ pub fn set_shortcuts(app: &impl IsA<gtk::Application>) {
 pub fn main_menu() -> gio::Menu {
     use Action::*;
     let menu = menu(&[
-        &[NewTab, Split(Direction::Right), Split(Direction::Down)],
-        &[ClosePane, CloseTab],
+        &[
+            NewSession,
+            NewTab,
+            Split(Direction::Right),
+            Split(Direction::Down),
+        ],
+        &[RenameSession],
+        &[ClosePane, CloseTab, CloseSession],
     ]);
     let options = gio::Menu::new();
     options.append(
@@ -215,6 +269,54 @@ fn append(menu: &gio::Menu, action: Action) {
     }
 }
 
+/// A button for an action, in a header bar.
+pub fn button(icon: &str, action: Action) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name(icon)
+        // The keyboard stays with the pane.
+        .focus_on_click(false)
+        .build();
+    if let Some(e) = entries().find(|e| e.action == action) {
+        button.set_tooltip_text(Some(e.title));
+        button.set_action_name(Some(&format!("win.{}", e.name)));
+    }
+    button
+}
+
+/// Shows a menu at a point in a widget.
+pub fn popup(widget: &impl IsA<gtk::Widget>, menu: &gio::Menu, x: f64, y: f64) -> gtk::PopoverMenu {
+    let menu = gtk::PopoverMenu::from_model(Some(menu));
+    menu.set_parent(widget);
+    menu.set_has_arrow(false);
+    menu.set_halign(gtk::Align::Start);
+    menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    // Once the chosen item's action has run: it is found through the menu.
+    menu.connect_closed(|m| {
+        let m = m.clone();
+        glib::idle_add_local_once(move || remove(&m));
+    });
+    // GTK adds the lines between sections when it is next idle, and doesn't
+    // make a menu on screen larger for them.
+    let shown = menu.clone();
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        // The widget may have gone since.
+        if shown.parent().is_some_and(|p| p.is_mapped()) {
+            shown.popup();
+        } else {
+            remove(&shown);
+        }
+        glib::ControlFlow::Break
+    });
+    menu
+}
+
+/// Takes a menu off its widget, unless the widget went first.
+fn remove(menu: &gtk::PopoverMenu) {
+    if menu.parent().is_some() {
+        menu.unparent();
+    }
+}
+
 /// The window that lists every shortcut.
 pub fn shortcuts_window() -> Option<gtk::ShortcutsWindow> {
     let builder = gtk::Builder::from_string(&shortcuts_ui());
@@ -222,7 +324,12 @@ pub fn shortcuts_window() -> Option<gtk::ShortcutsWindow> {
 }
 
 fn shortcuts_ui() -> String {
-    let groups = [("Tabs", TABS), ("Panes", PANES), ("Text", TEXT)];
+    let groups = [
+        ("Sessions", SESSIONS),
+        ("Tabs", TABS),
+        ("Panes", PANES),
+        ("Text", TEXT),
+    ];
     let mut ui = String::from(
         "<interface><object class=\"GtkShortcutsWindow\" id=\"shortcuts\">\
          <property name=\"modal\">1</property><child>\
@@ -280,7 +387,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [3, 2, 1, 2]);
+        assert_eq!(count(main_menu()), [4, 1, 3, 1, 2]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }

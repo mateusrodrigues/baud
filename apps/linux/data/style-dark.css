@@ -1,10 +1,16 @@
 /* Over style.css: the dark colours. */
-tabbar tab {
+tabbar tab,
+.sessions,
+.sidebar-toggle {
   -gtk-icon-palette: success #9aa3a8, warning #f0a43a, error #f2716d;
 }
-tabbar tab spinner {
+tabbar tab spinner,
+.sessions spinner {
   color: #2ec4b0;
 }
 tabbar tab indicator {
   background: #f0a43a;
+}
+.session-note.needs-you {
+  color: #f0a43a;
 }
