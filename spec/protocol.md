@@ -198,6 +198,36 @@ server closes the connection. A connection that asked for frames in
 right after the handshake's response line; the SSH bridge carries the same
 bytes.
 
+### SSH bridge
+
+A client reaches a server on another machine through the user's own ssh: it
+runs `ssh [options] -- [user@]host '<command> proxy'`, where `<command>`
+starts Baud's CLI there (`baud` unless the client is told otherwise), with
+`--server=NAME` added for a server other than `default`. `baud proxy`
+connects to that machine's local socket, checks the server's uid as any
+local client does, and passes bytes between it and its own stdin and stdout,
+both ways, without reading them. The client then does the version handshake
+with the server through it, as on the local socket: the bytes are the same.
+
+- ssh authenticates the person; Baud adds nothing to it. The server sees a
+  local client of the user ssh logged in as, so that connection has `full`
+  access.
+- The destination comes after `--`, and a client MUST refuse one that
+  starts with `-` (in the user part or the host part), so it can never be
+  read as an ssh option.
+- The client asks for no terminal (`-T`). Anything a shell startup file
+  prints on stdout there comes before the handshake's answer and breaks
+  it; clients say so.
+- `baud proxy` ends when the server closes the socket. When its stdin
+  ends, it shuts the socket's write side and waits for the server to close,
+  so answers to what came last still get out. It prints nothing of its own
+  on stdout; failures go to stderr with the CLI's exit codes (4: no server
+  listening there).
+- Clients tell failures that dialing again won't fix (ssh refused the login
+  or the host key, exit status 126 or 127 for a `baud` that is missing or
+  can't run, text before the handshake) from those that may pass (no
+  server running yet, a dropped network), and stop dialing on the former.
+
 ## Connection lifecycle
 
 1. The transport connects and authenticates (or, locally, the server checks

@@ -1,8 +1,9 @@
-//! The `baud` command-line interface: a client of a local server's control
+//! The `baud` command-line interface: a client of a server's control
 //! plane.
 //!
-//! Every verb connects to the server's Unix socket, does the `server.hello`
-//! handshake and makes its calls. `--json` prints the call's result as one
+//! Every verb connects to the server's Unix socket, or with `--host` runs
+//! `ssh host baud proxy` to reach one on another machine, does the
+//! `server.hello` handshake and makes its calls. `--json` prints the call's result as one
 //! line of JSON on stdout, in the shape `baud api describe` gives for the
 //! method; without it the output is for people and may change. Errors go to
 //! stderr (as JSON with `--json`), and the exit status says what kind of
@@ -14,7 +15,8 @@
 //! [`attach`].
 //!
 //! `baud devices` and `baud server rotate-key` manage the devices the
-//! server trusts and its host key ([`devices`]).
+//! server trusts and its host key ([`devices`]). `baud proxy` is the other
+//! end of `--host` ([`proxy`]).
 
 #[cfg(unix)]
 mod attach;
@@ -26,6 +28,8 @@ mod devices;
 mod failure;
 #[cfg(unix)]
 mod human;
+#[cfg(unix)]
+mod proxy;
 #[cfg(unix)]
 mod verbs;
 
@@ -58,7 +62,9 @@ mod cli {
     use serde::Serialize;
     use serde_json::Value;
 
-    use crate::client::Client;
+    use baud_client_core::link::ssh::SshTarget;
+
+    use crate::client::{Client, Target};
     use crate::devices::{self, DevicesCommand, ServerCommand};
     use crate::failure::{EXIT_USAGE, Failure};
     use crate::{human, verbs};
@@ -107,6 +113,14 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// ~/Library/Application Support/baud/run on macOS]
         #[arg(long, global = true, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
+        /// Reach a server on another machine with ssh, which runs `baud
+        /// proxy` there: ssh://[user@]host[:port], or [user@]host
+        #[arg(long, short = 'H', global = true, value_name = "TARGET")]
+        host: Option<String>,
+        /// With --host, the command that runs baud there, for when it isn't
+        /// on the PATH of non-interactive shells [default: baud]
+        #[arg(long, global = true, value_name = "COMMAND", requires = "host")]
+        remote_command: Option<String>,
     }
 
     #[derive(Subcommand)]
@@ -139,6 +153,9 @@ With --json, a result is one line of JSON on stdout, shaped as
         Server(ServerCommand),
         /// Use a session in this terminal, until the detach key (Ctrl-\)
         Attach(crate::attach::AttachArgs),
+        /// Pass stdin and stdout through to the server's socket: what
+        /// `--host` runs over ssh
+        Proxy,
     }
 
     #[derive(Subcommand)]
@@ -348,6 +365,8 @@ With --json, a result is one line of JSON on stdout, shaped as
             json,
             server,
             runtime_dir,
+            host,
+            remote_command,
         } = cli.global;
         // Check what we can before touching the server.
         if !local::is_valid_server_name(&server) {
@@ -365,6 +384,33 @@ With --json, a result is one line of JSON on stdout, shaped as
             Command::Send(args) => Some(args.text()?),
             _ => None,
         };
+        if let Some(host) = host {
+            if matches!(cli.command, Command::Proxy) {
+                return Err(Failure::Usage(
+                    "baud proxy is the end that --host reaches; it takes no --host".into(),
+                ));
+            }
+            if runtime_dir.is_some() {
+                return Err(Failure::Usage(
+                    "--runtime-dir names a directory on this machine; with --host, baud on the \
+                     other one finds its own"
+                        .into(),
+                ));
+            }
+            let mut target =
+                SshTarget::parse(&host).map_err(|e| Failure::Usage(format!("--host: {e}")))?;
+            target.server = (server != local::DEFAULT_SERVER).then_some(server);
+            if let Some(command) = remote_command {
+                target.remote_command = command;
+            }
+            return connect_and_run(
+                cli.command,
+                &Target::Ssh(target),
+                json,
+                api_params,
+                send_text,
+            );
+        }
         let runtime_dir = match runtime_dir {
             Some(dir) if dir.is_absolute() => dir,
             Some(dir) => {
@@ -384,20 +430,40 @@ With --json, a result is one line of JSON on stdout, shaped as
             })?,
         };
         let socket = local::socket_path(&runtime_dir, &server);
+        if let Command::Proxy = cli.command {
+            return crate::proxy::run(&socket).map(|()| Done::from(String::new()));
+        }
+        connect_and_run(
+            cli.command,
+            &Target::Local(socket),
+            json,
+            api_params,
+            send_text,
+        )
+    }
+
+    /// Connects to the server at `target` and runs the command there.
+    fn connect_and_run(
+        command: Command,
+        target: &Target,
+        json: bool,
+        api_params: Option<Value>,
+        send_text: Option<String>,
+    ) -> Result<Done, Failure> {
         // `attach` makes its own connection, with frames.
-        if let Command::Attach(args) = cli.command {
-            return crate::attach::run(&socket, json, args).map(Done::from);
+        if let Command::Attach(args) = command {
+            return crate::attach::run(target, json, args).map(Done::from);
         }
         // Verbs that follow events need a frames connection.
-        let framing = match &cli.command {
+        let framing = match &command {
             Command::Wait { .. } | Command::Events(_) => Framing::Frames,
             Command::Run(args) if args.wait => Framing::Frames,
             _ => Framing::Lines,
         };
-        let (mut client, _hello) = Client::connect(&socket, framing)?;
+        let (mut client, _hello) = Client::connect(target, framing)?;
         let out = Output { json };
 
-        let stdout = match cli.command {
+        let stdout = match command {
             Command::Run(args) => return verbs::run(&mut client, json, args),
             Command::Wait { block } => return verbs::wait(&mut client, json, block),
             Command::Capture(args) => verbs::capture(&mut client, json, args)?,
@@ -407,9 +473,9 @@ With --json, a result is one line of JSON on stdout, shaped as
             }
             Command::Events(args) => return verbs::events(&mut client, json, args),
             Command::Api(_) | Command::Session(_) | Command::Devices(_) | Command::Server(_) => {
-                commands(&mut client, &out, cli.command, api_params)?
+                commands(&mut client, &out, command, api_params)?
             }
-            Command::Attach(_) => unreachable!("handled above"),
+            Command::Attach(_) | Command::Proxy => unreachable!("handled above"),
         };
         Ok(stdout.into())
     }

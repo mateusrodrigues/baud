@@ -89,8 +89,10 @@ Push relay and distro packaging live in separate repos.
   held while the connection is being made again), and what survives a lost
   connection. `client` runs it on threads, `connection` decides when to
   dial and back off, `link` is a connection past its handshake (the local
-  socket in `link::local`, which the CLI connects with too; other
-  transports plug in as a `Dial`), and `pane` is one pane's stream:
+  socket in `link::local`, which the CLI connects with too; ssh to
+  another machine in `link::ssh`, which runs `ssh host baud proxy` and
+  talks through its stdio; other transports plug in as a `Dial`), and
+  `pane` is one pane's stream:
   snapshots, offsets, acks, input frames (`baud attach` runs on it too).
   `status` is program status: the view model clients build from the
   server's status events (per-block records, the block, window and session
@@ -146,10 +148,13 @@ Push relay and distro packaging live in separate repos.
   control plane: `run`, `wait`, `capture`, `send`, `events`,
   `api list|describe|call`, the `session` verbs, and `devices` and
   `server rotate-key` (`devices`), with `--json` and the exit status
-  contract (see its README), and `attach`, which shows a session's
-  focused block in the current terminal (raw mode, viewport reports, a
-  text view when the sizes differ). Its tests run
-  the binary against a daemon started in the test process.
+  contract (see its README); `--host` runs any of them against a server
+  on another machine through ssh, and `proxy` is the end that ssh runs
+  there (`proxy`, passing bytes to the local socket); and `attach`,
+  which shows a session's focused block in the current terminal (raw
+  mode, viewport reports, a text view when the sizes differ). Its tests
+  run the binary against a daemon started in the test process, `--host`
+  through a stand-in for ssh.
 - `crates/netsim` (`baud-netsim`): user-space network simulator (delay,
   jitter, loss, bandwidth cap per direction; no root needed), for UDP and
   for byte streams on a Unix socket (`stream`), plus two examples:

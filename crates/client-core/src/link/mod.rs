@@ -2,18 +2,22 @@
 //!
 //! A [`Link`] is one connection past its handshake and switched to frames.
 //! A [`Dial`] makes them, and is where a transport plugs in:
-//! [`local::LocalDialer`] is the local socket's. The rest of the core sees
-//! only frames.
+//! [`local::LocalDialer`] is the local socket's, [`ssh::SshDialer`] runs
+//! `ssh host baud proxy` and talks through its stdio. The rest of the core
+//! sees only frames.
 
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 
 use baud_proto::frame::{self, Frame, ReadError};
-use baud_proto::methods::HelloResult;
+use baud_proto::methods::{Framing, Hello, HelloParams, HelloResult, Software};
+use baud_proto::version::SUPPORTED;
+use baud_proto::{ErrorCode, ErrorObject, Message, Outcome, Request, Response};
 
 use crate::connection::DialError;
 
 #[cfg(unix)]
 pub mod local;
+pub mod ssh;
 
 /// Connects to one server, again and again.
 pub trait Dial: Send + Sync {
@@ -71,5 +75,80 @@ impl<W: io::Write + Send> FrameSink for StreamSink<W> {
         }
         self.0.write_all(&bytes)?;
         self.0.flush()
+    }
+}
+
+/// The longest handshake answer read: as long as a control message may be.
+const MAX_HELLO: u64 = 1 << 20;
+
+/// Why a handshake failed.
+#[derive(Debug)]
+pub(crate) enum HelloError {
+    /// The server shares no protocol version with this build.
+    Unsupported(ErrorObject),
+    /// What answered doesn't speak the protocol: it sent something that
+    /// isn't a JSON-RPC message.
+    NotBaud(String),
+    /// The connection broke, or the server refused the handshake.
+    Failed(String),
+}
+
+impl std::fmt::Display for HelloError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(e) => write!(f, "{} ({})", e.message, e.code.name()),
+            Self::NotBaud(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Does the handshake as `client`, asking for `framing`: a line each way,
+/// whatever comes after it. Both sides use `framing` from the next byte on,
+/// and `reader` may already hold some of it.
+pub(crate) fn hello(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    client: Software,
+    framing: Framing,
+) -> Result<HelloResult, HelloError> {
+    let failed = |e: io::Error| HelloError::Failed(e.to_string());
+    let request = Request::call::<Hello>(
+        0,
+        &HelloParams {
+            protocol: SUPPORTED,
+            client,
+            framing,
+        },
+    );
+    let mut line = serde_json::to_string(&request).expect("a request serializes to JSON");
+    line.push('\n');
+    writer.write_all(line.as_bytes()).map_err(failed)?;
+    writer.flush().map_err(failed)?;
+    let mut answer = Vec::new();
+    reader
+        .take(MAX_HELLO)
+        .read_until(b'\n', &mut answer)
+        .map_err(failed)?;
+    if answer.last() != Some(&b'\n') {
+        return Err(HelloError::Failed(
+            "the server closed the connection without answering".into(),
+        ));
+    }
+    let Ok(answer) = std::str::from_utf8(&answer) else {
+        return Err(HelloError::NotBaud("a bad message: not UTF-8".into()));
+    };
+    let response = match Message::parse(answer) {
+        Ok(Message::Response(r)) => r,
+        Ok(_) => return Err(HelloError::NotBaud("the answer isn't a response".into())),
+        Err((_, e)) => return Err(HelloError::NotBaud(format!("a bad message: {}", e.message))),
+    };
+    match response {
+        Response {
+            outcome: Outcome::Error(e),
+            ..
+        } if e.code == ErrorCode::UnsupportedVersion => Err(HelloError::Unsupported(e)),
+        r => r
+            .into_result::<Hello>()
+            .map_err(|e| HelloError::Failed(format!("{} ({})", e.message, e.code.name()))),
     }
 }

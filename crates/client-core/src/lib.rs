@@ -11,7 +11,8 @@
 //! - [`client`]: the threads that run an engine on a real connection.
 //! - [`connection`]: when to dial, back off and give up.
 //! - [`link`]: a connection past its handshake, whatever transport it is
-//!   on; the local socket so far.
+//!   on: the local socket, or ssh to another machine (`ssh host baud
+//!   proxy`).
 //! - [`pane`]: one pane's stream: snapshots, offsets, acks, input frames.
 //! - [`session`]: the sessions, windows and blocks.
 //! - [`status`]: program status (OSC 7501) as clients show it, with the
