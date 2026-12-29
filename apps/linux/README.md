@@ -20,6 +20,9 @@ of the one the window shows.
   which pane has focus are the server's: every client of the session goes
   along, and this one goes there at once rather than wait for the answer.
   Closing a tab with several panes asks first.
+- Moves a tab, dragged along the bar or from the keyboard, and gives it a
+  name; a right click on a tab has both. The order is the server's as well.
+  A tab can't be dragged off the bar.
 - Has a shortcut for all of that, with Ctrl+Shift as every app shortcut
   has; the main menu lists them, and a right click on a pane has the
   common ones.
@@ -47,10 +50,9 @@ of the one the window shows.
 - Shows on each tab what its programs report, and notifies when one is
   blocked (below).
 
-Not yet: other hosts in the sidebar, moving tabs (the protocol has no
-call for it, so they can't be dragged) and naming them, scaling a window
-sized for another client, preferences, remote servers, the preedit shown in
-the pane, the screen read to assistive technology, and Flatpak packaging.
+Not yet: other hosts in the sidebar, scaling a window sized for another
+client, preferences, remote servers, the preedit shown in the pane, the
+screen read to assistive technology, and Flatpak packaging.
 
 ## Running it
 

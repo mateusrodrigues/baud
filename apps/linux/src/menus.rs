@@ -23,8 +23,11 @@ pub enum Action {
     FocusSidebar,
     NewTab,
     CloseTab,
+    RenameTab,
     NextTab,
     PreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
     Split(Direction),
     ClosePane,
     Focus(Direction),
@@ -58,7 +61,7 @@ const fn entry(
     }
 }
 
-/// Those that a tab has too are the tab's with Alt.
+/// Those that a tab has too are the tab's with Alt, but for renaming.
 const SESSIONS: &[Entry] = &[
     entry(
         Action::NewSession,
@@ -104,9 +107,16 @@ const SESSIONS: &[Entry] = &[
     ),
 ];
 
+/// Moving one is going along with Super, as it is for a divider.
 const TABS: &[Entry] = &[
     entry(Action::NewTab, "new-tab", "New Tab", "<Ctrl><Shift>t"),
     entry(Action::CloseTab, "close-tab", "Close Tab", "<Ctrl><Shift>q"),
+    entry(
+        Action::RenameTab,
+        "rename-tab",
+        "Rename Tab…",
+        "<Ctrl><Shift>F2",
+    ),
     entry(
         Action::NextTab,
         "next-tab",
@@ -118,6 +128,18 @@ const TABS: &[Entry] = &[
         "previous-tab",
         "Previous Tab",
         "<Ctrl><Shift>Page_Up",
+    ),
+    entry(
+        Action::MoveTabLeft,
+        "move-tab-left",
+        "Move Tab Left",
+        "<Ctrl><Shift><Super>Page_Up",
+    ),
+    entry(
+        Action::MoveTabRight,
+        "move-tab-right",
+        "Move Tab Right",
+        "<Ctrl><Shift><Super>Page_Down",
     ),
 ];
 
@@ -239,7 +261,7 @@ pub fn main_menu() -> gio::Menu {
             Split(Direction::Right),
             Split(Direction::Down),
         ],
-        &[RenameSession],
+        &[RenameTab, RenameSession],
         &[ClosePane, CloseTab, CloseSession],
     ]);
     let options = gio::Menu::new();
@@ -253,6 +275,13 @@ pub fn main_menu() -> gio::Menu {
     append(&help, About);
     menu.append_section(None, &help);
     menu
+}
+
+/// The menu a right click on a tab shows. Its actions are for that tab
+/// while it is open.
+pub fn tab_menu() -> gio::Menu {
+    use Action::*;
+    menu(&[&[MoveTabLeft, MoveTabRight], &[RenameTab], &[CloseTab]])
 }
 
 /// The menu a right click on a pane shows.
@@ -412,7 +441,8 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [4, 1, 3, 1, 2]);
+        assert_eq!(count(main_menu()), [4, 2, 3, 1, 2]);
+        assert_eq!(count(tab_menu()), [2, 1, 1]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }

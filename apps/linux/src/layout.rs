@@ -7,7 +7,7 @@
 //! gap, whichever rows the divider spans. Text then lines up across panes
 //! stacked over each other, as it does in the server's grid.
 
-use baud_client_core::session::{Block, Session};
+use baud_client_core::session::{Block, Session, Window};
 use baud_client_core::{BlockId, WindowId};
 use baud_proto::methods::session::{CellArea, Direction};
 
@@ -210,10 +210,15 @@ pub fn window_along(session: &Session, from: &WindowId, by: isize) -> Option<Win
     Some(session.windows[to as usize].id.clone())
 }
 
+/// Puts the session's windows in this order.
+pub fn arrange(session: &mut Session, order: &[WindowId]) {
+    let at = |w: &Window| order.iter().position(|id| id == &w.id);
+    session.windows.sort_by_key(|w| at(w).unwrap_or(usize::MAX));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baud_client_core::session::Window;
     use baud_proto::methods::session::CellSize;
 
     const SIZE: (u16, u16) = (80, 24);

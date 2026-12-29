@@ -111,7 +111,7 @@ Push relay and distro packaging live in separate repos.
   it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
-  the `session.*` methods (create, close, split, focus, label), the
+  the `session.*` methods (create, close, split, focus, label, move), the
   `block.*` methods to attach, capture, type and label, `events.*`
   subscriptions, `devices.*` and
   `server.rotate_host_key`, each declaring the access it needs,
