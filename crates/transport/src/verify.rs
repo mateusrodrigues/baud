@@ -96,6 +96,13 @@ impl fmt::Debug for Reject {
 
 impl std::error::Error for Reject {}
 
+/// The key a verifier here refused, from the handshake error's text: quinn
+/// keeps nothing else of a [`Reject`].
+pub(crate) fn refused_key(reason: &str) -> Option<Fingerprint> {
+    let at = reason.find("SHA256:")?;
+    reason[at..].split([' ', ')']).next()?.parse().ok()
+}
+
 /// The server's view of its trusted devices, as its client verifier sees
 /// it. Implemented by the server over its authorized_devices file.
 pub trait DeviceLookup: Send + Sync + fmt::Debug {

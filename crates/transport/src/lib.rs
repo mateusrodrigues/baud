@@ -37,6 +37,7 @@
 
 pub mod client;
 pub mod pairing;
+mod reach;
 pub mod resync;
 pub mod rotation;
 pub mod sign;

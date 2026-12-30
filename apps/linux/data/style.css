@@ -63,3 +63,27 @@ tabbar tab indicator {
   margin-right: -4px;
   border-radius: 999px;
 }
+/* Preferences: how a host is reached, and that it is connected. */
+.how {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.1);
+  font-size: smaller;
+  font-weight: bold;
+}
+.live {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background: #12a594;
+}
+/* It asks before it does anything, so it needn't shout. */
+button.revoke {
+  color: @error_color;
+}
+/* A code is read best as black on white, whatever the style. */
+.qr {
+  padding: 16px;
+  border-radius: 12px;
+  background: white;
+}

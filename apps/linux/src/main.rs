@@ -18,6 +18,8 @@ mod gpu;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
+mod hosts;
+#[cfg(target_os = "linux")]
 mod keys;
 #[cfg(target_os = "linux")]
 mod layout;
@@ -28,9 +30,13 @@ mod names;
 #[cfg(target_os = "linux")]
 mod notify;
 #[cfg(target_os = "linux")]
+mod pair;
+#[cfg(target_os = "linux")]
 mod panes;
 #[cfg(target_os = "linux")]
 mod picker;
+#[cfg(target_os = "linux")]
+mod prefs;
 #[cfg(target_os = "linux")]
 mod search;
 #[cfg(target_os = "linux")]

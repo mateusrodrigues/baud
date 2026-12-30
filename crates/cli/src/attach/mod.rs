@@ -22,15 +22,16 @@ mod tty;
 mod view;
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use baud_client_core::link::{FrameSink, FrameSource};
 use baud_client_core::pane::{Applied, PaneStream, Update};
-use baud_proto::frame::{self, Frame};
+use baud_proto::frame::Frame;
 use baud_proto::methods::block::{Subscribe, SubscribeParams};
 use baud_proto::methods::client::SetClipboardParams;
 use baud_proto::methods::session::{
@@ -40,7 +41,7 @@ use baud_proto::methods::{Framing, Method, NoParams};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Outcome, Request, Response};
 use serde::Serialize;
 
-use crate::client::{Opened, Target, connect};
+use crate::client::{Opened, Target, Wire, connect};
 use crate::failure::Failure;
 
 use view::Event;
@@ -54,6 +55,10 @@ const RENDER_QUEUE: usize = 64;
 
 /// How long the end waits for the server to say it has the last keys.
 const LAST_INPUT: Duration = Duration::from_millis(500);
+
+/// How long detaching may wait for the server to have the last keys, the
+/// writer included. Longer than a sink takes when it is the only one.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(clap::Args)]
 pub struct AttachArgs {
@@ -212,6 +217,12 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
     // Ending the connection may throw away what is still on its way (it
     // kills ssh), so the server's acks for the last keys come first.
     shared.wait_acked(LAST_INPUT);
+    // After a detach the connection says goodbye itself where it can, which
+    // waits for the input too. After a signal or a failure there is nothing
+    // to wait for.
+    if matches!(*lock(&shared.end), Some(End::Detached)) {
+        finish(writer, FINISH_TIMEOUT);
+    }
     // Stop the reader: ending the connection ends its read.
     stop();
     let _ = reader.join();
@@ -389,7 +400,7 @@ impl Reader {
             }
         }
         loop {
-            let frame = match frame::read_frame(&mut self.conn.reader) {
+            let frame = match self.conn.source.read() {
                 Ok(Some(f)) => f,
                 Ok(None) => return lost("the server closed the connection".into()),
                 Err(e) => return lost(format!("the connection to the server broke: {e}")),
@@ -618,20 +629,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Waits until the server has what was written, for up to `limit`. On a
+/// thread, as the reader may hold the writer, stuck on a dead connection
+/// until that is stopped.
+fn finish(writer: Arc<Mutex<Writer>>, limit: Duration) {
+    let (done, finished) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        lock(&writer).finish();
+        drop(done);
+    });
+    let _ = finished.recv_timeout(limit);
+}
+
 fn send(writer: &Mutex<Writer>, frame: &Frame) -> Result<(), Failure> {
-    let bytes = frame
-        .to_bytes()
-        .map_err(|e| Failure::Failed(format!("cannot encode a frame: {e:?}")))?;
     lock(writer)
-        .write_all(&bytes)
+        .write(std::slice::from_ref(frame))
         .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))
 }
 
-type Writer = Box<dyn Write + Send>;
+type Writer = Box<dyn FrameSink>;
 
 /// A frames connection to the server.
 struct Conn {
-    reader: Box<dyn BufRead + Send>,
+    source: Box<dyn FrameSource>,
     writer: Arc<Mutex<Writer>>,
     /// Ends the connection, from any thread.
     stop: Arc<dyn Fn() + Send + Sync>,
@@ -642,15 +662,13 @@ struct Conn {
 
 impl Conn {
     fn connect(target: &Target) -> Result<Self, Failure> {
-        let Opened {
-            reader,
-            writer,
-            stop,
-            ..
-        } = connect(target, Framing::Frames)?;
+        let Opened { wire, stop, .. } = connect(target, Framing::Frames)?;
+        let Wire::Frames(source, sink) = wire else {
+            unreachable!("frames were asked for");
+        };
         Ok(Self {
-            reader,
-            writer: Arc::new(Mutex::new(writer)),
+            source,
+            writer: Arc::new(Mutex::new(sink)),
             stop,
             next_id: 1,
             pending: VecDeque::new(),
@@ -681,7 +699,7 @@ impl Conn {
     fn call<M: Method>(&mut self, params: &M::Params) -> Result<M::Result, Failure> {
         let id = self.send_request::<M>(params)?;
         loop {
-            let frame = match frame::read_frame(&mut self.reader) {
+            let frame = match self.source.read() {
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     return Err(Failure::Failed(
@@ -762,5 +780,27 @@ mod tests {
             data: "aGk=\x07\x1b".into(),
         };
         assert_eq!(osc52(&p), b"\x1b]52;cp;aGk=\x1b\\");
+    }
+
+    #[test]
+    fn a_stuck_writer_does_not_hold_the_detach() {
+        struct Sink(mpsc::Sender<()>);
+        impl FrameSink for Sink {
+            fn write(&mut self, _: &[Frame]) -> io::Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, finished) = mpsc::channel();
+        let writer: Arc<Mutex<Writer>> = Arc::new(Mutex::new(Box::new(Sink(tx))));
+        finish(writer.clone(), Duration::from_secs(60));
+        finished.try_recv().expect("it waited for the sink");
+        // As the reader does while a write of its own hangs.
+        let held = lock(&writer);
+        finish(writer.clone(), Duration::from_millis(20));
+        assert!(finished.try_recv().is_err());
+        drop(held);
     }
 }

@@ -1,9 +1,14 @@
 //! A client against a real server: a daemon in this process, over its
 //! local socket. The link between them can be cut, and new ones refused,
-//! without either knowing. Blocks run `cat` and `sh`.
+//! without either knowing. Blocks run `cat` and `sh`. [`quic`] has the same
+//! client on the server's network listener.
 
 #![cfg(unix)]
 
+#[path = "client/quic.rs"]
+mod quic;
+
+use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +30,7 @@ use baud_proto::methods::session::{
 };
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
 use baud_server::listener::{BindError, ListenerConfig};
+use baud_server::network::NetworkConfig;
 use baud_server::pty::PtyCommand;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -33,11 +39,18 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// again.
 struct Server {
     root: PathBuf,
+    /// Where its network listener is, if it has one: the port it got the
+    /// first time, every time.
+    network: Option<SocketAddr>,
     running: Option<(ShutdownHandle, JoinHandle<Result<(), StartError>>)>,
 }
 
 impl Server {
     fn start() -> Self {
+        Self::start_on(None)
+    }
+
+    fn start_on(network: Option<SocketAddr>) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
             "baud-core-{}-{}",
@@ -53,6 +66,7 @@ impl Server {
         b.create(root.join("run")).unwrap();
         let mut s = Self {
             root,
+            network,
             running: None,
         };
         s.resume();
@@ -63,6 +77,13 @@ impl Server {
         let run = self.root.join("run");
         let mut config = DaemonConfig::named("default", run, &self.root.join("state")).unwrap();
         config.command = PtyCommand::new("cat");
+        config.network = self.network.map(|bind| {
+            let mut network =
+                NetworkConfig::new(self.root.join("devices"), self.root.join("host_key"));
+            network.bind = bind;
+            network.reload_interval = Duration::from_millis(20);
+            network
+        });
         // A program another test is just spawning may hold a copy of the
         // old server's lock until it execs.
         let deadline = Instant::now() + TIMEOUT;
@@ -76,6 +97,9 @@ impl Server {
                 r => break r.unwrap(),
             }
         };
+        if self.network.is_some() {
+            self.network = Some(daemon.network_addr().unwrap());
+        }
         let shutdown = daemon.shutdown_handle();
         self.running = Some((shutdown, thread::spawn(move || daemon.run())));
     }

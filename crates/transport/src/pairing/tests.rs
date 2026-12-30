@@ -6,7 +6,7 @@ use baud_auth::{KeyAlgorithm, SigningKey};
 use baud_proto::Response;
 
 use super::*;
-use crate::{client_config as normal_client_config, quic_server_crypto};
+use crate::{SERVER_NAME, client_config as normal_client_config, quic_server_crypto};
 
 fn signer(alg: KeyAlgorithm) -> Arc<dyn KeySigner> {
     Arc::new(SigningKey::generate(alg).unwrap())

@@ -413,6 +413,108 @@ fn pair_and_join() {
     assert_eq!(devices["devices"][0]["scope"], "full");
 }
 
+/// `baud --json args` on another machine, whose state is in `state`: it
+/// has no server of its own.
+fn elsewhere(dirs: &Dirs, state: &str, args: &[&str]) -> Run {
+    // Nothing answers here: a connection through ssh would fail.
+    let no_ssh = dirs.root.join("no-ssh");
+    Run::from(
+        baud()
+            .env("XDG_STATE_HOME", dirs.root.join(state))
+            .env("HOME", dirs.root.join(state))
+            .env("BAUD_SSH", no_ssh)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap(),
+    )
+}
+
+/// Every kind of verb against a paired server by its name, with no ssh.
+#[test]
+fn a_paired_server_is_a_host() {
+    let dirs = Dirs::new();
+    let _server = network_server(&dirs);
+    let laptop = |args: &[&str]| elsewhere(&dirs, "laptop", args);
+    let desk = |args: &[&str]| laptop(&[&["--host", "desk"], args].concat());
+
+    assert_eq!(laptop(&["hosts", "list"]).json(), json!({"hosts": []}));
+    let e = desk(&["session", "list"]).json_error(4);
+    assert!(str_of(&e["message"]).contains("no-ssh"), "{e}");
+
+    let pairing = Pairing::open(&dirs, &[]);
+    let link = str_of(&pairing.offer["link"]).to_owned();
+    let joined = join(&dirs, "laptop", &["-n", "desk", "-l", "Laptop"], &link).json();
+    assert_eq!(pairing.end().0, 0);
+    let host = json!({
+        "name": "desk",
+        "addresses": joined["addresses"],
+        "fingerprints": [joined["fingerprint"]],
+    });
+    assert_eq!(laptop(&["hosts", "list"]).json(), json!({"hosts": [host]}));
+
+    // One call, events, a program's status, and a pairing.
+    let made = desk(&["session", "create", "--label", "work"]).json();
+    // The server knows at once that it is gone.
+    let start = std::time::Instant::now();
+    eventually("the connection closed", || {
+        ok(&dirs, &["devices", "list"])["devices"][0]["connections"] == 0
+    });
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert_eq!(
+        ok(&dirs, &["session", "list"])["sessions"][0]["id"],
+        made["session"]
+    );
+    let block = str_of(&made["block"]);
+    desk(&["send", block, "hello", "--enter"]).json();
+    eventually("the text on the screen", || {
+        str_of(&desk(&["capture", block]).json()["text"]).contains("hello\nhello")
+    });
+    let r = desk(&["run", "--wait", "--", "sh", "-c", "exit 7"]);
+    assert_eq!(r.code, 7, "{}", r.stderr);
+    let again = desk(&["pair", "join", "--scope", "full"]).json();
+    assert_eq!(
+        (&again["name"], &again["label"]),
+        (&json!("desk"), &json!("Laptop"))
+    );
+    let e = desk(&["session", "close", "nothing"]).json_error(3);
+    assert_eq!(e["name"], "not_found");
+
+    // It replaces the host key, and is the one client that hears of it.
+    let r = desk(&["server", "rotate-key"]).json();
+    assert_eq!(r["notified"], 1);
+    let keys = |hosts: Value| hosts["hosts"][0]["fingerprints"].clone();
+    assert_eq!(
+        keys(laptop(&["hosts", "list"]).json()),
+        json!([r["previous_fingerprint"], r["fingerprint"]])
+    );
+    desk(&["session", "list"]).json();
+    assert_eq!(
+        keys(laptop(&["hosts", "list"]).json()),
+        json!([r["fingerprint"]])
+    );
+
+    // Options and verbs that make no sense there.
+    for args in [
+        &["--host", "desk", "--server", "other", "session", "list"][..],
+        &["--host", "desk", "--remote-command", "x", "session", "list"],
+        &["--host", "desk", "hosts", "list"],
+    ] {
+        laptop(args).json_error(2);
+    }
+    // ssh all the same, if it is asked for.
+    let e = laptop(&["--host", "ssh://desk", "session", "list"]).json_error(4);
+    assert!(str_of(&e["message"]).contains("no-ssh"), "{e}");
+
+    // Revoked there, then forgotten here.
+    ok(&dirs, &["devices", "revoke", "Laptop"]);
+    let e = desk(&["session", "list"]).json_error(4);
+    assert!(str_of(&e["message"]).contains("doesn't trust this"), "{e}");
+    assert_eq!(laptop(&["hosts", "remove", "desk"]).json()["name"], "desk");
+    let e = laptop(&["hosts", "remove", "desk"]).json_error(3);
+    assert_eq!(e["name"], "not_found");
+}
+
 #[test]
 fn a_pairing_ends_with_its_command() {
     let dirs = Dirs::new();

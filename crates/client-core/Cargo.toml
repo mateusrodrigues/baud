@@ -25,15 +25,16 @@ serde_json = "1.0.154"
 # Checking that the server on the other end of the local socket runs as this
 # user: SO_PEERCRED on Linux, getpeereid on macOS and the BSDs.
 #
-# Pairing with a server over the network: this device's key, the servers it
-# has paired with, and QUIC on a Tokio runtime that lasts as long as the
-# pairing.
+# Servers over the network: this device's key, the servers it has paired
+# with, and QUIC, on a Tokio runtime that lasts as long as the pairing or
+# the connection.
 [target.'cfg(unix)'.dependencies]
 baud-auth = { path = "../auth" }
 baud-transport = { path = "../transport" }
 libc = "0.2.191"
+quinn = { version = "0.11.12", default-features = false }
 rustix = { version = "1.1.6", features = ["net", "process", "system"] }
-tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

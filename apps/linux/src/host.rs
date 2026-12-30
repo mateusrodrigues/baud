@@ -25,6 +25,7 @@ use gtk::glib;
 
 use crate::notify::{self, Notifications};
 use crate::search::SessionStatus;
+use crate::settings::Settings;
 
 /// Hears that there is something new to show of a host.
 type Changed = Box<dyn Fn(&Rc<Host>)>;
@@ -45,12 +46,12 @@ pub struct Host {
 impl Host {
     /// Connects to it. `changed` is called when there is something new to
     /// show of it, once for the many changes that may come together.
-    /// `finished` says whether programs that finish or fail notify too.
+    /// `settings` say what notifies.
     pub fn start(
         app: &adw::Application,
         server: &str,
         dialer: LocalDialer,
-        finished: bool,
+        settings: &Settings,
         changed: impl Fn(&Rc<Host>) + 'static,
     ) -> Rc<Self> {
         let (tx, rx) = async_channel::unbounded();
@@ -62,7 +63,7 @@ impl Host {
                 let _ = tx.send_blocking(e);
             }
         });
-        client.set_notify(Some(notify::policy(finished)));
+        client.set_notify(Some(notify::policy(settings)));
         let this = Rc::new(Self {
             server: server.to_owned(),
             client,
@@ -149,9 +150,9 @@ impl Host {
         self.client.retry_now();
     }
 
-    /// Whether programs that finish or fail notify too.
-    pub fn set_finished(&self, on: bool) {
-        self.client.set_notify(Some(notify::policy(on)));
+    /// Goes by what the person chose to be notified of from now on.
+    pub fn set_policy(&self, settings: &Settings) {
+        self.client.set_notify(Some(notify::policy(settings)));
     }
 
     /// The person looks at `block` in the app's window `window`, or, for
