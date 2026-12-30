@@ -253,15 +253,26 @@ fn attach_types_resizes_and_detaches() {
 #[test]
 fn attach_through_ssh() {
     let server = Server::start();
-    server.ok(&["session", "create"]);
+    let created = server.ok(&["session", "create"]);
+    let block = created["block"].as_str().unwrap().to_owned();
     let mut a = server.attach_over_ssh(PtySize::new(100, 30), &[]);
     server.wait_for_size(json!({"cols": 100, "rows": 30}));
     a.type_(b"far\r");
     a.expect("far\r\nfar\r\n");
-    a.type_(b"\x1c");
+    // Detaching kills ssh, but the keys typed just before still arrive.
+    a.type_(b"away\r\x1c");
     let (code, out) = a.wait();
     assert_eq!(code, 0, "{out}");
     assert_eq!(summary(&out)["ended"], json!("detached"));
+    let start = Instant::now();
+    loop {
+        let screen = server.ok(&["capture", &block])["text"].clone();
+        if screen == "far\nfar\naway\naway\n" {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the screen stays {screen}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
