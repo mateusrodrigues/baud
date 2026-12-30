@@ -12,17 +12,16 @@
 //! the server; going there from elsewhere shows it here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use adw::prelude::*;
 use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event, Refused};
-use baud_client_core::link::local::LocalDialer;
+use baud_client_core::servers::{self, Servers};
 use baud_client_core::session::{Block, Session, Window};
 use baud_client_core::status::{Summary, sanitize};
 use baud_client_core::{BlockId, SessionId, WindowId};
@@ -35,13 +34,13 @@ use baud_proto::methods::session::{
     SelectWindowParams, SessionClose, SessionCloseParams, SessionCreate, SessionCreateParams,
     SessionList, SetLabel, SetLabelParams,
 };
-use baud_proto::methods::{Method, NoParams, Software};
+use baud_proto::methods::{Method, NoParams};
 use gtk::{gdk, gio, glib};
 
 use crate::badge::Badge;
 use crate::canvas::{Canvas, PaneEvent};
 use crate::gpu::Gpu;
-use crate::host::Host;
+use crate::host::{Host, ServerId};
 use crate::menus::{self, Action};
 use crate::panes::{self, Area, PaneGrid};
 use crate::picker::{Choice, Picker};
@@ -72,59 +71,61 @@ const SETTLE: Duration = Duration::from_millis(120);
 /// project's domain (#172).
 pub const APP_ID: &str = "io.github.mateusrodrigues.Baud";
 
-/// How the app names itself to the server.
-const CLIENT_NAME: &str = "baud-gtk";
-
 pub const USAGE: &str = "\
-Usage: baud-gtk [--server NAME] [SESSION]
+Usage: baud-gtk [--server NAME | --host NAME] [SESSION]
 
-Opens a window on a session of the Baud server on this computer: SESSION
-(an ID, label or position), or else the first session, or a new one if
-there is none. If the app is running already, the window opens there.
+Opens a window on a session of the Baud server on this computer, or of
+another: SESSION (an ID, label or position), or else the first session, or
+a new one if there is none. If the app is running already, the window opens
+there.
 
 Options:
   --server NAME   The local server to connect to (default: default)
+  --host NAME     A server this computer has paired with (see `baud hosts`)
   -h, --help      Print this help
   -V, --version   Print the version
 ";
 
 /// What the command line asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    pub server: String,
+    pub server: ServerId,
     pub session: Option<String>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            server: local::DEFAULT_SERVER.to_owned(),
-            session: None,
-        }
-    }
 }
 
 /// Reads the command line (without the program name). `Ok(None)` means
 /// help or the version was asked for.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
-    let mut server = local::DEFAULT_SERVER.to_owned();
+    let mut server = None;
+    let mut host = None;
     let mut session = None;
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" | "-V" | "--version" => return Ok(None),
             "--server" => {
-                server = args.next().ok_or("--server needs a name")?;
+                server = Some(args.next().ok_or("--server needs a name")?);
             }
-            s if s.starts_with("--server=") => server = s["--server=".len()..].to_owned(),
+            "--host" => host = Some(args.next().ok_or("--host needs a name")?),
+            s if s.starts_with("--server=") => server = Some(s["--server=".len()..].to_owned()),
+            s if s.starts_with("--host=") => host = Some(s["--host=".len()..].to_owned()),
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown option `{s}`")),
             _ if session.is_some() => return Err(format!("unexpected argument `{a}`")),
             _ => session = Some(a),
         }
     }
-    if !local::is_valid_server_name(&server) {
-        return Err(format!("`{server}` isn't a server name"));
-    }
+    let server = match (server, host) {
+        (Some(_), Some(_)) => return Err("--server is for this computer, not with --host".into()),
+        (Some(name), None) if !local::is_valid_server_name(&name) => {
+            return Err(format!("`{name}` isn't a server name"));
+        }
+        (None, Some(name)) if !servers::is_valid_name(&name) => {
+            return Err(format!("`{name}` isn't a paired server's name"));
+        }
+        (Some(name), None) => ServerId::Local(name),
+        (None, Some(name)) => ServerId::Paired(name),
+        (None, None) => ServerId::default(),
+    };
     Ok(Some(Options { server, session }))
 }
 
@@ -140,7 +141,10 @@ pub fn run(args: &[String]) -> glib::ExitCode {
     let baud = Rc::new(App {
         app: app.clone(),
         windows: RefCell::default(),
-        hosts: RefCell::default(),
+        local: RefCell::default(),
+        paired: RefCell::default(),
+        servers: Servers::of_this_user().ok(),
+        servers_changed: RefCell::default(),
         settings: Rc::new(Store::open(settings::path())),
         preferences: glib::WeakRef::new(),
     });
@@ -154,6 +158,14 @@ pub fn run(args: &[String]) -> glib::ExitCode {
     app.connect_startup(move |app| {
         menus::set_shortcuts(app);
         b.add_actions();
+    });
+    let b = Rc::downgrade(&baud);
+    app.connect_window_removed(move |app, _| {
+        if app.windows().is_empty()
+            && let Some(b) = b.upgrade()
+        {
+            b.disconnect();
+        }
     });
     let b = Rc::clone(&baud);
     app.connect_command_line(move |_, line| {
@@ -179,8 +191,14 @@ pub fn run(args: &[String]) -> glib::ExitCode {
 struct App {
     app: adw::Application,
     windows: RefCell<Vec<Weak<AppWindow>>>,
-    /// By server name; each lives as long as a window on that server does.
-    hosts: RefCell<HashMap<String, Weak<Host>>>,
+    /// The servers on this computer that a window was opened on, and all
+    /// those it has paired with. There as long as the app has a window.
+    local: RefCell<Vec<Rc<Host>>>,
+    paired: RefCell<Vec<Rc<Host>>>,
+    /// Those it has paired with, as they are saved.
+    servers: Option<Servers>,
+    /// Says when they change: the CLI pairs too.
+    servers_changed: RefCell<Option<gio::FileMonitor>>,
     settings: Rc<Store>,
     /// The preferences, while they are open: in one window at a time.
     preferences: glib::WeakRef<adw::PreferencesDialog>,
@@ -193,27 +211,124 @@ impl App {
         windows.iter().filter_map(Weak::upgrade).collect()
     }
 
-    fn host(&self, server: &str) -> Option<Rc<Host>> {
-        self.hosts.borrow().get(server).and_then(Weak::upgrade)
+    /// The servers to show, those on this computer first.
+    fn hosts(&self) -> Vec<Rc<Host>> {
+        let (local, paired) = (self.local.borrow(), self.paired.borrow());
+        local.iter().chain(paired.iter()).cloned().collect()
     }
 
-    /// A server, connected to with the first window on it.
-    fn start_host(self: &Rc<Self>, server: &str, dialer: LocalDialer) -> Rc<Host> {
+    fn host(&self, server: &ServerId) -> Option<Rc<Host>> {
+        self.hosts().into_iter().find(|h| h.server() == server)
+    }
+
+    /// The server, connected to if it isn't yet.
+    fn open_host(self: &Rc<Self>, server: &ServerId) -> Result<Rc<Host>, String> {
         if let Some(host) = self.host(server) {
-            return host;
+            return Ok(host);
         }
+        let host = self.start_host(server)?;
+        let hosts = if server.is_local() {
+            &self.local
+        } else {
+            &self.paired
+        };
+        hosts.borrow_mut().push(Rc::clone(&host));
+        Ok(host)
+    }
+
+    fn start_host(self: &Rc<Self>, server: &ServerId) -> Result<Rc<Host>, String> {
+        let dialer = server.dialer(self.servers.as_ref())?;
         let settings = self.settings.get();
         let app = Rc::downgrade(self);
-        let host = Host::start(&self.app, server, dialer, &settings, move |host| {
-            let windows = app.upgrade().map(|a| a.windows()).unwrap_or_default();
-            for w in windows.iter().filter(|w| Rc::ptr_eq(&w.host, host)) {
-                w.update_sidebar();
+        Ok(Host::start(
+            &self.app,
+            server,
+            dialer,
+            &settings,
+            move |_| {
+                if let Some(app) = app.upgrade() {
+                    app.update_sidebars();
+                }
+            },
+        ))
+    }
+
+    fn update_sidebars(&self) {
+        for w in self.windows() {
+            w.update_sidebar();
+        }
+    }
+
+    /// Connects to what there is to show besides the first window's own
+    /// server, and keeps up with the servers paired with.
+    fn connect(self: &Rc<Self>) {
+        if self.local.borrow().is_empty() {
+            // Without a place for its socket there is none to show.
+            let _ = self.open_host(&ServerId::default());
+        }
+        self.follow_paired();
+        let Some(servers) = &self.servers else { return };
+        let file = gio::File::for_path(servers.file());
+        let monitor = file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
+        if let Ok(monitor) = monitor {
+            let app = Rc::downgrade(self);
+            monitor.connect_changed(move |_, _, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.follow_paired();
+                }
+            });
+            self.servers_changed.replace(Some(monitor));
+        }
+    }
+
+    /// Has a host for each server paired with, and no other.
+    fn follow_paired(self: &Rc<Self>) {
+        let Some(servers) = &self.servers else { return };
+        let saved = match servers.list() {
+            Ok(saved) => saved,
+            Err(e) => {
+                if let Some(w) = self.last_window() {
+                    w.toast(&format!("Can't read the servers paired with: {e}"));
+                }
+                return;
             }
-        });
-        self.hosts
-            .borrow_mut()
-            .insert(server.to_owned(), Rc::downgrade(&host));
-        host
+        };
+        let paired: Vec<Rc<Host>> = saved
+            .into_iter()
+            .filter_map(|s| {
+                let id = ServerId::Paired(s.name);
+                let Some(host) = self.host(&id) else {
+                    // Fails only if it was removed just now.
+                    return self.start_host(&id).ok();
+                };
+                // Pairing again may be what it waited for.
+                host.retry_now();
+                Some(host)
+            })
+            .collect();
+        let gone = self.paired.replace(paired);
+        drop(gone);
+        for w in self.windows() {
+            if !w.host().server().is_local() {
+                w.client().retry_now();
+            }
+        }
+        self.update_sidebars();
+    }
+
+    /// The last window closed: nothing shows what comes from the servers.
+    fn disconnect(&self) {
+        self.servers_changed.take();
+        let hosts = (self.local.take(), self.paired.take());
+        drop(hosts);
+    }
+
+    /// The window the person was in last.
+    fn last_window(&self) -> Option<Rc<AppWindow>> {
+        let active = self.app.active_window()?;
+        self.windows()
+            .into_iter()
+            .find(|w| w.window.upcast_ref::<gtk::Window>() == &active)
     }
 
     fn add_actions(self: &Rc<Self>) {
@@ -223,7 +338,9 @@ impl App {
         let app = Rc::downgrade(self);
         open.connect_activate(move |_, target| {
             let target = target.and_then(<(String, String, String)>::from_variant);
-            if let (Some(app), Some((server, session, block))) = (app.upgrade(), target) {
+            if let (Some(app), Some((server, session, block))) = (app.upgrade(), target)
+                && let Some(server) = ServerId::parse(&server)
+            {
                 app.open_pane(server, session, &block);
             }
         });
@@ -255,9 +372,22 @@ impl App {
         else {
             return;
         };
-        let server = win.host.server();
-        let Ok(dialer) = dialer(server) else { return };
-        let dialog = prefs::dialog(&self.settings, win.interface.as_ref(), server, dialer);
+        // They are about this computer, also in a window on another.
+        let host = win.host();
+        let server = match host.server() {
+            here @ ServerId::Local(_) => here.clone(),
+            ServerId::Paired(_) => {
+                let local = self.local.borrow();
+                local
+                    .first()
+                    .map_or_else(ServerId::default, |h| h.server().clone())
+            }
+        };
+        let dialer = match server.dialer(self.servers.as_ref()) {
+            Ok(dialer) => dialer,
+            Err(e) => return win.toast(&format!("Can't open the preferences: {e}")),
+        };
+        let dialog = prefs::dialog(&self.settings, win.interface.as_ref(), &server, dialer);
         self.preferences.set(Some(&dialog));
         let w = Rc::downgrade(win);
         dialog.connect_closed(move |_| {
@@ -270,7 +400,7 @@ impl App {
 
     /// Shows a pane, in the window its session has or else in the one the
     /// person was in last.
-    fn open_pane(self: &Rc<Self>, server: String, session: String, block: &str) {
+    fn open_pane(self: &Rc<Self>, server: ServerId, session: String, block: &str) {
         // The session goes to the pane, and its windows with it.
         if let Some(host) = self.host(&server) {
             host.go_to(block);
@@ -279,17 +409,15 @@ impl App {
             server,
             session: session.into(),
         };
-        let windows = self.windows();
-        let there = windows.iter().find(|w| w.place().as_ref() == Some(&place));
-        let last = || {
-            let active = self.app.active_window()?;
-            windows.iter().find(|w| {
-                w.host.server() == place.server && w.window.upcast_ref::<gtk::Window>() == &active
-            })
-        };
-        match there.or_else(last) {
+        let there = |w: &Rc<AppWindow>| w.place().as_ref() == Some(&place);
+        match self
+            .windows()
+            .into_iter()
+            .find(there)
+            .or_else(|| self.last_window())
+        {
             Some(w) => {
-                w.go_to_session(place.session);
+                w.go_to_place(place);
                 w.window.present();
             }
             None => self.open_window(place),
@@ -306,7 +434,7 @@ impl App {
     }
 
     fn settings_changed(&self, old: &Settings, new: &Settings) {
-        for host in self.hosts.borrow().values().filter_map(Weak::upgrade) {
+        for host in self.hosts() {
             host.set_policy(new);
         }
         for w in self.windows() {
@@ -340,9 +468,6 @@ enum Msg {
     /// Something else the person asked for failed.
     Failed(CallError),
 }
-
-/// What the server is called in a sentence.
-const HOST: &str = "this computer";
 
 /// Why something the person did had no effect.
 fn call_error_text(e: &CallError) -> String {
@@ -382,9 +507,7 @@ struct AppWindow {
     tabs: adw::TabView,
     area: Area,
     canvas: Rc<Canvas>,
-    client: Rc<Client>,
-    host: Rc<Host>,
-    tx: async_channel::Sender<Msg>,
+    link: RefCell<ServerLink>,
     state: RefCell<State>,
     /// The tabs' badges will be brought up to date.
     badges_due: Cell<bool>,
@@ -400,6 +523,45 @@ struct AppWindow {
     interface: Option<gio::Settings>,
 }
 
+/// The server a window is on, and the window's own connection to it.
+struct ServerLink {
+    host: Rc<Host>,
+    client: Rc<Client>,
+    /// What this connection has to say.
+    tx: async_channel::Sender<Msg>,
+}
+
+impl ServerLink {
+    fn new(app: &App, host: Rc<Host>) -> Result<(Self, async_channel::Receiver<Msg>), String> {
+        let dialer = host.server().dialer(app.servers.as_ref())?;
+        let mut config = EngineConfig::default();
+        if host.server().is_local() {
+            // The local socket is fast: a pane's snapshot can bring all
+            // the scrollback the terminal keeps.
+            config.snapshot_scrollback = u32::try_from(config.scrollback_lines).unwrap_or(u32::MAX);
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let events = tx.clone();
+        let client = Client::start(dialer, config, move |e| {
+            let _ = events.send_blocking(Msg::Core(e));
+        });
+        let link = Self {
+            host,
+            client: Rc::new(client),
+            tx,
+        };
+        Ok((link, rx))
+    }
+
+    /// Ends the connection. It sends what was typed first, which may take a
+    /// moment that the window needn't wait for.
+    fn end(self) {
+        if let Ok(client) = Rc::try_unwrap(self.client) {
+            thread::spawn(move || drop(client));
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: Arc<[Session]>,
@@ -408,6 +570,8 @@ struct State {
     at: usize,
     /// The session it is on its way to from the attached one.
     going: Option<SessionId>,
+    /// It came from another server, and has shown nothing of this one yet.
+    arriving: bool,
     /// How many times the person went to a session, and which of those the
     /// client's thread got to. What it says of a session until it gets to
     /// the last is about one before.
@@ -545,6 +709,7 @@ impl State {
             self.going = None;
         }
         self.attached = Some(at);
+        self.arriving = false;
         self.wanted = None;
         self.attach_error = None;
         // What was asked of the session before is nothing to this one.
@@ -672,7 +837,13 @@ impl AppWindow {
             .title("Baud")
             .build();
         match Self::build(app, &window, options) {
-            Ok(win) => app.windows.borrow_mut().push(Rc::downgrade(&win)),
+            Ok(win) => {
+                let first = app.windows().is_empty();
+                app.windows.borrow_mut().push(Rc::downgrade(&win));
+                if first {
+                    app.connect();
+                }
+            }
             Err(e) => {
                 let page = adw::StatusPage::builder()
                     .icon_name("dialog-error-symbolic")
@@ -694,27 +865,15 @@ impl AppWindow {
         window: &adw::ApplicationWindow,
         options: &Options,
     ) -> Result<Rc<Self>, String> {
-        let dialer = dialer(&options.server)?;
         let settings = app.settings.get();
         let gpu = Rc::new(Gpu::new().map_err(|e| e.to_string())?);
         let interface = desktop::interface_settings();
         let style = adw::StyleManager::default();
 
-        let (tx, rx) = async_channel::unbounded();
-        let events = tx.clone();
-        let config = EngineConfig {
-            // The local socket is fast: a pane's snapshot can bring all
-            // the scrollback the terminal keeps.
-            snapshot_scrollback: u32::try_from(EngineConfig::default().scrollback_lines)
-                .unwrap_or(u32::MAX),
-            ..EngineConfig::default()
-        };
-        let client = Rc::new(Client::start(dialer.clone(), config, move |e| {
-            let _ = events.send_blocking(Msg::Core(e));
-        }));
+        let (link, rx) = ServerLink::new(app, app.open_host(&options.server)?)?;
         let canvas = Canvas::new(
-            Rc::clone(&client),
-            HOST.to_owned(),
+            Rc::clone(&link.client),
+            options.server.in_a_sentence(),
             gpu,
             desktop::font(interface.as_ref(), &settings),
             desktop::theme(settings.theme, style.is_dark()),
@@ -825,9 +984,7 @@ impl AppWindow {
             tabs,
             area,
             canvas: Rc::clone(&canvas),
-            client: Rc::clone(&client),
-            host: app.start_host(&options.server, dialer),
-            tx,
+            link: RefCell::new(link),
             state: RefCell::new(State {
                 wanted: options.session.clone(),
                 ..State::default()
@@ -842,7 +999,7 @@ impl AppWindow {
         events.replace(Rc::downgrade(&win));
 
         if let Some(session) = &options.session {
-            client.attach(session.clone());
+            win.client().attach(session.clone());
         }
 
         let w = Rc::downgrade(&win);
@@ -914,19 +1071,13 @@ impl AppWindow {
             globals.push((gtk_settings.upcast(), id));
         }
 
-        let w = Rc::downgrade(&win);
-        glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                let Some(win) = w.upgrade() else { break };
-                win.handle(msg);
-            }
-        });
+        win.listen(rx);
         // The window owns the controller from here on; closing it drops
         // the client, which sends what was typed and hangs up.
         let keep = RefCell::new(Some((Rc::clone(&win), globals)));
         window.connect_close_request(move |window| {
             if let Some((win, globals)) = keep.take() {
-                win.host.set_viewing(window.id(), None);
+                win.host().set_viewing(window.id(), None);
                 if let Some(picker) = win.picker.take() {
                     picker.remove();
                 }
@@ -938,6 +1089,33 @@ impl AppWindow {
         });
         win.update_sidebar();
         Ok(win)
+    }
+
+    fn client(&self) -> Rc<Client> {
+        Rc::clone(&self.link.borrow().client)
+    }
+
+    fn host(&self) -> Rc<Host> {
+        Rc::clone(&self.link.borrow().host)
+    }
+
+    fn tx(&self) -> async_channel::Sender<Msg> {
+        self.link.borrow().tx.clone()
+    }
+
+    /// Hears what a connection has to say, for as long as it is the
+    /// window's.
+    fn listen(self: &Rc<Self>, rx: async_channel::Receiver<Msg>) {
+        let (w, tx) = (Rc::downgrade(self), self.tx());
+        glib::spawn_future_local(async move {
+            while let Ok(msg) = rx.recv().await {
+                let Some(win) = w.upgrade() else { break };
+                if !win.tx().same_channel(&tx) {
+                    break;
+                }
+                win.handle(msg);
+            }
+        });
     }
 
     /// Draws in the font the person or the desktop chose.
@@ -970,13 +1148,13 @@ impl AppWindow {
             Msg::Listed(Ok(ids)) => match ids.first() {
                 Some(id) => {
                     self.state.borrow_mut().choosing = false;
-                    self.client.attach(id.clone());
+                    self.client().attach(id.clone());
                 }
                 None => self.create_session(),
             },
             Msg::Created(Ok(id)) => {
                 self.state.borrow_mut().choosing = false;
-                self.client.attach(id);
+                self.client().attach(id);
             }
             Msg::Listed(Err(e)) | Msg::Created(Err(e)) => {
                 self.state.borrow_mut().choosing = false;
@@ -1034,7 +1212,7 @@ impl AppWindow {
                 self.update_connection();
                 if connected {
                     // What works here may do so there again too.
-                    self.host.retry_now();
+                    self.host().retry_now();
                     self.choose_session();
                 }
             }
@@ -1063,8 +1241,16 @@ impl AppWindow {
                     let s = self.state.borrow();
                     (s.wanted.clone(), s.attached.is_some())
                 };
+                let arriving = std::mem::take(&mut self.state.borrow_mut().arriving);
                 match (refusal, wanted) {
-                    (Refusal::Old, _) => {}
+                    (Refusal::Old, _) => {
+                        self.state.borrow_mut().arriving = arriving;
+                    }
+                    // Nothing says that the person wants another there.
+                    (Refusal::Going { back: None, .. }, _) if arriving => {
+                        self.show_attach_error(format!("Can't open the session: {}", e.message));
+                        self.update_sidebar();
+                    }
                     (
                         Refusal::Going {
                             back: Some(back), ..
@@ -1157,16 +1343,16 @@ impl AppWindow {
             }
             s.choosing = true;
         }
-        let tx = self.tx.clone();
-        self.client.call::<SessionList>(NoParams {}, move |r| {
+        let tx = self.tx();
+        self.client().call::<SessionList>(NoParams {}, move |r| {
             let ids = r.map(|l| l.sessions.into_iter().map(|s| s.id).collect());
             let _ = tx.send_blocking(Msg::Listed(ids));
         });
     }
 
     fn create_session(&self) {
-        let tx = self.tx.clone();
-        self.client
+        let tx = self.tx();
+        self.client()
             .call::<SessionCreate>(SessionCreateParams::default(), move |r| {
                 let _ = tx.send_blocking(Msg::Created(r.map(|c| c.session)));
             });
@@ -1177,9 +1363,74 @@ impl AppWindow {
     /// The session it shows, or is on its way to.
     fn place(&self) -> Option<Place> {
         Some(Place {
-            server: self.host.server().to_owned(),
+            server: self.host().server().clone(),
             session: self.state.borrow().shown()?.clone(),
         })
+    }
+
+    /// Shows a session in this window, on whichever server it is.
+    fn go_to_place(self: &Rc<Self>, place: Place) {
+        if *self.host().server() == place.server {
+            return self.go_to_session(place.session);
+        }
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        // Gone from the list as the person chose it.
+        let Some(host) = app.host(&place.server) else {
+            return;
+        };
+        match ServerLink::new(&app, host) {
+            Ok((link, rx)) => self.move_to(link, rx, place.session),
+            Err(e) => self.toast(&format!("Can't connect to {}: {e}", place.server.name())),
+        }
+    }
+
+    /// Leaves the server for another, and shows a session there.
+    fn move_to(
+        self: &Rc<Self>,
+        link: ServerLink,
+        rx: async_channel::Receiver<Msg>,
+        session: SessionId,
+    ) {
+        self.host().set_viewing(self.window.id(), None);
+        if let Some(settling) = self.settling.take() {
+            settling.remove();
+        }
+        // First, so that the panes on their way out take nothing back from
+        // the client they were typed into.
+        self.canvas
+            .set_client(Rc::clone(&link.client), link.host.server().in_a_sentence());
+        let before = self.link.replace(link);
+        let before_state = self.state.replace(State {
+            arriving: true,
+            connection: Some(ConnectionState::Connecting),
+            ..State::default()
+        });
+        self.updating.set(true);
+        for page in before_state.pages {
+            page.grid.clear();
+            self.tabs.close_page(&page.tab);
+        }
+        self.updating.set(false);
+        before.end();
+        self.listen(rx);
+
+        self.set_off(session.clone());
+        let sessions = self.host().sessions();
+        let name = sessions
+            .iter()
+            .position(|s| s.id == session)
+            .map_or_else(|| "Baud".to_owned(), |at| names::session(&sessions[at], at));
+        self.title.set_title(&name);
+        self.window.set_title(Some(&name));
+        self.report_viewport();
+        self.update_connection();
+        self.update_notice();
+        self.update_sidebar();
+        if self.split.is_collapsed() {
+            self.split.set_show_sidebar(false);
+        }
     }
 
     /// Shows another session of the server in this window.
@@ -1196,9 +1447,9 @@ impl AppWindow {
 
     fn set_off(self: &Rc<Self>, to: SessionId) {
         let trip = self.state.borrow_mut().set_off(to.clone());
-        let tx = self.tx.clone();
+        let tx = self.tx();
         // What the client said until now comes before this.
-        self.client.post(move |e| {
+        self.client().post(move |e| {
             let _ = tx.send_blocking(Msg::Asked {
                 trip,
                 there: e.attached() == Some(&to),
@@ -1212,12 +1463,13 @@ impl AppWindow {
     /// closed it. Without one to show in its place the window closes, as a
     /// terminal's does with its shell.
     fn session_closed(self: &Rc<Self>, closed: &SessionId) {
+        let host = self.host();
         let elsewhere: Vec<SessionId> = self
             .app
             .upgrade()
             .iter()
             .flat_map(|app| app.windows())
-            .filter(|w| !Rc::ptr_eq(w, self) && Rc::ptr_eq(&w.host, &self.host))
+            .filter(|w| !Rc::ptr_eq(w, self) && Rc::ptr_eq(&w.host(), &host))
             .filter_map(|w| w.state.borrow().shown().cloned())
             .collect();
         let next = {
@@ -1231,8 +1483,8 @@ impl AppWindow {
     }
 
     fn new_session(&self) {
-        let tx = self.tx.clone();
-        self.client
+        let tx = self.tx();
+        self.client()
             .call::<SessionCreate>(SessionCreateParams::default(), move |r| {
                 let _ = tx.send_blocking(match r {
                     Ok(c) => Msg::NewSession(c.session.into()),
@@ -1242,8 +1494,11 @@ impl AppWindow {
     }
 
     /// Asks for the session's name.
-    fn rename_session(self: &Rc<Self>, id: &SessionId) {
-        let sessions = self.host.sessions();
+    fn rename_session(self: &Rc<Self>, place: &Place) {
+        let Some(host) = self.host_of(&place.server) else {
+            return;
+        };
+        let (sessions, id) = (host.sessions(), &place.session);
         let Some(at) = sessions.iter().position(|s| &s.id == id) else {
             return;
         };
@@ -1260,10 +1515,13 @@ impl AppWindow {
             session.label.as_deref(),
             move |label| {
                 if let Some(win) = w.upgrade() {
-                    win.call::<SetLabel>(SetLabelParams {
-                        session: id.clone(),
-                        label,
-                    });
+                    win.call_on::<SetLabel>(
+                        &host,
+                        SetLabelParams {
+                            session: id.clone(),
+                            label,
+                        },
+                    );
                 }
             },
         );
@@ -1271,8 +1529,11 @@ impl AppWindow {
 
     /// Closes a session. If it has several panes, asks first, unless the
     /// person doesn't want that.
-    fn close_session(self: &Rc<Self>, id: &SessionId) {
-        let sessions = self.host.sessions();
+    fn close_session(self: &Rc<Self>, place: &Place) {
+        let Some(host) = self.host_of(&place.server) else {
+            return;
+        };
+        let (sessions, id) = (host.sessions(), &place.session);
         let Some(at) = sessions.iter().position(|s| &s.id == id) else {
             return;
         };
@@ -1282,9 +1543,12 @@ impl AppWindow {
         let (w, id) = (Rc::downgrade(self), id.to_string());
         let close = move || {
             if let Some(win) = w.upgrade() {
-                win.call::<SessionClose>(SessionCloseParams {
-                    session: id.clone(),
-                });
+                win.call_on::<SessionClose>(
+                    &host,
+                    SessionCloseParams {
+                        session: id.clone(),
+                    },
+                );
             }
         };
         if panes <= 1 || !self.settings.get().confirm_close {
@@ -1304,16 +1568,64 @@ impl AppWindow {
         );
     }
 
+    /// The server, if it is one the app shows.
+    fn host_of(&self, server: &ServerId) -> Option<Rc<Host>> {
+        let own = self.host();
+        if own.server() == server {
+            return Some(own);
+        }
+        self.app.upgrade()?.host(server)
+    }
+
+    /// Makes a call to any of the servers, whose effect comes as events, and
+    /// says if it fails.
+    fn call_on<M: Method>(self: &Rc<Self>, host: &Rc<Host>, params: M::Params)
+    where
+        M::Params: Send + 'static,
+        M::Result: Send + 'static,
+    {
+        let (w, host) = (Rc::downgrade(self), Rc::clone(host));
+        glib::spawn_future_local(async move {
+            if let Err(e) = host.call::<M>(params).await
+                && let Some(win) = w.upgrade()
+            {
+                win.toast(&call_error_text(&e));
+            }
+        });
+    }
+
+    /// Makes a session on a server, and goes there.
+    fn new_session_on(self: &Rc<Self>, server: ServerId) {
+        let Some(host) = self.host_of(&server) else {
+            return;
+        };
+        let w = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let r = host
+                .call::<SessionCreate>(SessionCreateParams::default())
+                .await;
+            let Some(win) = w.upgrade() else { return };
+            match r {
+                Ok(c) => win.go_to_place(Place {
+                    server,
+                    session: c.session.into(),
+                }),
+                Err(e) => win.toast(&call_error_text(&e)),
+            }
+        });
+    }
+
     fn sidebar_event(self: &Rc<Self>, event: SidebarEvent) {
         match event {
-            SidebarEvent::Go(place) => self.go_to_session(place.session),
+            SidebarEvent::Go(place) => self.go_to_place(place),
             SidebarEvent::OpenWindow(place) => {
                 if let Some(app) = self.app.upgrade() {
                     app.open_window(place);
                 }
             }
-            SidebarEvent::Rename(place) => self.rename_session(&place.session),
-            SidebarEvent::Close(place) => self.close_session(&place.session),
+            SidebarEvent::Rename(place) => self.rename_session(&place),
+            SidebarEvent::Close(place) => self.close_session(&place),
+            SidebarEvent::New(server) => self.new_session_on(server),
             SidebarEvent::Leave => self.focus_pane(),
         }
     }
@@ -1348,26 +1660,42 @@ impl AppWindow {
         });
     }
 
+    /// The servers to show: the app's, and the window's own if it isn't one
+    /// of them any more.
+    fn hosts(&self) -> Vec<Rc<Host>> {
+        let mut hosts = self.app.upgrade().map(|a| a.hosts()).unwrap_or_default();
+        let own = self.host();
+        if !hosts.iter().any(|h| Rc::ptr_eq(h, &own)) {
+            hosts.push(own);
+        }
+        hosts
+    }
+
     fn update_sidebar(self: &Rc<Self>) {
-        let sessions = self.host.sessions();
-        let status = self.host.status(&sessions);
-        let group = Group::new(
-            self.host.server(),
-            self.host.name(),
-            &self.host.connection(),
-            &sessions,
-            &status,
-        );
+        let groups: Vec<Group> = self
+            .hosts()
+            .iter()
+            .map(|h| {
+                let sessions = h.sessions();
+                let status = h.status(&sessions);
+                let name = h.server().name();
+                Group::new(h.server(), name, &h.connection(), &sessions, &status)
+            })
+            .collect();
         let here = self.place();
         // The one on screen says so itself.
-        let needs_you = group
-            .rows
+        let on_screen = |g: &Group, r: &sidebar::Row| {
+            here.as_ref()
+                .is_some_and(|h| h.server == g.server && h.session == r.session)
+        };
+        let needs_you = groups
             .iter()
-            .find(|r| r.needs_you() && here.as_ref().is_none_or(|h| h.session != r.session))
-            .map(|r| r.name.clone());
+            .flat_map(|g| g.rows.iter().map(move |r| (g, r)))
+            .find(|(g, r)| r.needs_you() && !on_screen(g, r))
+            .map(|(_, r)| r.name.clone());
         self.sidebar_button
             .update(self.split.shows_sidebar(), needs_you.as_deref());
-        self.sidebar.update(vec![group], here);
+        self.sidebar.update(groups, here);
         let picker = self.picker.borrow().clone();
         if let Some(picker) = picker {
             picker.update(self.searchable());
@@ -1378,15 +1706,14 @@ impl AppWindow {
 
     /// What the picker searches.
     fn searchable(&self) -> Vec<search::Server> {
-        let sessions = self.host.sessions();
-        let status = self.host.tab_status(&sessions);
-        vec![search::Server::new(
-            self.host.server(),
-            self.host.name(),
-            &sessions,
-            status,
-            self.place().as_ref(),
-        )]
+        let here = self.place();
+        let server = |h: &Rc<Host>| {
+            let sessions = h.sessions();
+            let status = h.tab_status(&sessions);
+            let name = h.server().name();
+            search::Server::new(h.server(), name, &sessions, status, here.as_ref())
+        };
+        self.hosts().iter().map(server).collect()
     }
 
     /// Opens the picker, or closes it if it is open.
@@ -1432,8 +1759,10 @@ impl AppWindow {
                 return;
             }
             Target::Session(place, block) => {
-                if let Some(block) = block {
-                    self.host.go_to(block.as_str());
+                if let Some(block) = block
+                    && let Some(host) = self.host_of(&place.server)
+                {
+                    host.go_to(block.as_str());
                 }
                 place
             }
@@ -1442,12 +1771,14 @@ impl AppWindow {
                     self.go_to_session(place.session);
                     return self.go_to_window(window);
                 }
-                self.host.go_to_tab(&window);
+                if let Some(host) = self.host_of(&place.server) {
+                    host.go_to_tab(&window);
+                }
                 place
             }
         };
         if !choice.new_window {
-            self.go_to_session(place.session);
+            self.go_to_place(place);
         } else if let Some(app) = self.app.upgrade() {
             app.open_window(place);
         }
@@ -1552,7 +1883,7 @@ impl AppWindow {
             s.pages.iter().map(|p| p.window.clone()).collect()
         };
         let status: Vec<Option<Summary>> = self
-            .client
+            .client()
             .with(move |e| shown.iter().map(|w| e.status().window_summary(w)).collect());
         let mut s = self.state.borrow_mut();
         let sessions = Arc::clone(&s.sessions);
@@ -1574,7 +1905,7 @@ impl AppWindow {
             let s = self.state.borrow();
             s.block().filter(|_| looking).map(|b| b.id.clone())
         };
-        self.host.set_viewing(self.window.id(), block);
+        self.host().set_viewing(self.window.id(), block);
     }
 
     /// Puts the keyboard in the pane that has the window's focus, unless a
@@ -1656,11 +1987,11 @@ impl AppWindow {
             s.to_block = Wish::default();
         }
         self.update_session(true);
-        let tx = self.tx.clone();
+        let tx = self.tx();
         let params = SelectWindowParams {
             window: window.to_string(),
         };
-        self.client.call::<SelectWindow>(params, move |r| {
+        self.client().call::<SelectWindow>(params, move |r| {
             let _ = tx.send_blocking(Msg::Selected(window, r.map(drop)));
         });
     }
@@ -1679,11 +2010,11 @@ impl AppWindow {
             s.to_block.make(block.clone());
         }
         self.update_session(true);
-        let tx = self.tx.clone();
+        let tx = self.tx();
         let params = FocusBlockParams {
             block: block.to_string(),
         };
-        self.client.call::<FocusBlock>(params, move |r| {
+        self.client().call::<FocusBlock>(params, move |r| {
             let _ = tx.send_blocking(Msg::Focused(block, r.map(drop)));
         });
     }
@@ -1726,8 +2057,8 @@ impl AppWindow {
             }
             s.drag.asking = true;
         }
-        let tx = self.tx.clone();
-        self.client.call::<ResizeBlock>(params, move |r| {
+        let tx = self.tx();
+        self.client().call::<ResizeBlock>(params, move |r| {
             let _ = tx.send_blocking(Msg::Resized(r.map(drop)));
         });
     }
@@ -1762,7 +2093,7 @@ impl AppWindow {
         let person = std::mem::replace(&mut s.window_size, window_size) != window_size;
         if s.viewport != Some(viewport) {
             s.viewport = Some(viewport);
-            self.client.set_viewport(Some(viewport), person);
+            self.client().set_viewport(Some(viewport), person);
         }
     }
 
@@ -1803,8 +2134,8 @@ impl AppWindow {
                 return self.sidebar.focus();
             }
             Action::Retry => {
-                self.client.retry_now();
-                self.host.retry_now();
+                self.client().retry_now();
+                self.host().retry_now();
                 return;
             }
             _ => {}
@@ -1817,6 +2148,10 @@ impl AppWindow {
             sidebar::session_along(&s.sessions, s.shown()?, by)
         };
         let along = |by| layout::window_along(&session, &window.id, by);
+        let here = |session| Place {
+            server: self.host().server().clone(),
+            session,
+        };
         match action {
             Action::NewTab => self.call::<NewWindow>(NewWindowParams {
                 session: session.id.to_string(),
@@ -1859,8 +2194,8 @@ impl AppWindow {
                     v.paste_clipboard();
                 }
             }
-            Action::CloseSession => self.close_session(&session.id),
-            Action::RenameSession => self.rename_session(&session.id),
+            Action::CloseSession => self.close_session(&here(session.id.clone())),
+            Action::RenameSession => self.rename_session(&here(session.id.clone())),
             Action::NextSession => {
                 if let Some(id) = session_along(1) {
                     self.go_to_session(id);
@@ -1886,8 +2221,8 @@ impl AppWindow {
     where
         M::Params: Send + 'static,
     {
-        let tx = self.tx.clone();
-        self.client.call::<M>(params, move |r| {
+        let tx = self.tx();
+        self.client().call::<M>(params, move |r| {
             if let Err(e) = r {
                 let _ = tx.send_blocking(Msg::Failed(e));
             }
@@ -1916,12 +2251,12 @@ impl AppWindow {
             [] => return,
             [block] => return self.close_block(block),
             _ if !self.settings.get().confirm_close => {
-                return close_blocks(&self.client, &self.tx, &blocks);
+                return close_blocks(&self.client(), &self.tx(), &blocks);
             }
             _ => {}
         }
-        let client = Rc::downgrade(&self.client);
-        let tx = self.tx.clone();
+        let client = Rc::downgrade(&self.client());
+        let tx = self.tx();
         let body = format!(
             "It has {} panes. The programs in them will stop.",
             blocks.len()
@@ -1953,9 +2288,9 @@ impl AppWindow {
         };
         self.title.set_subtitle(&match state {
             ConnectionState::Connecting => "Connecting…".to_owned(),
-            _ => self.host.name(),
+            _ => self.host().server().name(),
         });
-        let read_only = self.client.with(|e| e.read_only());
+        let read_only = self.client().with(|e| e.read_only());
         self.canvas.set_connection(state, read_only);
         for p in &self.state.borrow().pages {
             p.grid.connection_changed();
@@ -1967,15 +2302,16 @@ impl AppWindow {
     /// pane says itself what is wrong with it alone.
     fn update_notice(&self) {
         let (error, connection, offline) = {
+            let host = self.host().server().in_a_sentence();
             let s = self.state.borrow();
             // Panes say it themselves.
             let (text, offline) = match s.connection.as_ref().filter(|_| s.pages.is_empty()) {
                 Some(ConnectionState::Reconnecting { .. }) => {
-                    (Some(format!("Reconnecting to {}", HOST)), false)
+                    (Some(format!("Reconnecting to {host}")), false)
                 }
                 Some(ConnectionState::Offline { reason, .. }) => {
                     let why = sanitize(reason, MAX_REASON);
-                    (Some(format!("Can't connect to {}: {why}", HOST)), true)
+                    (Some(format!("Can't connect to {host}: {why}")), true)
                 }
                 _ => (None, false),
             };
@@ -2075,25 +2411,6 @@ fn no_tab_dragging() -> gtk::GestureDrag {
     drag
 }
 
-/// How to connect to a server on this computer.
-fn dialer(server: &str) -> Result<LocalDialer, String> {
-    Ok(LocalDialer {
-        path: socket_path(server)?,
-        client: Software {
-            name: CLIENT_NAME.to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    })
-}
-
-/// The local server's socket.
-fn socket_path(server: &str) -> Result<PathBuf, String> {
-    let dir = local::runtime_dir().ok_or(
-        "no runtime directory for the server's socket: XDG_RUNTIME_DIR is unset and /run/user/<uid> isn't usable",
-    )?;
-    Ok(local::socket_path(&dir.path, server))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2108,26 +2425,35 @@ mod tests {
         assert_eq!(
             args(&[]),
             Ok(Some(Options {
-                server: "default".into(),
+                server: ServerId::Local("default".into()),
                 session: None
             }))
         );
         assert_eq!(
             args(&["--server", "work", "api"]),
             Ok(Some(Options {
-                server: "work".into(),
+                server: ServerId::Local("work".into()),
                 session: Some("api".into())
             }))
         );
         assert_eq!(
             args(&["--server=work"]).unwrap().unwrap().server,
-            "work".to_owned()
+            ServerId::Local("work".into())
         );
+        for desk in [&["--host", "desk"][..], &["--host=desk"]] {
+            assert_eq!(
+                args(desk).unwrap().unwrap().server,
+                ServerId::Paired("desk".into())
+            );
+        }
         assert_eq!(args(&["--help"]), Ok(None));
         assert!(args(&["--server"]).is_err());
         assert!(args(&["--bogus"]).is_err());
         assert!(args(&["a", "b"]).is_err());
         assert!(args(&["--server", "../x"]).is_err());
+        assert!(args(&["--host"]).is_err());
+        assert!(args(&["--host", "me@desk"]).is_err());
+        assert!(args(&["--host", "desk", "--server", "work"]).is_err());
     }
 
     /// Tabs `1` (panes `a` and `b`) and `2` (pane `c`), on the first.

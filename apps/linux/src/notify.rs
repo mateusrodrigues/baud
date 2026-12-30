@@ -15,6 +15,7 @@ use baud_client_core::{SessionId, WindowId};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::host::ServerId;
 use crate::names;
 use crate::settings::Settings;
 
@@ -24,17 +25,17 @@ pub const OPEN: &str = "open-pane";
 
 pub struct Notifications {
     app: glib::WeakRef<adw::Application>,
-    server: String,
+    server: ServerId,
     /// The ones on screen, to take down when the app goes: nothing would
     /// answer them, nor take them down once they are out of date.
     shown: RefCell<HashSet<String>>,
 }
 
 impl Notifications {
-    pub fn new(app: &adw::Application, server: &str) -> Self {
+    pub fn new(app: &adw::Application, server: &ServerId) -> Self {
         Self {
             app: app.downgrade(),
-            server: server.to_owned(),
+            server: server.clone(),
             shown: RefCell::default(),
         }
     }
@@ -47,6 +48,7 @@ impl Notifications {
         match action {
             NotifyAction::Show(n) => {
                 let place = place(sessions, &n.record.session, &n.record.window);
+                let place = on_server(place, &self.server);
                 let shown = self.notification(&n, place.as_deref());
                 app.send_notification(Some(n.id.as_str()), &shown);
                 self.shown.borrow_mut().insert(n.id.to_string());
@@ -66,9 +68,9 @@ impl Notifications {
             Urgency::Quiet => gio::NotificationPriority::Low,
         });
         let target = (
-            self.server.as_str(),
-            n.record.session.as_str(),
-            n.record.block.as_str(),
+            self.server.to_string(),
+            n.record.session.to_string(),
+            n.record.block.to_string(),
         );
         shown.set_default_action_and_target_value(
             &format!("app.{OPEN}"),
@@ -116,6 +118,17 @@ fn place(sessions: &[Session], session: &SessionId, window: &WindowId) -> Option
     })
 }
 
+/// The place with the server it is on, for one that isn't this computer's.
+fn on_server(place: Option<String>, server: &ServerId) -> Option<String> {
+    match server {
+        ServerId::Local(_) => place,
+        ServerId::Paired(name) => Some(match place {
+            Some(place) => format!("{place} · {name}"),
+            None => name.clone(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +165,11 @@ mod tests {
         assert_eq!(at(&s, "1").as_deref(), Some("api / Tab 1"));
         assert_eq!(at(&s, "2").as_deref(), Some("api / tests"));
         assert_eq!(at(&s, "3"), None);
+
+        let desk = ServerId::Paired("desk".into());
+        let there = |s: &Session, w: &str| on_server(at(s, w), &desk);
+        assert_eq!(there(&s, "2").as_deref(), Some("api / tests · desk"));
+        assert_eq!(there(&s, "3").as_deref(), Some("desk"));
+        assert_eq!(on_server(at(&s, "2"), &ServerId::default()), at(&s, "2"));
     }
 }

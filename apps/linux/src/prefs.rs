@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use baud_client_core::link::local::LocalDialer;
 use gtk::{gio, glib, pango};
 
 use crate::desktop;
+use crate::host::{Dialer, ServerId};
 use crate::hosts::Hosts;
 use crate::settings::{Settings, Store, ThemeChoice};
 
@@ -24,8 +24,8 @@ const NO_FONT: &str = "Monospace 10";
 pub fn dialog(
     store: &Rc<Store>,
     interface: Option<&gio::Settings>,
-    server: &str,
-    dialer: LocalDialer,
+    server: &ServerId,
+    dialer: Dialer,
 ) -> adw::PreferencesDialog {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")

@@ -101,6 +101,17 @@ impl PaneGrid {
         self.queue_draw();
     }
 
+    /// Shows nothing any more: its window is another server's.
+    pub fn clear(&self) {
+        let imp = self.imp();
+        for pane in imp.panes.take() {
+            pane.view.set_block(None);
+            pane.holder.unparent();
+        }
+        self.update_handles(Vec::new());
+        imp.window.take();
+    }
+
     fn update_handles(&self, dividers: Vec<Divider>) {
         let mut handles = self.imp().handles.borrow_mut();
         // The same widgets as long as there are as many of them.

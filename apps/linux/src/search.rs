@@ -6,6 +6,7 @@ use baud_client_core::session::Session;
 use baud_client_core::status::{StatusState, Summary, state_label};
 use baud_client_core::{BlockId, WindowId};
 
+use crate::host::ServerId;
 use crate::names;
 use crate::sidebar::Place;
 
@@ -49,7 +50,7 @@ pub struct SessionStatus {
 impl Server {
     /// `current` is the session on screen where the person searches.
     pub fn new(
-        server: &str,
+        server: &ServerId,
         name: String,
         sessions: &[Session],
         status: Vec<SessionStatus>,
@@ -64,7 +65,7 @@ impl Server {
             .zip(status)
             .map(|((at, s), status)| {
                 let place = Place {
-                    server: server.to_owned(),
+                    server: server.clone(),
                     session: s.id.clone(),
                 };
                 let shown = s.windows.iter().find(|w| w.id == s.active_window);
@@ -401,12 +402,18 @@ mod tests {
             .map(|(label, tabs, _)| a_session(label, Some(label), tabs))
             .collect();
         let here = place(name, "here");
-        Server::new(name, name.to_owned(), &sessions, status, Some(&here))
+        Server::new(
+            &here.server,
+            name.to_owned(),
+            &sessions,
+            status,
+            Some(&here),
+        )
     }
 
     fn place(server: &str, session: &str) -> Place {
         Place {
-            server: server.to_owned(),
+            server: ServerId::Paired(server.to_owned()),
             session: session.into(),
         }
     }
