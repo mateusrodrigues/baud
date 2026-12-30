@@ -269,23 +269,33 @@ const THROUGH_SSH: &[&str] = &[
 ];
 
 /// Attaches to the only session with `baud args... attach` on another
-/// machine, types, and detaches with `last` typed right before.
-fn attach_from_elsewhere(server: &Server, args: &[&str], last: &str) {
-    server.ok(&["session", "create"]);
+/// machine, types, and detaches; what is typed right before still arrives.
+fn attach_from_elsewhere(server: &Server, args: &[&str]) {
+    let created = server.ok(&["session", "create"]);
+    let block = created["block"].as_str().unwrap().to_owned();
     let mut a = server.elsewhere(PtySize::new(100, 30), &[args, &["attach"]].concat());
     a.expect("\x1b[!p");
     server.wait_for_size(json!({"cols": 100, "rows": 30}));
     a.type_(b"far\r");
     a.expect("far\r\nfar\r\n");
-    a.type_(format!("{last}\x1c").as_bytes());
+    a.type_(b"away\r\x1c");
     let (code, out) = a.wait();
     assert_eq!(code, 0, "{out}");
     assert_eq!(summary(&out)["ended"], json!("detached"));
+    let start = Instant::now();
+    loop {
+        let screen = server.ok(&["capture", &block])["text"].clone();
+        if screen == "far\nfar\naway\naway\n" {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "the screen stays {screen}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
 fn attach_through_ssh() {
-    attach_from_elsewhere(&Server::start(), THROUGH_SSH, "");
+    attach_from_elsewhere(&Server::start(), THROUGH_SSH);
 }
 
 #[test]
@@ -296,18 +306,7 @@ fn attach_to_a_paired_server() {
     let (code, out) = server.elsewhere(PtySize::new(200, 30), &pair).wait();
     assert_eq!(code, 0, "{out}");
     assert_eq!(summary(&out)["name"], "desk");
-    attach_from_elsewhere(&server, &["--host", "desk"], "away\r");
-    // What was typed last got there too.
-    let block = &server.ok(&["session", "list"])["sessions"][0]["windows"][0]["blocks"][0]["id"];
-    let start = Instant::now();
-    loop {
-        let screen = server.ok(&["capture", block.as_str().unwrap()])["text"].clone();
-        if screen.as_str().unwrap().contains("away\naway") {
-            break;
-        }
-        assert!(start.elapsed() < TIMEOUT, "the screen stays {screen}");
-        thread::sleep(Duration::from_millis(20));
-    }
+    attach_from_elsewhere(&server, &["--host", "desk"]);
 }
 
 #[test]

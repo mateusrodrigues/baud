@@ -1046,7 +1046,10 @@ fn serve(
             // Replies and errors go ahead of pane output.
             let _ = control.send.set_priority(1);
             let retired = Arc::new(Mutex::new(Vec::new()));
-            let stopper = connection.clone();
+            let close = {
+                let connection = connection.clone();
+                move || connection.close(close::NORMAL.into(), b"")
+            };
             Ok(FramesIo {
                 source: Box::new(QuicSource(frames_rx)),
                 sink: Box::new(QuicSink {
@@ -1057,7 +1060,8 @@ fn serve(
                     done: HashSet::new(),
                     retired: Arc::clone(&retired),
                 }),
-                stop: Box::new(move || stopper.close(close::NORMAL.into(), b"")),
+                stop: Box::new(close.clone()),
+                write_failed: Box::new(close),
                 retired: Some(retired),
             })
         },

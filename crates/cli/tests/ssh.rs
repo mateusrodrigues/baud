@@ -441,6 +441,33 @@ impl Shell {
         }
     }
 
+    /// Starts a session and follows its block until it is live.
+    fn open(&mut self) -> BlockId {
+        let (tx, rx) = mpsc::channel();
+        self.client.call::<SessionCreate>(
+            SessionCreateParams {
+                label: None,
+                command: None,
+            },
+            move |r| {
+                let _ = tx.send(r);
+            },
+        );
+        let made = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        self.client.attach(made.session);
+        let block = BlockId::from(made.block);
+        self.client.watch(block.clone());
+        self.wait_live(&block);
+        block
+    }
+
+    fn wait_live(&mut self, block: &BlockId) {
+        self.wait("a live pane", |e| match e {
+            Event::Pane { block: b, state } if b == block && *state == PaneState::Live => Some(()),
+            _ => None,
+        });
+    }
+
     fn type_line(&self, block: &BlockId, text: &str) {
         for c in text.chars() {
             self.client
@@ -448,6 +475,27 @@ impl Shell {
         }
         self.client
             .key(block.clone(), KeyEvent::press(Key::Enter, Mods::NONE));
+    }
+}
+
+impl Remote {
+    /// A program for the core's ssh. That inherits this process's
+    /// environment, so this sets what the stand-in and the remote command
+    /// need, rather than changing the test process's own.
+    fn wrapper(&self, pid_file: &Path) -> PathBuf {
+        let wrapper = self.path("ssh-wrapper");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}' FAKE_SSH_PID='{}'\nexec '{}' \"$@\"\n",
+                self.path("run").display(),
+                pid_file.display(),
+                self.path("ssh").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
     }
 }
 
@@ -462,43 +510,11 @@ fn the_client_core_types_through_ssh_and_survives_a_lost_link() {
     let remote = Remote::started();
     let pid = remote.path("ssh-pid");
     let mut dialer = remote.dialer();
-    // The core's ssh inherits this process's environment: a wrapper sets
-    // what the stand-in and the remote command need, rather than changing
-    // the test process's own.
-    let wrapper = remote.path("ssh-wrapper");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}' FAKE_SSH_PID='{}'\nexec '{}' \"$@\"\n",
-            remote.path("run").display(),
-            pid.display(),
-            remote.path("ssh").display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    dialer.target.program = wrapper;
+    dialer.target.program = remote.wrapper(&pid);
 
     let mut shell = Shell::start(dialer);
     shell.wait_state("connection", |s| *s == ConnectionState::Connected);
-    let (tx, rx) = mpsc::channel();
-    shell.client.call::<SessionCreate>(
-        SessionCreateParams {
-            label: None,
-            command: None,
-        },
-        move |r| {
-            let _ = tx.send(r);
-        },
-    );
-    let made = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
-    shell.client.attach(made.session);
-    let block = BlockId::from(made.block);
-    shell.client.watch(block.clone());
-    shell.wait("a live pane", |e| match e {
-        Event::Pane { block: b, state } if *b == block && *state == PaneState::Live => Some(()),
-        _ => None,
-    });
+    let block = shell.open();
     shell.type_line(&block, "hello");
     // Echoed by the terminal, then by cat.
     shell.wait_screen(&block, "hello\nhello");
@@ -511,6 +527,29 @@ fn the_client_core_types_through_ssh_and_survives_a_lost_link() {
     shell.wait_state("connection again", |s| *s == ConnectionState::Connected);
     shell.type_line(&block, "again");
     shell.wait_screen(&block, "hello\nhello\nagain\nagain");
+}
+
+/// Closing kills ssh, but not before the server has what was typed.
+#[test]
+fn closing_a_client_over_ssh_sends_what_was_typed() {
+    let remote = Remote::started();
+    let mut dialer = remote.dialer();
+    dialer.target.program = remote.wrapper(&remote.path("ssh-pid"));
+    let mut shell = Shell::start(dialer.clone());
+    shell.wait_state("connection", |s| *s == ConnectionState::Connected);
+    let block = shell.open();
+    let mut want = String::new();
+    // Which gets there first is a race without the wait: a few tries.
+    for i in 0..10 {
+        let line = format!("last words {i}");
+        shell.type_line(&block, &line);
+        drop(shell);
+        shell = Shell::start(dialer.clone());
+        shell.client.watch(block.clone());
+        shell.wait_live(&block);
+        want += &format!("{line}\n{line}\n");
+        shell.wait_screen(&block, want.trim_end());
+    }
 }
 
 #[test]

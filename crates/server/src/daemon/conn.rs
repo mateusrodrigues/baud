@@ -102,6 +102,11 @@ pub(super) fn serve(stream: UnixStream, tx: &Sender<Msg>, stats: &Arc<DataStats>
                 stop: Box::new(move || {
                     let _ = stream.shutdown(Shutdown::Both);
                 }),
+                // Not the reading half: some systems throw away what
+                // waits there to be read.
+                write_failed: Box::new(move || {
+                    let _ = stream.shutdown(Shutdown::Write);
+                }),
                 retired: None,
             })
         },
@@ -139,6 +144,10 @@ pub(super) struct FramesIo<'a> {
     pub sink: Box<dyn FrameSink + Send + 'a>,
     /// Ends the transport, so a read or write blocked on it fails.
     pub stop: Box<dyn Fn() + Sync + 'a>,
+    /// Called once a write has failed: the client gets nothing more. It
+    /// must see that the connection is over, but what it sent before is
+    /// still there for `source` to read.
+    pub write_failed: Box<dyn Fn() + Sync + 'a>,
     /// Where the connection reports pane handles it retired with
     /// `block.unsubscribe`, for a sink that keeps something per pane (a
     /// QUIC stream).
@@ -267,6 +276,7 @@ fn serve_frames<W: Write>(conn: &mut Conn<'_, W>, io: FramesIo<'_>, outbox: Arc<
         mut source,
         sink,
         stop,
+        write_failed,
         retired,
     } = io;
     conn.retired = retired;
@@ -288,9 +298,9 @@ fn serve_frames<W: Write>(conn: &mut Conn<'_, W>, io: FramesIo<'_>, outbox: Arc<
             .name("baud-conn-out".into())
             .spawn_scoped(scope, {
                 let outbox = &*outbox;
-                let halt = stop.1;
+                let write_failed = &*write_failed;
                 move || {
-                    write_frames(outbox, sink, halt);
+                    write_frames(outbox, sink, write_failed);
                     drop(done_tx);
                 }
             });
@@ -323,18 +333,18 @@ fn serve_frames<W: Write>(conn: &mut Conn<'_, W>, io: FramesIo<'_>, outbox: Arc<
 }
 
 /// The writer thread: sends frames until the outbox closes or the
-/// transport fails. A failed write ends the connection: stopping the
-/// transport ends the reader too, so it doesn't go on handling calls whose
-/// replies can't be sent.
+/// transport fails. A failed write doesn't end the reader: most often the
+/// client has closed the connection, and what it sent just before (the last
+/// keys typed) is still to be handled. The reader ends where that does.
 fn write_frames(
     outbox: &Outbox,
     mut sink: Box<dyn FrameSink + Send + '_>,
-    stop: &(dyn Fn() + Sync),
+    write_failed: &(dyn Fn() + Sync),
 ) {
     while let Some(frame) = outbox.next() {
         if sink.write(outbox, &frame).is_err() {
             outbox.close();
-            stop();
+            write_failed();
             return;
         }
     }
@@ -1196,15 +1206,22 @@ impl<W: Write> Conn<'_, W> {
 
     // ---- Replies ----
 
+    /// Answers a call. A client that has closed the connection doesn't get
+    /// the answer, but what it sent after the call still counts: the
+    /// connection goes on to the end of that.
     fn reply(&mut self, response: Response) -> Step {
         match self.send(&response) {
             Ok(()) => Step::Continue,
-            Err(_) => Step::Close,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Step::Close,
+            Err(_) => Step::Continue,
         }
     }
 
+    /// Fails with [`io::ErrorKind::InvalidData`] if the response can't be
+    /// put in a message, and otherwise only if the client can't be reached.
     fn send(&mut self, response: &Response) -> io::Result<()> {
-        let mut text = serde_json::to_vec(response).map_err(io::Error::other)?;
+        let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+        let mut text = serde_json::to_vec(response).map_err(|e| invalid(e.to_string()))?;
         match &mut self.out {
             Out::Lines(writer) => {
                 text.push(b'\n');
@@ -1215,7 +1232,7 @@ impl<W: Write> Conn<'_, W> {
                 let text = String::from_utf8(text).expect("JSON is UTF-8");
                 let frame = Frame::Control(text).to_bytes().map_err(|e| {
                     log(format_args!("cannot send a response: {e}"));
-                    io::Error::other(e)
+                    invalid(e.to_string())
                 })?;
                 if outbox.push_control(frame) {
                     Ok(())

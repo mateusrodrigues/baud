@@ -1766,6 +1766,55 @@ fn input_streams_type_what_is_sent_again_once() {
     }
 }
 
+/// Waits until `block`'s screen shows `want`, looking through a connection
+/// of its own.
+fn wait_captured(dirs: &Dirs, block: &str, want: &str) {
+    let mut c = FrameClient::hello(&dirs.socket());
+    let mut text = String::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while text != want {
+        assert!(Instant::now() < deadline, "the screen stays {text:?}");
+        let r = c.ok("block.capture", json!({"block": block}));
+        text = r["text"].as_str().unwrap().to_owned();
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What a client sent before it closed the connection is handled to the
+/// end, though the answers can't reach it any more.
+#[test]
+fn input_sent_just_before_closing_is_typed() {
+    let dirs = Dirs::new();
+    let _server = Server::start(dirs.config());
+    let list = |id| {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "session.list"});
+        Frame::Control(call.to_string())
+    };
+    let mut c = FrameClient::hello(&dirs.socket());
+    let new: SessionCreateResult =
+        serde_json::from_value(c.ok("session.create", json!({}))).unwrap();
+    let (pane, _) = c.subscribe(&new.block);
+    // The client no longer reads, so the server's next write to it fails.
+    c.writer.shutdown(std::net::Shutdown::Read).unwrap();
+    c.send(&list(100));
+    thread::sleep(Duration::from_millis(200));
+    c.send(&list(101));
+    c.send(&input(pane, 0, b"last words\n"));
+    drop(c);
+    wait_captured(&dirs, &new.block, "last words\nlast words\n");
+
+    // The same without frames.
+    let mut c = Client::hello(&dirs.socket());
+    c.writer.shutdown(std::net::Shutdown::Read).unwrap();
+    c.send_line(r#"{"jsonrpc": "2.0", "id": 1, "method": "session.list"}"#);
+    thread::sleep(Duration::from_millis(200));
+    let text = json!({"block": new.block, "text": "more\n"});
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "block.send", "params": text});
+    c.send_line(&call.to_string());
+    drop(c);
+    wait_captured(&dirs, &new.block, "last words\nlast words\nmore\nmore\n");
+}
+
 #[test]
 fn a_flood_arrives_in_bounded_frames_whole_or_after_a_snapshot() {
     let dirs = Dirs::new();
