@@ -344,6 +344,11 @@ with the server through it, as on the local socket: the bytes are the same.
    of each, then their output, on the data plane. See
    [data-plane.md](data-plane.md#attach).
 4. Either side closes the transport. Panes keep running on the server.
+   When a client closes it, the server still handles every call and frame
+   that reached it before, though their answers go nowhere. A transport may
+   throw away what is still on its way when it closes (killing ssh does),
+   so a client that has just sent input SHOULD wait briefly for its
+   [input acks](data-plane.md#input-acks) first.
 
 A client that reconnects passes the output offset its terminal is at
 (`resume`) when it subscribes again, and carries on from there without a

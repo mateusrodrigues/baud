@@ -282,6 +282,11 @@ impl PaneStream {
         Ok(())
     }
 
+    /// Whether the server hasn't acked all the input sent.
+    pub fn has_unacked(&self) -> bool {
+        !self.unacked.is_empty()
+    }
+
     /// The input sent and not acked yet, for [`resend`](Self::resend) on
     /// the next subscription to the pane.
     pub fn take_unacked(&mut self) -> Unacked {

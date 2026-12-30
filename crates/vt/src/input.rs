@@ -86,6 +86,26 @@ macro_rules! keys {
     };
 }
 
+impl Key {
+    /// Whether the key is a modifier by itself (Shift, Ctrl, ...): pressing
+    /// it types nothing.
+    pub fn is_modifier(self) -> bool {
+        matches!(
+            self,
+            Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::ControlLeft
+                | Key::ControlRight
+                | Key::AltLeft
+                | Key::AltRight
+                | Key::MetaLeft
+                | Key::MetaRight
+                | Key::CapsLock
+                | Key::NumLock
+        )
+    }
+}
+
 keys! {
     /* A key the shell can't name: only its text and character count. */
     Unidentified,

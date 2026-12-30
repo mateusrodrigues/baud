@@ -206,24 +206,6 @@ pub fn text(keyval: gdk::Key) -> String {
     }
 }
 
-/// Whether the key is a modifier by itself (Shift, Ctrl, ...): typing it
-/// shows no change worth resetting the scrollback or the cursor blink for.
-pub fn is_modifier(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::ControlLeft
-            | Key::ControlRight
-            | Key::AltLeft
-            | Key::AltRight
-            | Key::MetaLeft
-            | Key::MetaRight
-            | Key::CapsLock
-            | Key::NumLock
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
