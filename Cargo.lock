@@ -317,6 +317,7 @@ dependencies = [
  "baud-vt",
  "libc",
  "proptest",
+ "quinn",
  "rustix",
  "serde",
  "serde_json",
@@ -339,6 +340,7 @@ dependencies = [
  "glib-build-tools",
  "gtk4",
  "libadwaita",
+ "qrcodegen",
  "wgpu",
 ]
 

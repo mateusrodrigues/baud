@@ -199,11 +199,25 @@ const CONNECTION: &[Entry] = &[entry(Action::Retry, "retry", "Retry Now", "<Ctrl
 
 const ABOUT: Entry = entry(Action::About, "about", "About Baud", "");
 
-/// The app's switch for notifications from programs that finish or fail.
-pub const NOTIFY_FINISHED: &str = "notify-finished";
+/// The app's action that opens the preferences.
+pub const PREFERENCES: &str = "preferences";
 
-/// The window's own shortcuts dialog, which GTK gives an action.
-const SHORTCUTS: (&str, &str) = ("Keyboard Shortcuts", "win.show-help-overlay");
+const COMMA: &str = "<Ctrl><Shift>comma";
+
+/// What the comma's key types with Shift, which is what GTK compares: `<`
+/// on some layouts, `;` on most others.
+const SHIFTED_COMMA: [&str; 2] = ["<Ctrl><Shift>less", "<Ctrl><Shift>semicolon"];
+
+/// The app's own: a title, an action and a shortcut. GTK gives the window
+/// that lists the shortcuts its action.
+const APP: &[(&str, &str, &str)] = &[
+    ("Preferences", "app.preferences", COMMA),
+    (
+        "Keyboard Shortcuts",
+        "win.show-help-overlay",
+        "<Ctrl><Shift>question",
+    ),
+];
 
 /// Shortcuts that aren't actions: the pane has them.
 const PANE_KEYS: &[(&str, &str)] = &[
@@ -226,7 +240,13 @@ pub fn set_shortcuts(app: &impl IsA<gtk::Application>) {
     for e in entries().filter(|e| !e.accel.is_empty()) {
         app.set_accels_for_action(&format!("win.{}", e.name), &[e.accel]);
     }
-    app.set_accels_for_action(SHORTCUTS.1, &["<Ctrl><Shift>question"]);
+    for (_, action, accel) in APP {
+        let mut accels = vec![*accel];
+        if *accel == COMMA {
+            accels.extend(SHIFTED_COMMA);
+        }
+        app.set_accels_for_action(action, &accels);
+    }
 }
 
 /// The menu of the header bar.
@@ -242,16 +262,12 @@ pub fn main_menu() -> gio::Menu {
         &[RenameSession],
         &[ClosePane, CloseTab, CloseSession],
     ]);
-    let options = gio::Menu::new();
-    options.append(
-        Some("Notify When Programs Finish"),
-        Some(&format!("app.{NOTIFY_FINISHED}")),
-    );
-    menu.append_section(None, &options);
-    let help = gio::Menu::new();
-    help.append(Some(SHORTCUTS.0), Some(SHORTCUTS.1));
-    append(&help, About);
-    menu.append_section(None, &help);
+    let app = gio::Menu::new();
+    for (title, action, _) in APP {
+        app.append(Some(title), Some(action));
+    }
+    append(&app, About);
+    menu.append_section(None, &app);
     menu
 }
 
@@ -372,7 +388,13 @@ fn shortcuts_ui() -> String {
         }
         ui.push_str("</object></child>");
     }
-    ui.push_str("</object></child></object></interface>");
+    ui.push_str(
+        "<child><object class=\"GtkShortcutsGroup\"><property name=\"title\">App</property>",
+    );
+    for (title, _, accel) in APP {
+        shortcut(&mut ui, title, accel);
+    }
+    ui.push_str("</object></child></object></child></object></interface>");
     ui
 }
 
@@ -387,6 +409,10 @@ mod tests {
         for e in entries().filter(|e| e.action != Action::About) {
             assert!(e.accel.starts_with("<Ctrl><Shift>"), "{}", e.name);
             assert!(seen.insert(e.accel), "{}", e.name);
+        }
+        for (title, _, accel) in APP {
+            assert!(accel.starts_with("<Ctrl><Shift>"), "{title}");
+            assert!(seen.insert(accel), "{title}");
         }
         let names: HashSet<_> = entries().map(|e| e.name).collect();
         assert_eq!(names.len(), entries().count());
@@ -412,7 +438,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [4, 1, 3, 1, 2]);
+        assert_eq!(count(main_menu()), [4, 1, 3, 3]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }

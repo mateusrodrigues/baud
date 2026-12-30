@@ -72,8 +72,9 @@ Options for every verb:
   `<state dir>/hosts/<machine key>/run`, or
   `~/Library/Application Support/baud/run` on macOS, as the server picks
   it; see `baud_proto::local`).
-- `--host TARGET`, `-H`: the server on another machine, through ssh (see
-  below). `--remote-command COMMAND` goes with it.
+- `--host TARGET`, `-H`: the server on another machine: one this machine
+  has [paired](#pairing) with, by its name, or any other [through
+  ssh](#other-machines-through-ssh).
 
 ## Pairing
 
@@ -111,13 +112,37 @@ used the code: revoke it with the command `baud pair` prints.
 - With `--json`, `baud pair` prints two lines: the pairing's link and
   words at once, and how it ended.
 
-Connecting to a paired server without ssh isn't in the CLI yet; `--host`
-still goes through ssh.
+From then on `--host` with the server's name runs any verb there, `attach`
+included, over the network and without ssh:
 
-## Other machines
+```sh
+baud --host desk session list
+baud -H desk attach work
+baud hosts list                             # the servers paired with
+baud hosts remove desk                      # forget one
+```
 
-`--host` runs every verb, `attach` included, against a server on another
-machine, through your own ssh:
+- Both ends prove their keys on every connection (QUIC with TLS 1.3), so
+  there is nothing to type. The device can do what its scope there allows.
+- A name saved here wins over a machine that ssh knows by the same name:
+  `--host ssh://desk` goes through ssh. `--server` and `--remote-command`
+  are for ssh only; the network listener belongs to one server.
+- The address that worked last is tried first, and the others a quarter of a
+  second apart. If the server is somewhere new, pair again.
+- When the server replaces its host key (`baud server rotate-key`), a
+  connection open at the time learns the new one. Without one, `--host`
+  refuses the new key and shows its fingerprint, and this machine pairs
+  again.
+- `hosts remove` only forgets the server here. It still trusts this
+  machine until someone revokes it there (`baud devices revoke`).
+- It needs a UDP path to the server's listener (port 19200 unless it was
+  given another). `--quic` alone listens on that machine only; `--quic-listen
+  0.0.0.0` on every address.
+
+## Other machines through ssh
+
+`--host` also runs every verb, `attach` included, against a server this
+machine hasn't paired with, through your own ssh:
 
 ```sh
 baud --host me@build-box session list
@@ -126,7 +151,7 @@ baud -H build-box --server work run -- make test     # a named server there
 baud -H build-box --remote-command ~/.cargo/bin/baud session list
 ```
 
-`TARGET` is `ssh://[user@]host[:port]` or `[user@]host`, where `host` may be
+Here `TARGET` is `ssh://[user@]host[:port]` or `[user@]host`, where `host` may be
 a `Host` alias from `~/.ssh/config`. baud runs `ssh -T ... -- TARGET 'baud
 proxy'`, and `baud proxy` on the other machine passes the bytes to its local
 server; that server sees a local client of whoever ssh logged in as. ssh
@@ -197,8 +222,8 @@ follow the focus when another client moves it.
 | 0 | success | |
 | 1 | failed | any other server error (`internal_error`, `no_space`, `unsupported_version`, ...), or the connection broke after the handshake |
 | 2 | bad usage | arguments the CLI rejects, `api call` params that aren't a JSON object, `invalid_params`, `method_not_found` |
-| 3 | target not found or ambiguous | `not_found`, `ambiguous` |
-| 4 | server unreachable | no runtime directory, nothing listening on the socket, a server running as another user, or a failed handshake |
+| 3 | target not found or ambiguous | `not_found`, `ambiguous`; `hosts remove` with a name nobody has |
+| 4 | server unreachable | no runtime directory, nothing listening on the socket, a server running as another user, no address of a paired server answering, a device or host key that isn't trusted, or a failed handshake |
 | 130 | interrupted | SIGINT, while `wait`, `events` or `run --wait` waits (the default action ends the CLI; the shell reports 130), or while `attach` runs (it catches it to put the terminal back) |
 
 `wait` and `run --wait` exit with the program's status when it exits: its
@@ -229,7 +254,8 @@ errors found on this side.
 
 `wait`, `events` and `run --wait` ask for frames in the handshake, since
 the server streams events only on a frames connection, and so does
-`attach`; the other verbs keep to one JSON message per line.
+`attach`; the other verbs keep to one JSON message per line. To a paired
+server every verb uses frames, so that each hears of a new host key.
 
 ## Not yet
 

@@ -4,6 +4,7 @@
 use super::*;
 use baud_proto::frame::{FrameType, SnapshotHeader};
 use baud_proto::methods::Software;
+use baud_proto::methods::client::PairingOutcome;
 use baud_vt::KeyAction;
 use proptest::prelude::*;
 use serde_json::json;
@@ -1243,6 +1244,33 @@ fn what_was_there_before_notifications_were_on_is_not_news() {
     r.event(status("block:2", "working", 3));
     r.event(status("block:2", "done", 4));
     assert_eq!(notified(&mut r), 2);
+
+    // Blocked ones can be turned off, without the others.
+    r.wait(60_000);
+    r.engine.set_notify(Some(NotifyPolicy {
+        blocked: false,
+        done: true,
+        ..NotifyPolicy::default()
+    }));
+    r.event(status("block:1", "working", 5));
+    r.event(status("block:1", "blocked", 6));
+    assert_eq!(notified(&mut r), 0);
+    r.event(status("block:2", "working", 5));
+    r.event(status("block:2", "done", 6));
+    assert_eq!(notified(&mut r), 1);
+}
+
+#[test]
+fn the_end_of_a_pairing_is_told() {
+    let mut r = Rig::live("");
+    r.engine.take_events();
+    r.control(&json!({"jsonrpc": "2.0", "method": "client.pairing_ended",
+        "params": {"outcome": "expired"}}));
+    let events = r.engine.take_events();
+    let [Event::PairingEnded(p)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(p.outcome, PairingOutcome::Expired);
 }
 
 #[test]

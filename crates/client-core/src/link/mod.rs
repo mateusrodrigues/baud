@@ -3,8 +3,9 @@
 //! A [`Link`] is one connection past its handshake and switched to frames.
 //! A [`Dial`] makes them, and is where a transport plugs in:
 //! [`local::LocalDialer`] is the local socket's, [`ssh::SshDialer`] runs
-//! `ssh host baud proxy` and talks through its stdio. The rest of the core
-//! sees only frames.
+//! `ssh host baud proxy` and talks through its stdio, and
+//! [`quic::QuicDialer`] reaches a server this device has paired with over
+//! the network. The rest of the core sees only frames.
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -17,6 +18,8 @@ use crate::connection::DialError;
 
 #[cfg(unix)]
 pub mod local;
+#[cfg(unix)]
+pub mod quic;
 pub mod ssh;
 
 /// Connects to one server, again and again.
@@ -51,6 +54,11 @@ pub trait FrameSource: Send {
 pub trait FrameSink: Send {
     /// Sends `frames` in order, waiting until the transport took them.
     fn write(&mut self, frames: &[Frame]) -> io::Result<()>;
+
+    /// Nothing more will be written: waits until the server has what was,
+    /// if closing the connection right away could lose it. It may take as
+    /// long as the network does, unless the connection is stopped.
+    fn finish(&mut self) {}
 }
 
 /// Frames on one ordered byte stream.
@@ -102,16 +110,8 @@ impl std::fmt::Display for HelloError {
     }
 }
 
-/// Does the handshake as `client`, asking for `framing`: a line each way,
-/// whatever comes after it. Both sides use `framing` from the next byte on,
-/// and `reader` may already hold some of it.
-pub(crate) fn hello(
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-    client: Software,
-    framing: Framing,
-) -> Result<HelloResult, HelloError> {
-    let failed = |e: io::Error| HelloError::Failed(e.to_string());
+/// The handshake's request, as the line that starts a connection.
+fn hello_line(client: Software, framing: Framing) -> String {
     let request = Request::call::<Hello>(
         0,
         &HelloParams {
@@ -122,19 +122,17 @@ pub(crate) fn hello(
     );
     let mut line = serde_json::to_string(&request).expect("a request serializes to JSON");
     line.push('\n');
-    writer.write_all(line.as_bytes()).map_err(failed)?;
-    writer.flush().map_err(failed)?;
-    let mut answer = Vec::new();
-    reader
-        .take(MAX_HELLO)
-        .read_until(b'\n', &mut answer)
-        .map_err(failed)?;
+    line
+}
+
+/// Reads the line the server answered the handshake with.
+fn hello_answer(answer: &[u8]) -> Result<HelloResult, HelloError> {
     if answer.last() != Some(&b'\n') {
         return Err(HelloError::Failed(
             "the server closed the connection without answering".into(),
         ));
     }
-    let Ok(answer) = std::str::from_utf8(&answer) else {
+    let Ok(answer) = std::str::from_utf8(answer) else {
         return Err(HelloError::NotBaud("a bad message: not UTF-8".into()));
     };
     let response = match Message::parse(answer) {
@@ -151,4 +149,26 @@ pub(crate) fn hello(
             .into_result::<Hello>()
             .map_err(|e| HelloError::Failed(format!("{} ({})", e.message, e.code.name()))),
     }
+}
+
+/// Does the handshake as `client`, asking for `framing`: a line each way,
+/// whatever comes after it. Both sides use `framing` from the next byte on,
+/// and `reader` may already hold some of it.
+pub(crate) fn hello(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    client: Software,
+    framing: Framing,
+) -> Result<HelloResult, HelloError> {
+    let failed = |e: io::Error| HelloError::Failed(e.to_string());
+    writer
+        .write_all(hello_line(client, framing).as_bytes())
+        .map_err(failed)?;
+    writer.flush().map_err(failed)?;
+    let mut answer = Vec::new();
+    reader
+        .take(MAX_HELLO)
+        .read_until(b'\n', &mut answer)
+        .map_err(failed)?;
+    hello_answer(&answer)
 }

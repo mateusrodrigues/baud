@@ -40,7 +40,8 @@ use std::time::Duration;
 use baud_proto::frame::{Frame, InputOutcome, PaneHandle};
 use baud_proto::methods::block::{self, SubscribeResult};
 use baud_proto::methods::client::{
-    HostKeyRotated, HostKeyRotatedParams, SetClipboard, SetClipboardParams,
+    HostKeyRotated, HostKeyRotatedParams, PairingEnded, PairingEndedParams, SetClipboard,
+    SetClipboardParams,
 };
 use baud_proto::methods::session::{
     Attach, AttachParams, CellSize, Detach, SessionInfo, SessionList,
@@ -192,6 +193,10 @@ pub enum Event {
     /// The server's host key changed. Check it with
     /// `baud_transport::rotation` before trusting the new one.
     HostKeyRotated(HostKeyRotatedParams),
+    /// The pairing this client opened with `devices.pair` is over. One that
+    /// ended with the connection isn't told of: see
+    /// [`Connection`](Self::Connection).
+    PairingEnded(PairingEndedParams),
     InputRefused {
         block: BlockId,
         why: Refused,
@@ -1066,6 +1071,11 @@ impl Engine {
             HostKeyRotated::NAME => {
                 if let Ok(p) = n.server_params::<HostKeyRotated>() {
                     self.events.push(Event::HostKeyRotated(p));
+                }
+            }
+            PairingEnded::NAME => {
+                if let Ok(p) = n.server_params::<PairingEnded>() {
+                    self.events.push(Event::PairingEnded(p));
                 }
             }
             _ => {}

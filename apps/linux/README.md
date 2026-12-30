@@ -47,13 +47,14 @@ of the one the window shows.
 - Follows the desktop: its monospace font setting and text scaling, its
   dark style (Baud Night, else Baud Day), and the screen's scale factor.
 - Puts what a program copies (OSC 52) on the clipboard.
+- Has preferences (Ctrl+Shift+comma, or the main menu), which also pair
+  devices (below).
 - Shows on each tab what its programs report, and notifies when one is
   blocked (below).
 
 Not yet: other hosts in the sidebar, moving tabs (the protocol has no
 call for it, so they can't be dragged) and naming them, scaling a window
-sized for another client, preferences, remote servers, and Flatpak
-packaging.
+sized for another client, windows on remote servers, and Flatpak packaging.
 
 ## Running it
 
@@ -185,6 +186,31 @@ has no panes to show it in, and says so in its middle.
 The core drops what was queued if the server restarted or once the client is
 offline; a toast says that some typing was lost.
 
+## Preferences
+
+An Adwaita preferences dialog (`prefs`), after the LinuxPrefs design, open in
+one window at a time. A choice holds at once, in every window, and is kept in
+`$XDG_CONFIG_HOME/baud/gtk.ini` (`settings`), which has what the person can
+choose here and whether they hid the sidebar:
+
+- General: whether programs may copy to the clipboard, and whether closing a
+  tab or a session with several panes asks first.
+- Appearance: the terminal theme (Baud Night and Baud Day, following the
+  desktop unless one is chosen), the font (the desktop's monospace font, or
+  any monospace family at a size) and ligatures. The windows themselves
+  always follow the desktop.
+- Hosts & Devices (`hosts`): the servers this computer has paired with
+  (`baud_client_core::servers`, shared with the CLI) and its key; the devices
+  that may connect to the server here, which can be revoked. *Show QR Code*
+  lets a new device in, as `baud pair` does, and *Add Host* makes this
+  computer the new device, as `baud pair join` does (`pair`). Without the
+  server's network listener there are no devices, and it says so.
+- Notifications (below).
+
+The page of hosts and devices has a connection of its own, for as long as the
+dialog is open; a pairing code stops working when its page closes. The app
+can't open a window on a paired server yet, and the page can't remove one.
+
 ## Program status
 
 What programs report about themselves (OSC 7501, or OSC 9;4 progress) shows
@@ -201,8 +227,8 @@ the window that shows its session or else in the one used last. The notification
 the program has its answer, when the pane is seen, or when the app closes.
 At most one per session comes in a minute, and three in all: past that, the
 badge has to do. Programs that finish or fail notify, quietly, only if
-"Notify When Programs Finish" is on in the main menu (kept in
-`$XDG_CONFIG_HOME/baud/gtk.ini`).
+the person turns that on in the preferences; notifications for blocked ones
+can be turned off there.
 
 The rules are the client core's (`status`), and it applies them: the shell
 says which pane is looked at (`Client::set_viewing`), shows and withdraws

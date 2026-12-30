@@ -12,6 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use baud_server::daemon::{Daemon, DaemonConfig, ShutdownHandle, StartError};
+use baud_server::network::NetworkConfig;
+use baud_server::network::devices::create_empty;
 use baud_server::pty::{Pty, PtyCommand, PtyOutput, PtySize};
 use serde_json::{Value, json};
 
@@ -41,6 +43,11 @@ impl Server {
         let mut config =
             DaemonConfig::named("default", root.join("run"), &root.join("state")).unwrap();
         config.command = PtyCommand::new("cat");
+        let devices = root.join("devices");
+        create_empty(&devices).unwrap();
+        let mut network = NetworkConfig::new(devices, root.join("host_key"));
+        network.bind = "127.0.0.1:0".parse().unwrap();
+        config.network = Some(network);
         let daemon = Daemon::start(config).unwrap();
         let shutdown = daemon.shutdown_handle();
         let thread = Some(thread::spawn(move || daemon.run()));
@@ -106,34 +113,38 @@ impl Server {
         }
     }
 
-    /// Starts `baud --json --host far-away attach args...` in a terminal
-    /// of `size`, with a stand-in for ssh that runs the remote command
-    /// here.
-    fn attach_over_ssh(&self, size: PtySize, args: &[&str]) -> Attached {
+    /// `baud --json args...` in a terminal of `size`, on another machine: it
+    /// finds no server on its own, and has a stand-in for ssh that runs the
+    /// remote command here.
+    fn elsewhere(&self, size: PtySize, args: &[&str]) -> Attached {
         let ssh = self.root.join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nexec sh -c \"exec $3\"\n",
+            format!(
+                "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\n\
+                 export XDG_RUNTIME_DIR='{}'\nexec sh -c \"exec $3\"\n",
+                self.runtime().display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A program in a terminal starts in its home directory.
+        let home = self.root.join("laptop");
+        std::fs::create_dir_all(&home).unwrap();
         let mut cmd = PtyCommand::new(env!("CARGO_BIN_EXE_baud"));
-        cmd.args(["--host", "far-away", "--remote-command"])
-            .arg(env!("CARGO_BIN_EXE_baud"))
-            .arg("--json")
-            .arg("attach")
+        cmd.arg("--json")
             .args(args)
             .env("BAUD_SSH", &ssh)
-            .env("XDG_RUNTIME_DIR", self.runtime())
+            .env("XDG_RUNTIME_DIR", self.root.join("nothing-here"))
+            .env("XDG_STATE_HOME", &home)
+            .env("HOME", &home)
             .size(size);
         let (pty, out) = Pty::spawn(&cmd).unwrap();
-        let mut a = Attached {
+        Attached {
             pty,
             out,
             seen: Vec::new(),
-        };
-        a.expect("\x1b[!p");
-        a
+        }
     }
 
     /// Starts `baud attach` and waits until it drew the block: the
@@ -250,16 +261,23 @@ fn attach_types_resizes_and_detaches() {
     assert_eq!(list["sessions"][0]["id"], json!(session));
 }
 
-#[test]
-fn attach_through_ssh() {
-    let server = Server::start();
+const THROUGH_SSH: &[&str] = &[
+    "--host",
+    "far-away",
+    "--remote-command",
+    env!("CARGO_BIN_EXE_baud"),
+];
+
+/// Attaches to the only session with `baud args... attach` on another
+/// machine, types, and detaches; what is typed right before still arrives.
+fn attach_from_elsewhere(server: &Server, args: &[&str]) {
     let created = server.ok(&["session", "create"]);
     let block = created["block"].as_str().unwrap().to_owned();
-    let mut a = server.attach_over_ssh(PtySize::new(100, 30), &[]);
+    let mut a = server.elsewhere(PtySize::new(100, 30), &[args, &["attach"]].concat());
+    a.expect("\x1b[!p");
     server.wait_for_size(json!({"cols": 100, "rows": 30}));
     a.type_(b"far\r");
     a.expect("far\r\nfar\r\n");
-    // Detaching kills ssh, but the keys typed just before still arrive.
     a.type_(b"away\r\x1c");
     let (code, out) = a.wait();
     assert_eq!(code, 0, "{out}");
@@ -273,6 +291,22 @@ fn attach_through_ssh() {
         assert!(start.elapsed() < TIMEOUT, "the screen stays {screen}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn attach_through_ssh() {
+    attach_from_elsewhere(&Server::start(), THROUGH_SSH);
+}
+
+#[test]
+fn attach_to_a_paired_server() {
+    let server = Server::start();
+    // Pairs through ssh, and needs it no more.
+    let pair = [THROUGH_SSH, &["pair", "join", "--name", "desk"]].concat();
+    let (code, out) = server.elsewhere(PtySize::new(200, 30), &pair).wait();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(summary(&out)["name"], "desk");
+    attach_from_elsewhere(&server, &["--host", "desk"]);
 }
 
 #[test]

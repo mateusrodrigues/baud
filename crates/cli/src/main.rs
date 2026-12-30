@@ -1,13 +1,14 @@
 //! The `baud` command-line interface: a client of a server's control
 //! plane.
 //!
-//! Every verb connects to the server's Unix socket, or with `--host` runs
-//! `ssh host baud proxy` to reach one on another machine, does the
-//! `server.hello` handshake and makes its calls. `--json` prints the call's result as one
-//! line of JSON on stdout, in the shape `baud api describe` gives for the
-//! method; without it the output is for people and may change. Errors go to
-//! stderr (as JSON with `--json`), and the exit status says what kind of
-//! failure it was (see [`failure`] and `baud --help`).
+//! Every verb connects to the server's Unix socket, or with `--host` to a
+//! server on another machine: over the network if this machine has paired
+//! with it, else by running `ssh host baud proxy`. It then does the
+//! `server.hello` handshake and makes its calls. `--json` prints the call's
+//! result as one line of JSON on stdout, in the shape `baud api describe`
+//! gives for the method; without it the output is for people and may
+//! change. Errors go to stderr (as JSON with `--json`), and the exit status
+//! says what kind of failure it was (see [`failure`] and `baud --help`).
 //!
 //! The verbs for scripts and agents (`run`, `wait`, `capture`, `send`,
 //! `events`) are in [`verbs`]; `wait`, `events` and `run --wait` follow
@@ -17,7 +18,8 @@
 //! `baud devices` and `baud server rotate-key` manage the devices the
 //! server trusts and its host key ([`devices`]). `baud pair` lets a new
 //! device in, and `baud pair join` is that device's end ([`pair`]). `baud
-//! proxy` is the other end of `--host` ([`proxy`]).
+//! hosts` lists the servers this machine has paired with ([`hosts`]). `baud
+//! proxy` is the other end of `--host` through ssh ([`proxy`]).
 
 #[cfg(unix)]
 mod attach;
@@ -27,6 +29,8 @@ mod client;
 mod devices;
 #[cfg(unix)]
 mod failure;
+#[cfg(unix)]
+mod hosts;
 #[cfg(unix)]
 mod human;
 #[cfg(unix)]
@@ -70,6 +74,7 @@ mod cli {
     use crate::client::{Client, Target};
     use crate::devices::{self, DevicesCommand, ServerCommand};
     use crate::failure::{EXIT_USAGE, Failure};
+    use crate::hosts::{self, HostsCommand};
     use crate::{human, verbs};
 
     const EXIT_CODES: &str = "\
@@ -116,12 +121,14 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// ~/Library/Application Support/baud/run on macOS]
         #[arg(long, global = true, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
-        /// Reach a server on another machine with ssh, which runs `baud
-        /// proxy` there: ssh://[user@]host[:port], or [user@]host
+        /// Reach a server on another machine: the name of one this machine
+        /// has paired with (see `baud hosts`), or ssh://[user@]host[:port] or
+        /// [user@]host for one to reach with ssh, which runs `baud proxy`
+        /// there
         #[arg(long, short = 'H', global = true, value_name = "TARGET")]
         host: Option<String>,
-        /// With --host, the command that runs baud there, for when it isn't
-        /// on the PATH of non-interactive shells [default: baud]
+        /// With --host and ssh, the command that runs baud there, for when it
+        /// isn't on the PATH of non-interactive shells [default: baud]
         #[arg(long, global = true, value_name = "COMMAND", requires = "host")]
         remote_command: Option<String>,
     }
@@ -154,13 +161,17 @@ With --json, a result is one line of JSON on stdout, shaped as
         /// Pair a new device with the server: show a QR code, a link and 12
         /// words, any of which lets one device in, once, within 5 minutes
         Pair(crate::pair::PairArgs),
+        /// List and forget the servers this machine has paired with, which
+        /// --host reaches by name
+        #[command(subcommand)]
+        Hosts(HostsCommand),
         /// Manage the server itself: its host key
         #[command(subcommand)]
         Server(ServerCommand),
         /// Use a session in this terminal, until the detach key (Ctrl-\)
         Attach(crate::attach::AttachArgs),
         /// Pass stdin and stdout through to the server's socket: what
-        /// `--host` runs over ssh
+        /// `--host` runs through ssh
         Proxy,
     }
 
@@ -403,19 +414,42 @@ With --json, a result is one line of JSON on stdout, shaped as
                         .into(),
                 ));
             }
-            let mut target =
-                SshTarget::parse(&host).map_err(|e| Failure::Usage(format!("--host: {e}")))?;
-            target.server = (server != local::DEFAULT_SERVER).then_some(server);
-            if let Some(command) = remote_command {
-                target.remote_command = command;
+            if matches!(cli.command, Command::Hosts(_)) {
+                return Err(Failure::Usage(
+                    "baud hosts is about this machine; it takes no --host".into(),
+                ));
             }
-            return connect_and_run(
-                cli.command,
-                &Target::Ssh(target),
-                json,
-                api_params,
-                send_text,
-            );
+            let target = match hosts::paired(&host)? {
+                Some((servers, name)) => {
+                    let ssh_only = if remote_command.is_some() {
+                        Some("--remote-command")
+                    } else if server != local::DEFAULT_SERVER {
+                        Some("--server")
+                    } else {
+                        None
+                    };
+                    if let Some(option) = ssh_only {
+                        return Err(Failure::Usage(format!(
+                            "{name} is a server this machine has paired with, so {option} doesn't \
+                             apply; to go through ssh, use --host ssh://{name}"
+                        )));
+                    }
+                    Target::Paired(servers, name)
+                }
+                None => {
+                    let mut target = SshTarget::parse(&host)
+                        .map_err(|e| Failure::Usage(format!("--host: {e}")))?;
+                    target.server = (server != local::DEFAULT_SERVER).then_some(server);
+                    if let Some(command) = remote_command {
+                        target.remote_command = command;
+                    }
+                    Target::Ssh(target)
+                }
+            };
+            return connect_and_run(cli.command, &target, json, api_params, send_text);
+        }
+        if let Command::Hosts(command) = cli.command {
+            return hosts::run(command, &Output { json }).map(Done::from);
         }
         // The new device's end: it has no server to call yet.
         if let Command::Pair(args) = &cli.command
@@ -491,7 +525,7 @@ With --json, a result is one line of JSON on stdout, shaped as
             Command::Api(_) | Command::Session(_) | Command::Devices(_) | Command::Server(_) => {
                 commands(&mut client, &out, command, api_params)?
             }
-            Command::Attach(_) | Command::Pair(_) | Command::Proxy => {
+            Command::Attach(_) | Command::Pair(_) | Command::Hosts(_) | Command::Proxy => {
                 unreachable!("handled above")
             }
         };
