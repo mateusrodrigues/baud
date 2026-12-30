@@ -218,8 +218,12 @@ Outside the crates:
   Program status shows on the tabs and in the sidebar (`badge`; the icons
   and styles are in `data`, compiled in by `build.rs`), and as desktop
   notifications, decided once per server on its `host` connection
-  (`notify`); `settings` keeps what the person chose. How the connection is
-  shows in the panes, as a chip over the dimmed last screen (`connection`).
+  (`notify`). How the connection is shows in the panes, as a chip over the
+  dimmed last screen (`connection`). The preferences dialog (`prefs`)
+  changes what `settings` keeps and every window follows; its page of hosts
+  and devices (`hosts`) lists the paired servers and the devices the local
+  server trusts, on a connection of its own, and pairs in both directions
+  (`pair`).
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.

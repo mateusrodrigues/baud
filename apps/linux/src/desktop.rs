@@ -4,6 +4,8 @@
 use baud_render::{FontConfig, Theme};
 use gtk::{gio, pango, prelude::*};
 
+use crate::settings::{Settings, ThemeChoice};
+
 const INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
 const MONOSPACE_KEY: &str = "monospace-font-name";
 
@@ -34,12 +36,22 @@ pub fn text_dpi() -> f64 {
     }
 }
 
-/// The font to draw panes in, at a scale factor of 1: the desktop's
-/// monospace font setting (the plan's choice for Linux), or the renderer's
-/// default.
-pub fn font(settings: Option<&gio::Settings>) -> FontConfig {
-    let name = settings.map(|s| s.string(MONOSPACE_KEY).to_string());
-    font_from(name.as_deref(), text_dpi())
+/// The name of the desktop's monospace font setting ("Source Code Pro 11"),
+/// if it has one.
+pub fn monospace(interface: Option<&gio::Settings>) -> Option<String> {
+    let name = interface?.string(MONOSPACE_KEY).to_string();
+    (!name.trim().is_empty()).then_some(name)
+}
+
+/// The font to draw panes in, at a scale factor of 1: the one the person
+/// chose, else the desktop's monospace font setting (the plan's choice for
+/// Linux), or the renderer's default.
+pub fn font(interface: Option<&gio::Settings>, chosen: &Settings) -> FontConfig {
+    let name = chosen.font.clone().or_else(|| monospace(interface));
+    FontConfig {
+        ligatures: chosen.ligatures,
+        ..font_from(name.as_deref(), text_dpi())
+    }
 }
 
 /// The font a Pango font name (`"Source Code Pro 11"`) asks for, at `dpi`.
@@ -77,10 +89,15 @@ fn is_generic(family: &str) -> bool {
         .any(|g| family.eq_ignore_ascii_case(g))
 }
 
-/// The terminal theme for the desktop's style: Baud Night when it prefers
-/// dark, Baud Day otherwise.
-pub fn theme(dark: bool) -> Theme {
-    if dark {
+/// The terminal theme: for the desktop's style, Baud Night when it prefers
+/// dark and Baud Day otherwise.
+pub fn theme(choice: ThemeChoice, dark: bool) -> Theme {
+    let night = match choice {
+        ThemeChoice::Desktop => dark,
+        ThemeChoice::Night => true,
+        ThemeChoice::Day => false,
+    };
+    if night {
         Theme::baud_night()
     } else {
         Theme::baud_day()
@@ -107,6 +124,15 @@ mod tests {
         assert!((f.size - 14.666_667).abs() < 0.001);
         let f = font_from(Some("Fira Code, Monospace 10"), 96.0);
         assert_eq!(f.families, ["Fira Code"]);
+    }
+
+    #[test]
+    fn a_chosen_theme_stays_whatever_the_desktop_does() {
+        let (night, day) = (Theme::baud_night(), Theme::baud_day());
+        assert_eq!(theme(ThemeChoice::Desktop, true), night);
+        assert_eq!(theme(ThemeChoice::Desktop, false), day);
+        assert_eq!(theme(ThemeChoice::Night, false), night);
+        assert_eq!(theme(ThemeChoice::Day, true), day);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 use crate::names;
+use crate::settings::Settings;
 
 /// The app's action behind a notification, with the server, the session and
 /// the block it came from.
@@ -87,12 +88,12 @@ impl Drop for Notifications {
     }
 }
 
-/// What notifies: a blocked program, and with `finished` one that finishes
-/// or fails too.
-pub fn policy(finished: bool) -> NotifyPolicy {
+/// What notifies, as the person chose.
+pub fn policy(settings: &Settings) -> NotifyPolicy {
     NotifyPolicy {
-        done: finished,
-        error: finished,
+        blocked: settings.notify_blocked,
+        done: settings.notify_finished,
+        error: settings.notify_finished,
         ..NotifyPolicy::default()
     }
 }
