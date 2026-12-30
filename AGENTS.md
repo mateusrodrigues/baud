@@ -217,7 +217,9 @@ Outside the crates:
   session's windows (`app`) and a sidebar to switch, create, rename and
   close sessions (`sidebar`; the questions are in `dialogs`, what things
   are called in `names`), which it lists from one connection per server
-  that is attached to no session (`host`). A tab shows the window's panes where
+  that is attached to no session (`host`), and a popover that finds
+  sessions, tabs and actions (`picker`; what matches, and in which order,
+  is in `search`). A tab shows the window's panes where
   the server has them and the dividers to drag (`panes`, over the pixel
   geometry in `layout`), a pane being the terminal widget (`terminal`: keys
   from scan codes (`keys`), the input method and the text it is composing
@@ -291,6 +293,7 @@ cargo run -p baud-render --example render_png -- out.png
 # libghostty-vt backend (needs Zig 0.17.x on PATH, see crates/vt/README.md).
 # CI builds it with LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe; set it locally
 # too, or Debug libghostty-vt makes the server tests take minutes.
+# If zig itself crashes, run crates/vt/fetch-aro.sh first (see that README).
 cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
 cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings

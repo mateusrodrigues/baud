@@ -18,6 +18,12 @@ tabbar tab indicator {
 .session-note.needs-you {
   color: #f0a43a;
 }
+.picker row.blocked {
+  background-color: #33260f;
+}
+.picker row.blocked:selected {
+  background-color: mix(#33260f, #f0a43a, 0.22);
+}
 .connection {
   border-color: #2c3033;
   background: #1e2123;

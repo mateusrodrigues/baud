@@ -179,6 +179,10 @@ impl Sidebar {
             "list-add-symbolic",
             menus::Action::NewSession,
         ));
+        header.pack_end(&menus::button(
+            "system-search-symbolic",
+            menus::Action::GoToSession,
+        ));
         let hosts = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["sessions"])

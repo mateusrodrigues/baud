@@ -11,9 +11,12 @@ use baud_proto::methods::session::Direction;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use crate::search::ActionEntry;
+
 /// Something the person can do in a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    GoToSession,
     NewSession,
     CloseSession,
     RenameSession,
@@ -58,8 +61,17 @@ const fn entry(
     }
 }
 
+/// Opens the session picker, and closes it again.
+pub const PICKER_ACCEL: &str = "<Ctrl><Shift>k";
+
 /// Those that a tab has too are the tab's with Alt.
 const SESSIONS: &[Entry] = &[
+    entry(
+        Action::GoToSession,
+        "go-to-session",
+        "Go to Session…",
+        PICKER_ACCEL,
+    ),
     entry(
         Action::NewSession,
         "new-session",
@@ -249,6 +261,39 @@ pub fn set_shortcuts(app: &impl IsA<gtk::Application>) {
     }
 }
 
+/// The actions the session picker offers: all of them but itself.
+pub fn searchable() -> Vec<ActionEntry> {
+    use Action::*;
+    let shortcut = |accel: &str| {
+        gtk::accelerator_parse(accel)
+            .map(|(key, modifiers)| gtk::accelerator_get_label(key, modifiers).to_string())
+            .unwrap_or_default()
+    };
+    let mut all: Vec<ActionEntry> = entries()
+        .filter(|e| e.action != GoToSession)
+        .map(|e| ActionEntry {
+            name: format!("win.{}", e.name),
+            title: e.title.to_owned(),
+            icon: match e.action {
+                NewSession => "list-add-symbolic",
+                NewTab => "tab-new-symbolic",
+                Split(_) => "view-dual-symbolic",
+                _ => "system-run-symbolic",
+            },
+            shortcut: shortcut(e.accel),
+            common: matches!(e.action, NewSession | NewTab | Split(_)),
+        })
+        .collect();
+    all.extend(APP.iter().map(|(title, action, accel)| ActionEntry {
+        name: (*action).to_owned(),
+        title: (*title).to_owned(),
+        icon: "system-run-symbolic",
+        shortcut: shortcut(accel),
+        common: false,
+    }));
+    all
+}
+
 /// The menu of the header bar.
 pub fn main_menu() -> gio::Menu {
     use Action::*;
@@ -259,7 +304,7 @@ pub fn main_menu() -> gio::Menu {
             Split(Direction::Right),
             Split(Direction::Down),
         ],
-        &[RenameSession],
+        &[GoToSession, RenameSession],
         &[ClosePane, CloseTab, CloseSession],
     ]);
     let app = gio::Menu::new();
@@ -438,7 +483,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(count(main_menu()), [4, 1, 3, 3]);
+        assert_eq!(count(main_menu()), [4, 2, 3, 3]);
         assert_eq!(count(pane_menu()), [2, 2, 1]);
     }
 }

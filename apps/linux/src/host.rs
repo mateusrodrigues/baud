@@ -16,12 +16,15 @@ use baud_client_core::engine::{EngineConfig, Event};
 use baud_client_core::link::local::LocalDialer;
 use baud_client_core::session::Session;
 use baud_client_core::status::Summary;
-use baud_client_core::{BlockId, SessionId};
+use baud_client_core::{BlockId, SessionId, WindowId};
 use baud_proto::local;
-use baud_proto::methods::session::{FocusBlock, FocusBlockParams};
+use baud_proto::methods::session::{
+    FocusBlock, FocusBlockParams, SelectWindow, SelectWindowParams,
+};
 use gtk::glib;
 
 use crate::notify::{self, Notifications};
+use crate::search::SessionStatus;
 use crate::settings::Settings;
 
 /// Hears that there is something new to show of a host.
@@ -123,6 +126,25 @@ impl Host {
             .with(move |e| ids.iter().map(|s| e.status().session_summary(s)).collect())
     }
 
+    /// The program status in each of these sessions and in their tabs.
+    pub fn tab_status(&self, sessions: &[Session]) -> Vec<SessionStatus> {
+        let ids: Vec<(SessionId, Vec<WindowId>)> = sessions
+            .iter()
+            .map(|s| {
+                let tabs = s.windows.iter().map(|w| w.id.clone());
+                (s.id.clone(), tabs.collect())
+            })
+            .collect();
+        self.client.with(move |e| {
+            let status = e.status();
+            let of = |(s, tabs): &(SessionId, Vec<WindowId>)| SessionStatus {
+                session: status.session_summary(s),
+                tabs: tabs.iter().map(|w| status.window_summary(w)).collect(),
+            };
+            ids.iter().map(of).collect()
+        })
+    }
+
     /// Tries to connect again, if it isn't connected.
     pub fn retry_now(&self) {
         self.client.retry_now();
@@ -155,6 +177,15 @@ impl Host {
             block: block.to_owned(),
         };
         self.client.call::<FocusBlock>(params, |_| {});
+    }
+
+    /// Makes a tab its session's active one, for every client of it. One
+    /// that has closed leaves things as they are.
+    pub fn go_to_tab(&self, window: &WindowId) {
+        let params = SelectWindowParams {
+            window: window.to_string(),
+        };
+        self.client.call::<SelectWindow>(params, |_| {});
     }
 
     fn changed_soon(self: &Rc<Self>) {
