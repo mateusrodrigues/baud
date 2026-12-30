@@ -7,12 +7,25 @@ use gtk::glib;
 
 const NOTIFICATIONS: &str = "notifications";
 const FINISHED: &str = "finished";
+const WINDOW: &str = "window";
+const SIDEBAR: &str = "sidebar";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Notify quietly when a program finishes or fails, as well as when
     /// one is blocked.
     pub notify_finished: bool,
+    /// Windows wide enough for it open with the sidebar.
+    pub sidebar: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            notify_finished: false,
+            sidebar: true,
+        }
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -24,8 +37,11 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         let file = glib::KeyFile::new();
         let _ = file.load_from_file(path, glib::KeyFileFlags::NONE);
+        let or = |default: bool, group, key| file.boolean(group, key).unwrap_or(default);
+        let default = Self::default();
         Self {
-            notify_finished: file.boolean(NOTIFICATIONS, FINISHED).unwrap_or(false),
+            notify_finished: or(default.notify_finished, NOTIFICATIONS, FINISHED),
+            sidebar: or(default.sidebar, WINDOW, SIDEBAR),
         }
     }
 
@@ -34,6 +50,7 @@ impl Settings {
         let file = glib::KeyFile::new();
         let _ = file.load_from_file(path, glib::KeyFileFlags::KEEP_COMMENTS);
         file.set_boolean(NOTIFICATIONS, FINISHED, self.notify_finished);
+        file.set_boolean(WINDOW, SIDEBAR, self.sidebar);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -52,6 +69,7 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         let on = Settings {
             notify_finished: true,
+            sidebar: false,
         };
         on.save(&path).unwrap();
         assert_eq!(Settings::load(&path), on);

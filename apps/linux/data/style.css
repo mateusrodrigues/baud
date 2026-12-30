@@ -1,13 +1,32 @@
-/* Program status on tabs, in the design system's light colours. */
-tabbar tab {
+/* Program status on tabs and sessions, in the design system's light
+   colours. */
+tabbar tab,
+.sessions,
+.sidebar-toggle {
   -gtk-icon-palette: success #5d666b, warning #b8730a, error #c93c3c;
 }
-tabbar tab spinner {
+tabbar tab spinner,
+.sessions spinner {
   color: #12a594;
 }
 /* The line under a tab that wants attention: only a blocked one does. */
 tabbar tab indicator {
   background: #b8730a;
+}
+/* Solid: GTK gives an icon's colours the text's transparency too. */
+.sessions image,
+.sidebar-toggle .mark {
+  color: #5d666b;
+}
+.session-name {
+  font-weight: 600;
+}
+.session-note:not(.needs-you) {
+  opacity: 0.55;
+}
+.session-note.needs-you {
+  color: #8a5600;
+  font-weight: 600;
 }
 /* The chip in a pane whose connection isn't fine. The corners are half as
    high as a line of it, so they are round until there are more lines. */

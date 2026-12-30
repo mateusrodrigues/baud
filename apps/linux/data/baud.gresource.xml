@@ -7,5 +7,6 @@
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-blocked-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-done-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-error-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/status/baud-idle-symbolic.svg</file>
   </gresource>
 </gresources>

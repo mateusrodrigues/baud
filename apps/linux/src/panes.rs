@@ -12,10 +12,10 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 
-use crate::app::pane_title;
 use crate::canvas::{Canvas, PaneEvent};
 use crate::connection::Chip;
 use crate::layout::{self, Axis, Divider, PADDING};
+use crate::names;
 use crate::terminal::TerminalView;
 
 /// How wide a divider is to the pointer, in logical pixels. It lies on the
@@ -93,7 +93,7 @@ impl PaneGrid {
                 imp.panes.borrow_mut().push(pane);
             }
             if let Some(view) = self.view(&b.id) {
-                let title = pane_title(b);
+                let title = names::pane(b);
                 view.update_property(&[gtk::accessible::Property::Label(&title)]);
             }
         }
