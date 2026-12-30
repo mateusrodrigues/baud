@@ -128,6 +128,14 @@ one targets 1.0.
    - links `libghostty-vt.a` statically (feature `link-dynamic` for the
      shared library).
 
+If `zig build` crashes there (a segmentation fault, a bus error or a general
+protection exception), Codeberg is probably not answering: one package,
+`aro`, comes from it, and Zig 0.17.1 crashes when that download fails. Run
+`crates/vt/fetch-aro.sh`, which puts the package in Zig's cache from
+ghostty's own mirror, and build again. CI runs it before every ghostty
+build. When you move the bindings' pin, check the script's commit and hash
+against `.aro` in the new ghostty's `build.zig.zon`.
+
 Network-free and reproducible builds (CI, distro packaging): set
 `GHOSTTY_SOURCE_DIR` to a ghostty checkout at the pinned commit and
 `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-fetched `zig build --system` package
