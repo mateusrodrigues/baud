@@ -14,11 +14,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use adw::prelude::*;
-use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event, Refused};
 use baud_client_core::servers::{self, Servers};
@@ -39,6 +37,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::badge::Badge;
 use crate::canvas::{Canvas, PaneEvent};
+use crate::client::{self, Client};
 use crate::gpu::Gpu;
 use crate::host::{Host, ServerId};
 use crate::menus::{self, Action};
@@ -184,7 +183,9 @@ pub fn run(args: &[String]) -> glib::ExitCode {
         Some(window) => window.present(),
         None => AppWindow::open(&baud, &Options::default()),
     });
-    app.run_with_args(args)
+    let code = app.run_with_args(args);
+    client::wait_for_hang_ups();
+    code
 }
 
 /// The application: what its windows share.
@@ -217,13 +218,18 @@ impl App {
         local.iter().chain(paired.iter()).cloned().collect()
     }
 
+    /// The server, if there is a connection to it. A window may still show
+    /// one that was removed, which is the one to go on with if it is paired
+    /// with again.
     fn host(&self, server: &ServerId) -> Option<Rc<Host>> {
-        self.hosts().into_iter().find(|h| h.server() == server)
+        let shown = self.windows().into_iter().map(|w| w.host());
+        let mut hosts = self.hosts().into_iter().chain(shown);
+        hosts.find(|h| h.server() == server)
     }
 
     /// The server, connected to if it isn't yet.
     fn open_host(self: &Rc<Self>, server: &ServerId) -> Result<Rc<Host>, String> {
-        if let Some(host) = self.host(server) {
+        if let Some(host) = self.hosts().into_iter().find(|h| h.server() == server) {
             return Ok(host);
         }
         let host = self.start_host(server)?;
@@ -236,8 +242,14 @@ impl App {
         Ok(host)
     }
 
+    /// The server, connected to or trying to again.
     fn start_host(self: &Rc<Self>, server: &ServerId) -> Result<Rc<Host>, String> {
         let dialer = server.dialer(self.servers.as_ref())?;
+        if let Some(host) = self.host(server) {
+            // Pairing again may be what it waited for.
+            host.retry_now();
+            return Ok(host);
+        }
         let settings = self.settings.get();
         let app = Rc::downgrade(self);
         Ok(Host::start(
@@ -295,16 +307,8 @@ impl App {
         };
         let paired: Vec<Rc<Host>> = saved
             .into_iter()
-            .filter_map(|s| {
-                let id = ServerId::Paired(s.name);
-                let Some(host) = self.host(&id) else {
-                    // Fails only if it was removed just now.
-                    return self.start_host(&id).ok();
-                };
-                // Pairing again may be what it waited for.
-                host.retry_now();
-                Some(host)
-            })
+            // Fails only if it was removed just now.
+            .filter_map(|s| self.start_host(&ServerId::Paired(s.name)).ok())
             .collect();
         let gone = self.paired.replace(paired);
         drop(gone);
@@ -552,14 +556,6 @@ impl ServerLink {
         };
         Ok((link, rx))
     }
-
-    /// Ends the connection. It sends what was typed first, which may take a
-    /// moment that the window needn't wait for.
-    fn end(self) {
-        if let Ok(client) = Rc::try_unwrap(self.client) {
-            thread::spawn(move || drop(client));
-        }
-    }
 }
 
 #[derive(Default)]
@@ -701,6 +697,13 @@ impl State {
         if there && trip == self.trips {
             self.going = None;
         }
+    }
+
+    /// Nothing says which session to show, so that any will do. One that
+    /// couldn't be opened on another server is no reason to show another
+    /// there.
+    fn may_choose(&self) -> bool {
+        self.shown().is_none() && self.wanted.is_none() && !self.choosing && !self.arriving
     }
 
     fn arrived(&mut self, at: SessionId) {
@@ -1241,11 +1244,9 @@ impl AppWindow {
                     let s = self.state.borrow();
                     (s.wanted.clone(), s.attached.is_some())
                 };
-                let arriving = std::mem::take(&mut self.state.borrow_mut().arriving);
+                let arriving = self.state.borrow().arriving;
                 match (refusal, wanted) {
-                    (Refusal::Old, _) => {
-                        self.state.borrow_mut().arriving = arriving;
-                    }
+                    (Refusal::Old, _) => {}
                     // Nothing says that the person wants another there.
                     (Refusal::Going { back: None, .. }, _) if arriving => {
                         self.show_attach_error(format!("Can't open the session: {}", e.message));
@@ -1338,7 +1339,7 @@ impl AppWindow {
     fn choose_session(&self) {
         {
             let mut s = self.state.borrow_mut();
-            if s.shown().is_some() || s.wanted.is_some() || s.choosing {
+            if !s.may_choose() {
                 return;
             }
             s.choosing = true;
@@ -1413,7 +1414,8 @@ impl AppWindow {
             self.tabs.close_page(&page.tab);
         }
         self.updating.set(false);
-        before.end();
+        // Hangs up, once it has sent what was typed.
+        drop(before);
         self.listen(rx);
 
         self.set_off(session.clone());
@@ -1665,7 +1667,7 @@ impl AppWindow {
     fn hosts(&self) -> Vec<Rc<Host>> {
         let mut hosts = self.app.upgrade().map(|a| a.hosts()).unwrap_or_default();
         let own = self.host();
-        if !hosts.iter().any(|h| Rc::ptr_eq(h, &own)) {
+        if !hosts.iter().any(|h| h.server() == own.server()) {
             hosts.push(own);
         }
         hosts
@@ -2509,6 +2511,31 @@ mod tests {
         );
         // And when that closes, it has closed.
         assert_eq!(s.left(), Some("s".into()));
+    }
+
+    #[test]
+    fn a_window_that_could_not_open_a_session_elsewhere_chooses_none() {
+        let mut s = State {
+            arriving: true,
+            ..State::default()
+        };
+        for to in ["b", "c"] {
+            let trip = s.set_off(to.into());
+            s.asked(trip, false);
+            let refusal = Refusal::Going {
+                there: to.into(),
+                back: None,
+            };
+            assert_eq!(s.turned_away(), refusal);
+            assert!(s.arriving);
+            assert!(!s.may_choose(), "as on connecting again");
+        }
+        let trip = s.set_off("d".into());
+        s.asked(trip, false);
+        s.arrived("d".into());
+        assert!(!s.arriving);
+        s.left();
+        assert!(s.may_choose());
     }
 
     #[test]

@@ -11,7 +11,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
-use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event};
 use baud_client_core::servers::{SavedServer, Servers};
@@ -26,6 +25,7 @@ use baud_proto::methods::devices::{
 };
 use gtk::{gio, glib};
 
+use crate::client::Client;
 use crate::host::{Dialer, ServerId};
 use crate::pair::{AddHost, Offer};
 use crate::prefs;

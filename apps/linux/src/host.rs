@@ -12,13 +12,12 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use baud_client_core::client::Client;
 use baud_client_core::connection::{ConnectionState, DialError};
 use baud_client_core::engine::{CallError, EngineConfig, Event};
 use baud_client_core::link::local::LocalDialer;
 use baud_client_core::link::quic::QuicDialer;
 use baud_client_core::link::{Dial, Link};
-use baud_client_core::servers::Servers;
+use baud_client_core::servers::{self, Servers};
 use baud_client_core::session::Session;
 use baud_client_core::status::Summary;
 use baud_client_core::{BlockId, SessionId, WindowId};
@@ -29,6 +28,7 @@ use baud_proto::methods::session::{
 use baud_proto::methods::{Method, Software};
 use gtk::glib;
 
+use crate::client::Client;
 use crate::notify::{self, Notifications};
 use crate::search::SessionStatus;
 use crate::settings::Settings;
@@ -66,8 +66,10 @@ impl ServerId {
     /// Reads what [`Display`](fmt::Display) wrote.
     pub fn parse(text: &str) -> Option<Self> {
         match text.split_once(':')? {
-            ("local", name) => Some(Self::Local(name.to_owned())),
-            ("paired", name) => Some(Self::Paired(name.to_owned())),
+            ("local", name) if local::is_valid_server_name(name) => {
+                Some(Self::Local(name.to_owned()))
+            }
+            ("paired", name) if servers::is_valid_name(name) => Some(Self::Paired(name.to_owned())),
             _ => None,
         }
     }
@@ -336,7 +338,9 @@ mod tests {
             assert_eq!(ServerId::parse(&id.to_string()), Some(id));
         }
         assert_eq!(ServerId::parse("desk"), None);
-        assert_eq!(ServerId::parse("other:desk"), None);
+        for bad in ["other:desk", "local:", "local:../desk", "paired:a/b"] {
+            assert_eq!(ServerId::parse(bad), None);
+        }
     }
 
     #[test]

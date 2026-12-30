@@ -6,12 +6,12 @@ use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use baud_client_core::BlockId;
-use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
 use baud_proto::methods::session::Direction;
 use baud_render::{FontConfig, Renderer, Theme, View};
 use gtk::{gdk, glib};
 
+use crate::client::Client;
 use crate::connection::Connection;
 use crate::gpu::{self, Gpu};
 use crate::terminal::TerminalView;
