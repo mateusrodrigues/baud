@@ -108,8 +108,8 @@ Push relay and distro packaging live in separate repos.
   screen reader reads it: its text, the units it is read in, and the edits
   from one screen to the next; every shell maps both to its platform.
   `pairing` pairs this device with a server from its link or words, and
-  `servers` keeps this device's key and the servers it has paired with (0600 files in the per-machine
-  state directory). Its tests run a client
+  `servers` keeps this device's key and the servers it has paired with
+  (0600 files in the per-machine state directory). Its tests run a client
   against a daemon started in the test process. Feature `ghostty` switches
   it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
@@ -213,7 +213,8 @@ Outside the crates:
   geometry in `layout`), a pane being the terminal widget (`terminal`: keys
   from scan codes (`keys`), the input method and the text it is composing
   (`compose`), the text screen readers read over AT-SPI (`reader`), the
-  mouse, and selecting, copying and pasting), drawn offscreen with one `baud-render` renderer per window (`canvas`) and handed to GTK
+  mouse, and selecting, copying and pasting), drawn offscreen with one
+  `baud-render` renderer per window (`canvas`) and handed to GTK
   as a texture (`gpu`), the actions with their shortcuts and menus
   (`menus`), and the desktop's monospace font and dark style (`desktop`).
   Program status shows on the tabs (`badge`; the icons and styles are in

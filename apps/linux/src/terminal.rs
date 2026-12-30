@@ -292,17 +292,21 @@ impl TerminalView {
     /// Something was typed: the view goes back to the screen and the cursor
     /// shows.
     fn typed(&self) {
-        let redraw = self.with(|i| {
+        let (back, redraw) = self.with(|i| {
             let fetch = i.scroll != 0;
             i.scroll = 0;
             i.fetch |= fetch;
             let render = !i.blink_on;
             i.blink_on = true;
             i.render |= render;
-            fetch || render
+            (fetch, fetch || render)
         });
         if redraw {
             self.queue_draw();
+        }
+        if back {
+            // The program may print nothing for it.
+            self.read_soon();
         }
     }
 
