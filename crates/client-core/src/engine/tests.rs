@@ -554,6 +554,40 @@ fn offline_refuses_input_and_drops_what_was_held() {
 }
 
 #[test]
+fn only_what_was_typed_counts_as_lost() {
+    let release = |k| {
+        Input::Key(KeyEvent {
+            action: KeyAction::Release,
+            ..KeyEvent::press(k, Mods::NONE)
+        })
+    };
+    let shift = || Input::Key(KeyEvent::press(Key::ShiftLeft, Mods::NONE));
+    let dead = || {
+        Input::Key(KeyEvent {
+            composing: true,
+            ..KeyEvent::press(Key::Quote, Mods::NONE)
+        })
+    };
+    // The person let go of Enter after the connection broke, and types "X".
+    for (typed, count) in [(vec![], None), (vec![key('X')], Some(1))] {
+        let mut r = Rig::live("");
+        r.engine.disconnected("gone".into());
+        let held = [release(Key::Enter), dead(), shift()]
+            .into_iter()
+            .chain(typed);
+        for input in held.chain([release(Key::X), release(Key::ShiftLeft)]) {
+            r.engine.input(&b(1), input).unwrap();
+        }
+        r.wait(30_000);
+        let lost = r.engine.take_events().into_iter().find_map(|e| match e {
+            Event::InputDiscarded { count, .. } => Some(count),
+            _ => None,
+        });
+        assert_eq!(lost, count);
+    }
+}
+
+#[test]
 fn held_input_has_a_limit() {
     let mut r = Rig::live("");
     r.engine.disconnected("gone".into());
@@ -1490,4 +1524,50 @@ fn unacked_input_is_not_sent_again_by_a_device_that_may_only_watch() {
         count: 1,
     };
     assert!(r.engine.take_events().contains(&discarded));
+}
+
+#[test]
+fn input_and_calls_are_under_way_until_the_server_answers() {
+    let mut r = Rig::new();
+    r.engine.watch(b(1));
+    assert!(!r.engine.under_way(), "not without a connection");
+    r.connect("a");
+    let calls = r.calls();
+    for call in &calls {
+        assert!(r.engine.under_way(), "{call:?}");
+        match call.method.as_str() {
+            "events.subscribe" => r.answer(call, json!({"subscription": 1})),
+            "session.list" => r.answer(call, json!({"sessions": []})),
+            "block.subscribe" => r.answer_subscribe(call, 1, 0, true),
+            other => panic!("{other}"),
+        }
+    }
+    assert!(!r.engine.under_way());
+
+    // Held until the pane is ready, then sent, then acked.
+    r.engine.input(&b(1), key('a')).unwrap();
+    assert!(r.engine.under_way());
+    r.snapshot(1, 100, "");
+    assert_eq!(r.typed(), "a");
+    assert!(r.engine.under_way());
+    r.frame(Frame::InputAck {
+        pane: pane(1),
+        offset: 1,
+        outcome: InputOutcome::Taken,
+    });
+    assert!(!r.engine.under_way());
+
+    // A pane no longer watched acks nothing, but the call that says so
+    // comes after its input.
+    r.engine.input(&b(1), key('b')).unwrap();
+    r.engine.unwatch(&b(1));
+    let unsubscribe = r.call_to("block.unsubscribe");
+    assert!(r.engine.under_way());
+    r.answer(&unsubscribe, json!({}));
+    assert!(!r.engine.under_way());
+
+    r.engine.watch(b(2));
+    assert!(r.engine.under_way());
+    r.engine.disconnected("gone".into());
+    assert!(!r.engine.under_way());
 }

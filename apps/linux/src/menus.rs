@@ -22,6 +22,8 @@ pub enum Action {
     Resize(Direction),
     Copy,
     Paste,
+    /// Try to connect at once, rather than when it is next due.
+    Retry,
     About,
 }
 
@@ -138,6 +140,8 @@ const TEXT: &[Entry] = &[
     entry(Action::Paste, "paste", "Paste", "<Ctrl><Shift>v"),
 ];
 
+const CONNECTION: &[Entry] = &[entry(Action::Retry, "retry", "Retry Now", "<Ctrl><Shift>r")];
+
 const ABOUT: Entry = entry(Action::About, "about", "About Baud", "");
 
 /// The app's action that opens the preferences.
@@ -170,6 +174,7 @@ pub fn entries() -> impl Iterator<Item = &'static Entry> {
     TABS.iter()
         .chain(PANES)
         .chain(TEXT)
+        .chain(CONNECTION)
         .chain(std::iter::once(&ABOUT))
 }
 
@@ -238,7 +243,12 @@ pub fn shortcuts_window() -> Option<gtk::ShortcutsWindow> {
 }
 
 fn shortcuts_ui() -> String {
-    let groups = [("Tabs", TABS), ("Panes", PANES), ("Text", TEXT)];
+    let groups = [
+        ("Tabs", TABS),
+        ("Panes", PANES),
+        ("Text", TEXT),
+        ("Connection", CONNECTION),
+    ];
     let mut ui = String::from(
         "<interface><object class=\"GtkShortcutsWindow\" id=\"shortcuts\">\
          <property name=\"modal\">1</property><child>\

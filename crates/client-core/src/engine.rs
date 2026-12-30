@@ -49,8 +49,8 @@ use baud_proto::methods::session::{
 use baud_proto::methods::{HelloResult, Method, NoParams, ServerNotification, events};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
 use baud_vt::{
-    Config, DefaultTerminal, InputModes, Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent,
-    SelectBy, Size, StyledScreen, Terminal, ViewPoint,
+    Config, DefaultTerminal, InputModes, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton,
+    MouseEvent, SelectBy, Size, StyledScreen, Terminal, ViewPoint,
 };
 use serde_json::Value;
 
@@ -101,6 +101,16 @@ pub enum Input {
 }
 
 impl Input {
+    /// Whether the person would miss it: not a key let go, nor a modifier
+    /// by itself, which only some programs hear of, nor a step of a
+    /// composition, whose text comes on its own.
+    pub(crate) fn is_typing(&self) -> bool {
+        match self {
+            Input::Key(k) => k.action != KeyAction::Release && !k.key.is_modifier() && !k.composing,
+            Input::Paste(_) | Input::Raw(_) => true,
+        }
+    }
+
     fn held_size(&self) -> usize {
         match self {
             Input::Key(k) => HELD_KEY + k.text.len(),
@@ -757,6 +767,18 @@ impl Engine {
         }
         type_into(pane, &input, &mut self.out);
         Ok(())
+    }
+
+    /// Whether something the shell did is still on its way to the server:
+    /// input it hasn't acked (or that waits for its pane to be ready), or a
+    /// call it hasn't answered. Never while there is no connection. A
+    /// driver that is closing one waits until this is false, or the last
+    /// keys may be lost with it.
+    pub fn under_way(&self) -> bool {
+        let typed =
+            |p: &Pane| !p.held.is_empty() || p.stream.as_ref().is_some_and(PaneStream::has_unacked);
+        self.connection.is_connected()
+            && (!self.pending.is_empty() || self.panes.values().any(typed))
     }
 
     /// Hands a mouse event to the pane's program. Returns whether it goes
@@ -1552,7 +1574,7 @@ impl Engine {
 
     /// Whether this device may only watch: `read-only` and
     /// `session:<uuid>:read-only`. The server checks whatever this says.
-    fn read_only(&self) -> bool {
+    pub fn read_only(&self) -> bool {
         let scope = self.hello.as_ref().map(|h| h.scope.as_str());
         scope.is_some_and(|s| s.ends_with("read-only"))
     }
@@ -1576,7 +1598,8 @@ impl Engine {
         let Some(pane) = self.panes.get_mut(block) else {
             return;
         };
-        let mut count = std::mem::take(&mut pane.held).len();
+        let held = std::mem::take(&mut pane.held);
+        let mut count = held.iter().filter(|i| i.is_typing()).count();
         pane.held_size = 0;
         // Sent, but maybe not arrived: it won't go again either.
         if !std::mem::take(&mut pane.unacked).is_empty() {

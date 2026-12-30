@@ -214,7 +214,9 @@ Outside the crates:
   (`menus`), and the desktop's monospace font and dark style (`desktop`).
   Program status shows on the tabs (`badge`; the icons and styles are in
   `data`, compiled in by `build.rs`), and as desktop notifications, decided
-  once per server on a connection of its own (`notify`). The preferences
+  once per server on a connection of its own (`notify`). How the connection
+  is shows in the panes, as a chip over the dimmed last screen
+  (`connection`). The preferences
   dialog (`prefs`) changes what `settings` keeps and every window follows;
   its page of hosts and devices (`hosts`) lists the paired servers and the
   devices the local server trusts, on a connection of its own, and pairs in
