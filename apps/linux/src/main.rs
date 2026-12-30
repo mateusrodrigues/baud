@@ -34,7 +34,11 @@ mod pair;
 #[cfg(target_os = "linux")]
 mod panes;
 #[cfg(target_os = "linux")]
+mod picker;
+#[cfg(target_os = "linux")]
 mod prefs;
+#[cfg(target_os = "linux")]
+mod search;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]

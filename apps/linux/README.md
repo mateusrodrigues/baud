@@ -12,6 +12,7 @@ of the one the window shows.
   else the first there is, else a new one.
 - Lists the server's sessions in a sidebar, each with what it is doing, and
   switches between them (below).
+- Finds sessions, tabs and actions in a search popover (below).
 - Shows each window of the session as a tab, titled with its label or its
   program's title, and the window's panes where the server lays them out,
   drawn by the shared renderer.
@@ -102,6 +103,29 @@ the row is "needs you", "error", the progress, or how many tabs it has.
 What it lists comes from a connection the app has to each server, attached
 to no session (`host`), which notifications use as well. A window's own
 connection is for the session it shows.
+
+## The session picker
+
+Ctrl+Shift+K, the search button over the sidebar or "Go to Session…" in the
+main menu opens a search popover over the panes. With nothing typed it
+lists the sessions a program is blocked in, then the others, then the
+common actions. Typing narrows that down and also finds tabs, by their
+title, and every other action of the app, with its shortcut.
+
+- Every word typed has to be in the name or in what it belongs to: a tab's
+  session, or the server once there are several. Names that start with a
+  word come first, then those with a word that does.
+- The keyboard stays in the search field: Up, Down, Page Up and Page Down
+  move the selection, which screen readers are told, and Enter goes there.
+  A session under "Needs You" opens on the pane that asks.
+- Ctrl+Enter opens it in a window of its own.
+- Escape, Ctrl+Shift+K or a click elsewhere closes it, and the keyboard is
+  back in the pane.
+- The list follows the server while it is open, and the selection stays on
+  its row.
+
+What matches, and in which order, is decided in `search`, without GTK;
+`picker` is the popover. An action added to `menus` is in the picker too.
 
 ## Where the panes go
 
