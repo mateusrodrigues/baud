@@ -79,6 +79,9 @@ pub struct NotifyPolicy {
     /// `burst_window`.
     pub burst: usize,
     pub burst_window: Duration,
+    /// Interrupting notifications for blocked records. On unless the person
+    /// turns it off.
+    pub blocked: bool,
     /// Quiet notifications for error records (opt-in).
     pub error: bool,
     /// Quiet notifications for done records (opt-in).
@@ -93,6 +96,7 @@ impl Default for NotifyPolicy {
             per_session: Duration::from_secs(60),
             burst: 3,
             burst_window: Duration::from_secs(60),
+            blocked: true,
             error: false,
             done: false,
             headline_chars: 160,
@@ -138,7 +142,8 @@ impl Tracked {
 /// Program status is ambient: badges and indicators show every state, and
 /// only a program blocked on the person interrupts. The rules, in order:
 ///
-/// 1. **What notifies.** A record that becomes blocked. Error and done
+/// 1. **What notifies.** A record that becomes blocked, unless the person
+///    turned that off ([`NotifyPolicy::blocked`]). Error and done
 ///    records notify only when the person opted in ([`NotifyPolicy::error`],
 ///    [`NotifyPolicy::done`]), and quietly. Working and idle never do.
 /// 2. **News only.** A record notifies when it is set to a notifying state,
@@ -193,7 +198,7 @@ impl Notifier {
         &self.policy
     }
 
-    /// Changes the policy (the person toggled error or done notifications,
+    /// Changes the policy (the person turned some notifications on or off,
     /// say). Takes effect from the next update: what `model` says already
     /// is old news, whichever states notify from now on.
     pub fn set_policy(&mut self, policy: NotifyPolicy, model: &StatusModel) {
@@ -324,7 +329,7 @@ impl Notifier {
 
     fn urgency(&self, state: StatusState) -> Option<Urgency> {
         match state {
-            StatusState::Blocked => Some(Urgency::Interrupt),
+            StatusState::Blocked if self.policy.blocked => Some(Urgency::Interrupt),
             StatusState::Error if self.policy.error => Some(Urgency::Quiet),
             StatusState::Done if self.policy.done => Some(Urgency::Quiet),
             _ => None,

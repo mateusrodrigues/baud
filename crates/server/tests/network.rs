@@ -543,6 +543,78 @@ async fn paired_device_attaches_over_quic() {
     }
 }
 
+/// A client that ends its input and then the control stream, and waits for
+/// nothing in between, loses none of what it typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_before_the_end_of_the_connection_is_typed() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(device.public_key(), "full")]);
+    let connector = connector(&device);
+    let mut other = Client::connect(&connector, &net.target()).await.unwrap();
+    let new = other.ok("session.create", json!({})).await;
+
+    let mut c = Client::connect(&connector, &net.target()).await.unwrap();
+    let sub = c
+        .ok("block.subscribe", json!({"block": new["block"]}))
+        .await;
+    let pane = PaneHandle::new(sub["pane"].as_u64().unwrap().try_into().unwrap()).unwrap();
+    let mut offset = 0;
+    for n in 0..1000 {
+        let data = format!("{n}\n").into_bytes();
+        let len = data.len() as u64;
+        c.send_input(&Frame::Input { pane, offset, data }).await;
+        offset += len;
+    }
+    c.send_input(&Frame::Input {
+        pane,
+        offset,
+        data: b"the last\n".to_vec(),
+    })
+    .await;
+    c.input.as_mut().unwrap().finish().unwrap();
+    c.control.finish().unwrap();
+    assert_eq!(closed_code(&c.conn).await, Some(close::NORMAL));
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let screen = other
+            .ok("block.capture", json!({"block": new["block"]}))
+            .await;
+        let text = screen["text"].as_str().unwrap();
+        if text.contains("the last") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the screen stays {text:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    net.stop();
+}
+
+/// A client that leaves its input open when it ends the control stream
+/// doesn't keep the connection: the server closes it soon after.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_left_open_does_not_hold_the_connection() {
+    let device = key(KeyAlgorithm::Ed25519);
+    let net = Net::start(&[(device.public_key(), "full")]);
+    let mut c = Client::connect(&connector(&device), &net.target())
+        .await
+        .unwrap();
+    let new = c.ok("session.create", json!({})).await;
+    let sub = c
+        .ok("block.subscribe", json!({"block": new["block"]}))
+        .await;
+    let pane = PaneHandle::new(sub["pane"].as_u64().unwrap().try_into().unwrap()).unwrap();
+    c.send_input(&Frame::Input {
+        pane,
+        offset: 0,
+        data: b"a\n".to_vec(),
+    })
+    .await;
+    c.control.finish().unwrap();
+    assert_eq!(closed_code(&c.conn).await, Some(close::NORMAL));
+    net.stop();
+}
+
 /// The last reply before the server ends a connection reaches the client:
 /// here `unsupported_version`, on the control stream.
 #[tokio::test(flavor = "multi_thread")]
@@ -574,13 +646,14 @@ async fn unsupported_version_reaches_the_client() {
 async fn connection_survives_migration() {
     let device = key(KeyAlgorithm::Ed25519);
     let net = Net::start(&[(device.public_key(), "full")]);
-    let connector = connector(&device);
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connector = Connector::new(endpoint.clone(), signer(&device));
     let mut c = Client::connect(&connector, &net.target()).await.unwrap();
     c.ok("session.list", json!({})).await;
-    let before = connector.endpoint().local_addr().unwrap();
+    let before = endpoint.local_addr().unwrap();
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    connector.endpoint().rebind(socket).unwrap();
-    assert_ne!(connector.endpoint().local_addr().unwrap(), before);
+    endpoint.rebind(socket).unwrap();
+    assert_ne!(endpoint.local_addr().unwrap(), before);
     c.ok("session.list", json!({})).await;
     net.stop();
 }

@@ -29,3 +29,6 @@ tabbar tab indicator {
 .connection .reason {
   color: #9aa3a8;
 }
+.live {
+  background: #2ec4b0;
+}

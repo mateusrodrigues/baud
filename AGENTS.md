@@ -95,7 +95,10 @@ Push relay and distro packaging live in separate repos.
   dial and back off, `link` is a connection past its handshake (the local
   socket in `link::local`, which the CLI connects with too; ssh to
   another machine in `link::ssh`, which runs `ssh host baud proxy` and
-  talks through its stdio; other transports plug in as a `Dial`), and
+  talks through its stdio; a paired server over QUIC in `link::quic`,
+  which joins the control stream and each pane's stream into one sequence
+  of frames and saves a host key rotation; other transports plug in as a
+  `Dial`), and
   `pane` is one pane's stream:
   snapshots, offsets, acks, input frames (`baud attach` runs on it too).
   `status` is program status: the view model clients build from the
@@ -150,7 +153,8 @@ Push relay and distro packaging live in separate repos.
   configs (ALPN `baud/1`, no SNI), the signer adapter for `baud-auth`
   keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
   carry (`resync`: its builder and the server's scanner), and the client
-  `Connector` that rebuilds its config whenever a server's pins change and
+  `Connector` that rebuilds its config whenever a server's pins change,
+  tries all of a server's addresses (`reach`, which pairing uses too) and
   sends early data only through `resync`, host key rotation
   (`rotation`: the statement the old key signs, and the client's check),
   and pairing connections (`pairing`: their own ALPN, `baud-pair/1`, on
@@ -163,9 +167,11 @@ Push relay and distro packaging live in separate repos.
   `api list|describe|call`, the `session` verbs, `devices` and
   `server rotate-key` (`devices`), and `pair` and `pair join` (`pair`: the
   QR code, link and words on the server, and this machine as the new
-  device), with `--json` and the exit status
+  device), and `hosts` (the servers this machine has paired with), with
+  `--json` and the exit status
   contract (see its README); `--host` runs any of them against a server
-  on another machine through ssh, and `proxy` is the end that ssh runs
+  on another machine, over QUIC if it names a paired server and else
+  through ssh, and `proxy` is the end that ssh runs
   there (`proxy`, passing bytes to the local socket); and `attach`,
   which shows a session's focused block in the current terminal (raw
   mode, viewport reports, a text view when the sizes differ). Its tests
@@ -218,8 +224,12 @@ Outside the crates:
   Program status shows on the tabs and in the sidebar (`badge`; the icons
   and styles are in `data`, compiled in by `build.rs`), and as desktop
   notifications, decided once per server on its `host` connection
-  (`notify`); `settings` keeps what the person chose. How the connection is
-  shows in the panes, as a chip over the dimmed last screen (`connection`).
+  (`notify`). How the connection is shows in the panes, as a chip over the
+  dimmed last screen (`connection`). The preferences dialog (`prefs`)
+  changes what `settings` keeps and every window follows; its page of hosts
+  and devices (`hosts`) lists the paired servers and the devices the local
+  server trusts, on a connection of its own, and pairs in both directions
+  (`pair`).
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.

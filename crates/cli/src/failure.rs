@@ -27,6 +27,8 @@ pub const EXIT_INTERRUPTED: u8 = 130;
 pub enum Failure {
     /// The command line was wrong (exit 2).
     Usage(String),
+    /// This machine has paired with no server of this name (exit 3).
+    NoHost(String),
     /// No server could be reached, or the one there can't be trusted
     /// (exit 4).
     Unreachable(String),
@@ -44,6 +46,7 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
             Failure::Usage(_) => EXIT_USAGE,
+            Failure::NoHost(_) => EXIT_TARGET,
             Failure::Unreachable(_) => EXIT_UNREACHABLE,
             Failure::Failed(_) => EXIT_FAILED,
             Failure::Interrupted => EXIT_INTERRUPTED,
@@ -58,10 +61,11 @@ impl Failure {
     }
 
     /// The stable name `--json` reports: the protocol's error name for a
-    /// server error, else `usage`, `unreachable` or `failed`.
+    /// server error, else `usage`, `not_found`, `unreachable` or `failed`.
     pub fn name(&self) -> &'static str {
         match self {
             Failure::Usage(_) => "usage",
+            Failure::NoHost(_) => ErrorCode::NotFound.name(),
             Failure::Unreachable(_) => "unreachable",
             Failure::Failed(_) => "failed",
             Failure::Interrupted => "interrupted",
@@ -87,7 +91,10 @@ impl Failure {
 
     fn message(&self) -> &str {
         match self {
-            Failure::Usage(m) | Failure::Unreachable(m) | Failure::Failed(m) => m,
+            Failure::Usage(m)
+            | Failure::NoHost(m)
+            | Failure::Unreachable(m)
+            | Failure::Failed(m) => m,
             Failure::Interrupted => "interrupted",
             Failure::Rpc(e) => &e.message,
         }
