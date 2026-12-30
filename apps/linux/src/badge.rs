@@ -5,7 +5,7 @@ use baud_client_core::status::{StatusState, Summary};
 use gtk::{gio, glib};
 
 /// How a tab looks for the program status in its window.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Badge {
     /// From the app's own icons (`data/icons`).
     pub icon: Option<&'static str>,

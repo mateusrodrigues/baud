@@ -3,24 +3,19 @@
 //!
 //! Which changes notify is the client core's decision
 //! ([`baud_client_core::status::Notifier`]). It is made once for the server
-//! rather than in every window's client, or two windows would notify twice,
-//! so it runs on a connection of its own that is attached to no session.
-//! That connection also tells the server what the person has seen.
+//! rather than in every window's client, or two windows would notify twice:
+//! on the connection of its [`Host`](crate::host::Host).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
-use std::sync::Arc;
 
-use baud_client_core::client::Client;
-use baud_client_core::engine::{EngineConfig, Event};
-use baud_client_core::link::local::LocalDialer;
 use baud_client_core::session::Session;
 use baud_client_core::status::{Notification, NotifyAction, NotifyPolicy, Urgency};
-use baud_client_core::{BlockId, SessionId, WindowId};
-use baud_proto::methods::session::{FocusBlock, FocusBlockParams};
+use baud_client_core::{SessionId, WindowId};
 use gtk::prelude::*;
 use gtk::{gio, glib};
+
+use crate::names;
 
 /// The app's action behind a notification, with the server, the session and
 /// the block it came from.
@@ -29,97 +24,28 @@ pub const OPEN: &str = "open-pane";
 pub struct Notifications {
     app: glib::WeakRef<adw::Application>,
     server: String,
-    client: Client,
-    sessions: RefCell<Arc<[Session]>>,
     /// The ones on screen, to take down when the app goes: nothing would
     /// answer them, nor take them down once they are out of date.
     shown: RefCell<HashSet<String>>,
-    /// The app's window the person is in, and the pane they look at.
-    viewing: RefCell<Option<(u32, BlockId)>>,
 }
 
 impl Notifications {
-    pub fn start(
-        app: &adw::Application,
-        server: &str,
-        dialer: LocalDialer,
-        finished: bool,
-    ) -> Rc<Self> {
-        let (tx, rx) = async_channel::unbounded();
-        let client = Client::start(dialer, EngineConfig::default(), move |e| {
-            if matches!(e, Event::Notify(_) | Event::Sessions(_)) {
-                let _ = tx.send_blocking(e);
-            }
-        });
-        client.set_notify(Some(policy(finished)));
-        let this = Rc::new(Self {
+    pub fn new(app: &adw::Application, server: &str) -> Self {
+        Self {
             app: app.downgrade(),
             server: server.to_owned(),
-            client,
-            sessions: RefCell::default(),
             shown: RefCell::default(),
-            viewing: RefCell::default(),
-        });
-        let weak = Rc::downgrade(&this);
-        glib::spawn_future_local(async move {
-            while let Ok(e) = rx.recv().await {
-                let Some(this) = weak.upgrade() else { break };
-                match e {
-                    Event::Notify(a) => this.act(a),
-                    Event::Sessions(s) => *this.sessions.borrow_mut() = s,
-                    _ => {}
-                }
-            }
-        });
-        this
-    }
-
-    pub fn server(&self) -> &str {
-        &self.server
-    }
-
-    /// Tries to connect again, if it isn't connected: there is no banner of
-    /// its own to say so, nor to press Retry Now in.
-    pub fn retry_now(&self) {
-        self.client.retry_now();
-    }
-
-    /// Whether programs that finish or fail notify too.
-    pub fn set_finished(&self, on: bool) {
-        self.client.set_notify(Some(policy(on)));
-    }
-
-    /// The person looks at `block` in the app's window `window`, or, for
-    /// `None`, not at that window (any more).
-    pub fn set_viewing(&self, window: u32, block: Option<BlockId>) {
-        let mut viewing = self.viewing.borrow_mut();
-        let new = block.map(|b| (window, b));
-        // The window they left may say so after the one they went to.
-        let other = viewing.as_ref().is_some_and(|(w, _)| *w != window);
-        if *viewing == new || (new.is_none() && other) {
-            return;
         }
-        self.client
-            .set_viewing(new.as_ref().map(|(_, b)| b.clone()));
-        *viewing = new;
     }
 
-    /// Focuses a pane and makes its window active, for every client of its
-    /// session. One that has closed leaves things as they are.
-    pub fn go_to(&self, block: &str) {
-        let params = FocusBlockParams {
-            block: block.to_owned(),
-        };
-        self.client.call::<FocusBlock>(params, |_| {});
-    }
-
-    fn act(&self, action: NotifyAction) {
+    /// Shows one or takes one down. `sessions` are the server's.
+    pub fn act(&self, action: NotifyAction, sessions: &[Session]) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
         match action {
             NotifyAction::Show(n) => {
-                let place = place(&self.sessions.borrow(), &n.record.session, &n.record.window);
+                let place = place(sessions, &n.record.session, &n.record.window);
                 let shown = self.notification(&n, place.as_deref());
                 app.send_notification(Some(n.id.as_str()), &shown);
                 self.shown.borrow_mut().insert(n.id.to_string());
@@ -161,7 +87,9 @@ impl Drop for Notifications {
     }
 }
 
-fn policy(finished: bool) -> NotifyPolicy {
+/// What notifies: a blocked program, and with `finished` one that finishes
+/// or fails too.
+pub fn policy(finished: bool) -> NotifyPolicy {
     NotifyPolicy {
         done: finished,
         error: finished,
@@ -182,7 +110,7 @@ fn place(sessions: &[Session], session: &SessionId, window: &WindowId) -> Option
         .unwrap_or_else(|| format!("Tab {}", at + 1));
     Some(match &s.label {
         Some(label) => format!("{label} / {tab}"),
-        None if sessions.len() > 1 => format!("Session {} / {tab}", n + 1),
+        None if sessions.len() > 1 => format!("{} / {tab}", names::session(s, n)),
         None => tab,
     })
 }
