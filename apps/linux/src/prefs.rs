@@ -91,10 +91,10 @@ impl Form {
             |s, on| s.programs_set_clipboard = on,
         ));
         page.add(&programs);
-        let tabs = group("Tabs");
+        let tabs = group("Tabs and Sessions");
         tabs.add(&self.switch(
             "Ask Before Closing Several Panes",
-            "Closing a tab stops the programs in all of its panes",
+            "Closing a tab or a session stops the programs in all of its panes",
             now.confirm_close,
             |s, on| s.confirm_close = on,
         ));

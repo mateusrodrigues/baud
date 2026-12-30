@@ -203,24 +203,27 @@ Outside the crates:
 
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
   `apps/linux` (`baud-gtk`) is the GTK4 and libadwaita app, a workspace
-  member that builds to a stub off Linux: one process with a window for
-  each session of the local server it is asked to show, with a tab for each
-  of the session's windows (`app`), which shows the window's panes where
+  member that builds to a stub off Linux: one process with windows that
+  each show a session of the local server, with a tab for each of the
+  session's windows (`app`) and a sidebar to switch, create, rename and
+  close sessions (`sidebar`; the questions are in `dialogs`, what things
+  are called in `names`), which it lists from one connection per server
+  that is attached to no session (`host`). A tab shows the window's panes where
   the server has them and the dividers to drag (`panes`, over the pixel
   geometry in `layout`), a pane being the terminal widget (`terminal`: keys from scan codes (`keys`), the input
   method, the mouse, and selecting, copying and pasting), drawn offscreen
   with one `baud-render` renderer per window (`canvas`) and handed to GTK
   as a texture (`gpu`), the actions with their shortcuts and menus
   (`menus`), and the desktop's monospace font and dark style (`desktop`).
-  Program status shows on the tabs (`badge`; the icons and styles are in
-  `data`, compiled in by `build.rs`), and as desktop notifications, decided
-  once per server on a connection of its own (`notify`). How the connection
-  is shows in the panes, as a chip over the dimmed last screen
-  (`connection`). The preferences
-  dialog (`prefs`) changes what `settings` keeps and every window follows;
-  its page of hosts and devices (`hosts`) lists the paired servers and the
-  devices the local server trusts, on a connection of its own, and pairs in
-  both directions (`pair`).
+  Program status shows on the tabs and in the sidebar (`badge`; the icons
+  and styles are in `data`, compiled in by `build.rs`), and as desktop
+  notifications, decided once per server on its `host` connection
+  (`notify`). How the connection is shows in the panes, as a chip over the
+  dimmed last screen (`connection`). The preferences dialog (`prefs`)
+  changes what `settings` keeps and every window follows; its page of hosts
+  and devices (`hosts`) lists the paired servers and the devices the local
+  server trusts, on a connection of its own, and pairs in both directions
+  (`pair`).
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.

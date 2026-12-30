@@ -16,6 +16,8 @@ const LIGATURES: &str = "ligatures";
 const NOTIFICATIONS: &str = "notifications";
 const BLOCKED: &str = "blocked";
 const FINISHED: &str = "finished";
+const WINDOW: &str = "window";
+const SIDEBAR: &str = "sidebar";
 
 /// The terminal theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +53,7 @@ impl ThemeChoice {
 pub struct Settings {
     /// Programs may write to the clipboard (OSC 52).
     pub programs_set_clipboard: bool,
-    /// Ask before closing a tab that has several panes.
+    /// Ask before closing a tab or a session that has several panes.
     pub confirm_close: bool,
     pub theme: ThemeChoice,
     /// The panes' font as Pango names it ("Hack 12"); `None` is the
@@ -62,6 +64,8 @@ pub struct Settings {
     pub notify_blocked: bool,
     /// Notify quietly when a program finishes or fails.
     pub notify_finished: bool,
+    /// Windows wide enough for it open with the sidebar.
+    pub sidebar: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +78,7 @@ impl Default for Settings {
             ligatures: true,
             notify_blocked: true,
             notify_finished: false,
+            sidebar: true,
         }
     }
 }
@@ -102,6 +107,7 @@ impl Settings {
             ligatures: on(APPEARANCE, LIGATURES, default.ligatures),
             notify_blocked: on(NOTIFICATIONS, BLOCKED, default.notify_blocked),
             notify_finished: on(NOTIFICATIONS, FINISHED, default.notify_finished),
+            sidebar: on(WINDOW, SIDEBAR, default.sidebar),
         }
     }
 
@@ -120,6 +126,7 @@ impl Settings {
         file.set_boolean(APPEARANCE, LIGATURES, self.ligatures);
         file.set_boolean(NOTIFICATIONS, BLOCKED, self.notify_blocked);
         file.set_boolean(NOTIFICATIONS, FINISHED, self.notify_finished);
+        file.set_boolean(WINDOW, SIDEBAR, self.sidebar);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -205,6 +212,7 @@ mod tests {
             ligatures: false,
             notify_blocked: false,
             notify_finished: true,
+            sidebar: false,
         }
     }
 
