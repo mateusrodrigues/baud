@@ -124,6 +124,11 @@ use crate::network::{Authority, Device, NetworkConfig, NetworkStats};
 /// How many client frames may wait for the connection thread.
 const FRAME_QUEUE: usize = 64;
 
+/// How long the last packets, which tell the clients that the server is
+/// shutting down, get to leave this machine before the socket goes. A client
+/// that misses its own waits for its idle timeout before it connects again.
+const LAST_PACKETS: Duration = Duration::from_millis(100);
+
 /// How long a finished control stream may take to reach the client before
 /// the connection closes anyway.
 const LINGER: Duration = Duration::from_secs(2);
@@ -408,11 +413,15 @@ impl Network {
             .close(close::SHUTDOWN.into(), b"the server is shutting down");
     }
 
-    /// Once the connection threads are done: stops the runtime.
+    /// Once the connection threads are done: lets their last packets leave,
+    /// and stops the runtime.
     pub(super) fn shutdown(self) {
         let Self {
             runtime, endpoint, ..
         } = self;
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(LAST_PACKETS, endpoint.wait_idle()).await;
+        });
         drop(endpoint);
         runtime.shutdown_timeout(Duration::from_secs(1));
     }
