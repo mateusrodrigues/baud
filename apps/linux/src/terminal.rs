@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
+use adw::prelude::*;
 use baud_client_core::BlockId;
 use baud_client_core::preedit::Preedit;
 use baud_client_core::reading::ScreenText;
@@ -19,11 +20,11 @@ use baud_client_core::vt::{
     Terminal, ViewPoint,
 };
 use baud_render::View;
-use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene};
 
 use crate::canvas::{Canvas, PaneEvent};
+use crate::connection::CALM;
 use crate::layout::PADDING;
 use crate::reader::{self, Reader};
 use crate::{compose, gpu, keys};
@@ -37,6 +38,9 @@ const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
 /// Lines a wheel notch scrolls the scrollback.
 const WHEEL_LINES: usize = 3;
+
+/// How much of an old screen the background covers.
+const DIMMED: f64 = 0.45;
 
 glib::wrapper! {
     pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
@@ -177,6 +181,35 @@ impl TerminalView {
         });
     }
 
+    /// Dims the screen, which is old, or brings it back.
+    pub fn set_dimmed(&self, dimmed: bool) {
+        let imp = self.imp();
+        let to = if dimmed { DIMMED } else { 0.0 };
+        if imp.dim_to.replace(to) == to {
+            return;
+        }
+        let view = self.downgrade();
+        let target = adw::CallbackAnimationTarget::new(move |dim| {
+            if let Some(view) = view.upgrade() {
+                view.imp().dim.set(dim);
+                view.queue_draw();
+            }
+        });
+        // Instant where the desktop turns animations off.
+        let fade = adw::TimedAnimation::builder()
+            .widget(self)
+            .value_from(imp.dim.get())
+            .value_to(to)
+            .duration(CALM.as_millis() as u32)
+            .target(&target)
+            .build();
+        if let Some(old) = imp.fade.take() {
+            old.pause();
+        }
+        fade.play();
+        imp.fade.replace(Some(fade));
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
         let mut inner = self.imp().inner.borrow_mut();
         f(inner
@@ -264,6 +297,11 @@ impl TerminalView {
                     (f64::from(t.height()) / scale) as f32,
                 );
                 snapshot.append_texture(t, &rect);
+            }
+            let dim = self.imp().dim.get();
+            if dim > 0.0 {
+                let rect = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                snapshot.append_color(&i.canvas.background().with_alpha(dim as f32), &rect);
             }
         });
     }
@@ -573,7 +611,7 @@ impl TerminalView {
             unshifted,
             composing: false,
         });
-        if pressed && !keys::is_modifier(key) {
+        if pressed && !key.is_modifier() {
             self.typed();
         }
         glib::Propagation::Stop
@@ -977,6 +1015,10 @@ mod imp {
         /// What the input method committed while it was.
         pub committed: RefCell<Option<String>>,
         pub reader: Reader,
+        /// How dim the screen is, on its way to `dim_to`.
+        pub dim: Cell<f64>,
+        pub dim_to: Cell<f64>,
+        pub fade: RefCell<Option<adw::TimedAnimation>>,
     }
 
     #[glib::object_subclass]

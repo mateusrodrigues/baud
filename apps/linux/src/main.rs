@@ -10,6 +10,8 @@ mod canvas;
 #[cfg(target_os = "linux")]
 mod compose;
 #[cfg(target_os = "linux")]
+mod connection;
+#[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
 mod gpu;

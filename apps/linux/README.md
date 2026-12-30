@@ -40,9 +40,8 @@ start of #43: windows on one session each, with its tabs and panes.
 - Resizing the window resizes the session's windows on the server. A tab
   opened or split by another client doesn't: the size stays with the client
   the server fits windows to.
-- Shows a lost connection in place, never as a dialog: a banner while it
-  reconnects (what is typed meanwhile is sent once it's back) or is
-  offline, with Retry Now. Refused input shows as a toast.
+- Shows how the connection is in the panes themselves, never as a dialog
+  (below).
 - Follows the desktop: its monospace font setting and text scaling, its
   dark style (Baud Night, else Baud Day), and the screen's scale factor.
 - Puts what a program copies (OSC 52) on the clipboard.
@@ -134,6 +133,27 @@ GTK 4.14 has no way to say where on screen a character is, so a magnifier
 can't follow the cursor; GTK 4.16 has. On GNOME 46 with Wayland, Orca isn't
 told of key presses in GTK 4 apps, so it speaks what is typed and printed
 but not the character that Backspace or an arrow key reaches; on X11 it does.
+
+## The connection
+
+A pane whose screen is old keeps showing it, dimmed, with a small chip in
+its corner (`connection`, the design system's ConnectionState):
+
+- "Catching up" once its screen has been on its way for a second.
+- "Reconnecting to this computer · input queued" from when the connection is
+  lost until the pane has its screen again. What is typed meanwhile is sent
+  then, in order.
+- "Offline · input paused" after 30 seconds of that. The app keeps trying;
+  Retry Now, or Ctrl+Shift+R, does at once. Typing is refused, and the chip
+  shakes to say so (without animations its border stands out). Why there is
+  no connection is in the tooltip, or in the chip itself when trying again
+  won't help until the person does something.
+
+In a narrow pane the chip says less. A window that never got a connection
+has no panes to show it in, and says so in its middle.
+
+The core drops what was queued if the server restarted or once the client is
+offline; a toast says that some typing was lost.
 
 ## Program status
 

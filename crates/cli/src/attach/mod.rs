@@ -25,8 +25,9 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use baud_client_core::pane::{Applied, PaneStream, Update};
 use baud_proto::frame::{self, Frame};
@@ -50,6 +51,9 @@ const FALLBACK_SIZE: CellSize = CellSize { cols: 80, rows: 24 };
 /// How many render events may wait before the reader stops reading (and
 /// so stops acking).
 const RENDER_QUEUE: usize = 64;
+
+/// How long the end waits for the server to say it has the last keys.
+const LAST_INPUT: Duration = Duration::from_millis(500);
 
 #[derive(clap::Args)]
 pub struct AttachArgs {
@@ -161,6 +165,7 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
             pane: Some(pane),
             block: sub.block.clone(),
         }),
+        input_dealt_with: Condvar::new(),
         end: Mutex::new(None),
     });
     let (render_tx, render_rx) = mpsc::sync_channel(RENDER_QUEUE);
@@ -188,6 +193,8 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
             }
             .run();
             shared.finish(end);
+            lock(&shared.link).pane = None;
+            shared.input_dealt_with.notify_all();
             wake.wake(0);
         })
     };
@@ -200,7 +207,11 @@ pub fn run(target: &Target, json: bool, args: AttachArgs) -> Result<String, Fail
         (&render_tx, &tty_slot),
         args.detach_key,
     );
+    // Before the wait, or a session that ends during it would be the reason.
     shared.finish(end);
+    // Ending the connection may throw away what is still on its way (it
+    // kills ssh), so the server's acks for the last keys come first.
+    shared.wait_acked(LAST_INPUT);
     // Stop the reader: ending the connection ends its read.
     stop();
     let _ = reader.join();
@@ -316,6 +327,9 @@ fn input_loop(
 /// What the threads share.
 struct Shared {
     link: Mutex<Link>,
+    /// Signalled when input was acked, or never will be: the pane closed,
+    /// or the reader ended.
+    input_dealt_with: Condvar,
     /// The first reason to end; later ones are dropped.
     end: Mutex<Option<End>>,
 }
@@ -326,6 +340,15 @@ impl Shared {
         if slot.is_none() {
             *slot = Some(end);
         }
+    }
+
+    /// Waits, for at most `limit`, until the server has acked the input
+    /// sent.
+    fn wait_acked(&self, limit: Duration) {
+        let unacked = |link: &mut Link| link.pane.as_ref().is_some_and(PaneStream::has_unacked);
+        let _ = self
+            .input_dealt_with
+            .wait_timeout_while(lock(&self.link), limit, unacked);
     }
 
     fn ended(&self) -> bool {
@@ -381,6 +404,7 @@ impl Reader {
         if let Frame::Control(text) = frame {
             return self.message(&text);
         }
+        let input_ack = matches!(frame, Frame::InputAck { .. });
         let applied = {
             let mut link = lock(&self.shared.link);
             match &mut link.pane {
@@ -390,6 +414,9 @@ impl Reader {
             }
         };
         let Applied { update, ack } = applied.map_err(|e| lost(e.to_string()))?;
+        if input_ack {
+            self.shared.input_dealt_with.notify_all();
+        }
         match update {
             None => {}
             Some(Update::Snapshot { size, vt, .. }) => {
@@ -399,6 +426,7 @@ impl Reader {
             Some(Update::Resized(size)) => self.render(Event::Resized(size))?,
             Some(Update::Closed) => {
                 lock(&self.shared.link).pane = None;
+                self.shared.input_dealt_with.notify_all();
                 self.render(Event::Closed)?;
                 // Follow the session's focused block, if it still has one.
                 return self.request::<SessionList>(&NoParams {}, Waiting::List);
