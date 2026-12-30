@@ -599,7 +599,7 @@ enum Ends {
     Quic {
         conn: quinn::Connection,
         /// Its endpoint, kept until the connection is closed.
-        _connector: Connector,
+        _connector: Box<Connector>,
     },
 }
 
@@ -748,7 +748,7 @@ impl Client {
         };
         let ends = Ends::Quic {
             conn: conn.clone(),
-            _connector: connector,
+            _connector: Box::new(connector),
         };
         let (client, inbox) = Self::new(sink, ends, Some(link));
         rt.spawn(write_control(control, control_rx));

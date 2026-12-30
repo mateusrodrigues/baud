@@ -111,7 +111,7 @@ use baud_transport::rotation::Rotation;
 use baud_transport::{ALPN, close, peer_key};
 use rustls::server::StoresServerSessions;
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::conn::{self, Cutoff, FrameSink, FrameSource, FramesIo};
 use super::core::Msg;
@@ -1033,11 +1033,15 @@ fn serve(
             let chunks = reader.into_inner();
             leftover.extend_from_slice(&chunks.chunk[chunks.pos..]);
             let (frames_tx, frames_rx) = mpsc::channel(FRAME_QUEUE);
+            let (control_ended, ending) = oneshot::channel();
+            let input = pump_input(connection.clone(), handshake, ending, frames_tx.clone());
+            let input = handle.spawn(input);
             handle.spawn(pump_control(
                 AsyncFrames::new(leftover, Source::Gated(chunks.rx)),
-                frames_tx.clone(),
+                control_ended,
+                input,
+                frames_tx,
             ));
-            handle.spawn(pump_input(connection.clone(), handshake, frames_tx));
             let control = writer;
             // Replies and errors go ahead of pane output.
             let _ = control.send.set_priority(1);
@@ -1207,11 +1211,26 @@ impl AsyncFrames {
 
 type FrameQueue = mpsc::Sender<Result<Option<Frame>, ReadError>>;
 
-/// Forwards the control stream's frames. Its end ends the connection.
-async fn pump_control(mut frames: AsyncFrames, tx: FrameQueue) {
+/// Forwards the control stream's frames. Its end ends the connection, but
+/// streams are read apart, so what the client typed before may still be
+/// unread then: it tells [`pump_input`] with `ended`, and waits for it to
+/// finish, for at most [`LINGER`] if the client left its input open.
+async fn pump_control(
+    mut frames: AsyncFrames,
+    ended: oneshot::Sender<()>,
+    input: tokio::task::JoinHandle<()>,
+    tx: FrameQueue,
+) {
+    let mut end = Some((ended, input));
     loop {
         let next = frames.next().await;
         let last = !matches!(next, Ok(Some(_)));
+        if let Ok(None) = next
+            && let Some((ended, input)) = end.take()
+        {
+            let _ = ended.send(());
+            let _ = tokio::time::timeout(LINGER, input).await;
+        }
         if tx.send(next).await.is_err() || last {
             return;
         }
@@ -1221,16 +1240,24 @@ async fn pump_control(mut frames: AsyncFrames, tx: FrameQueue) {
 /// Forwards the frames of each input stream the client opens, one after
 /// another. An input stream's end doesn't end the connection. Input is
 /// never part of a resync, so no input stream is accepted before the
-/// handshake has succeeded.
+/// handshake has succeeded. Once `ending` says the control stream has
+/// ended, it reads the streams that are already there and returns.
 async fn pump_input(
     connection: quinn::Connection,
     mut handshake: watch::Receiver<Handshake>,
+    mut ending: oneshot::Receiver<()>,
     tx: FrameQueue,
 ) {
     if settled(&mut handshake).await != Handshake::Succeeded {
         return;
     }
-    while let Ok(recv) = connection.accept_uni().await {
+    loop {
+        let recv = tokio::select! {
+            biased;
+            recv = connection.accept_uni() => recv,
+            Ok(()) = &mut ending => return,
+        };
+        let Ok(recv) = recv else { return };
         let mut frames = AsyncFrames::new(Vec::new(), Source::Stream(recv));
         loop {
             match frames.next().await {

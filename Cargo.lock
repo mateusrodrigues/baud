@@ -317,6 +317,7 @@ dependencies = [
  "baud-vt",
  "libc",
  "proptest",
+ "quinn",
  "rustix",
  "serde",
  "serde_json",

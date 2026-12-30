@@ -9,8 +9,9 @@
 //! `baud pair join` reads the link, or the words for a server whose address
 //! it was given, from the terminal or stdin, never from the command line,
 //! which other users can see in the process list. With `--host` there is
-//! nothing to type: it opens the pairing itself, through ssh, and joins it
-//! over the network.
+//! nothing to type: it opens the pairing itself, through ssh (or over the
+//! network, for a server this machine has paired with before), and joins
+//! it.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Write as _};
@@ -310,7 +311,7 @@ pub fn join(args: &JoinArgs, json: bool) -> Result<String, Failure> {
     finish(&invitation, args, json)
 }
 
-/// `pair join` with `--host`: opens the pairing through ssh, and joins it.
+/// `pair join` with `--host`: opens the pairing there, and joins it.
 fn join_through(target: &Target, json: bool, args: &JoinArgs) -> Result<String, Failure> {
     if args.address.is_some() {
         return Err(Failure::Usage(
@@ -425,8 +426,9 @@ fn finish(invitation: &Invitation, args: &JoinArgs, json: bool) -> Result<String
         format!(
             "paired with {} ({}) at {}\n\
              This machine is {} there, with scope {}. Its number is {}: `baud pair` shows the \
-             same one.\n",
-            r.name, r.fingerprint, r.addresses[0], r.label, r.scope, r.confirmation
+             same one.\n\
+             Use it with --host: baud --host {} session list\n",
+            r.name, r.fingerprint, r.addresses[0], r.label, r.scope, r.confirmation, r.name
         )
     }))
 }

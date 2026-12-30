@@ -9,6 +9,8 @@
 //! pins it is given for a server differ from the ones its config was built
 //! with.
 //!
+//! [`Connector::reach`] takes every address a server may be at.
+//!
 //! QUIC 0-RTT is used for one thing: a resync request
 //! ([`crate::resync`]), sent by [`Connector::resync`]. [`Connector::connect`]
 //! returns only once the handshake has completed, so nothing else can go
@@ -18,11 +20,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use baud_auth::PublicKey;
+use baud_auth::pairing::Address;
 
+pub use crate::reach::Unreached;
+use crate::reach::{self, Endpoints};
 use crate::resync::Resync;
-use crate::{KeySigner, SERVER_NAME, client_config, quic_client_crypto};
+use crate::{KeySigner, SERVER_NAME, client_config, close, quic_client_crypto};
 
 /// A server to connect to.
 #[derive(Clone, Debug)]
@@ -58,6 +64,64 @@ impl fmt::Display for ConnectError {
     }
 }
 
+/// Why [`Connector::reach`] failed.
+#[derive(Debug)]
+pub enum ReachError {
+    /// The TLS config couldn't be built (no pins, say).
+    Config(String),
+    /// No address led to the server. Why, for each.
+    Unreached(Vec<(Address, Unreached)>),
+}
+
+/// Why a connection past its handshake ended, as the client sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The server doesn't trust this device. In TLS 1.3 the client's side of
+    /// the handshake is over before the server has looked at the device's
+    /// key, so a refusal only shows on the first use of the connection.
+    Untrusted,
+    /// The server closed it because it revoked the device, or changed what
+    /// the device may do.
+    Revoked,
+    ShuttingDown,
+    /// The server was done with it.
+    Done,
+    /// The link is dead: nothing came for too long.
+    TimedOut,
+    Other(String),
+}
+
+impl From<&quinn::ConnectionError> for Ended {
+    fn from(e: &quinn::ConnectionError) -> Self {
+        use quinn::ConnectionError as E;
+        match e {
+            E::ConnectionClosed(c) if reach::is_crypto(c.error_code) => Self::Untrusted,
+            E::ApplicationClosed(c) => match u32::try_from(c.error_code.into_inner()) {
+                Ok(close::UNAUTHORIZED) => Self::Untrusted,
+                Ok(close::REVOKED) => Self::Revoked,
+                Ok(close::SHUTDOWN) => Self::ShuttingDown,
+                Ok(close::NORMAL) => Self::Done,
+                _ => Self::Other(reach::plain(&e.to_string())),
+            },
+            E::TimedOut => Self::TimedOut,
+            e => Self::Other(reach::plain(&e.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for Ended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Untrusted => "the server doesn't trust this device",
+            Self::Revoked => "the server revoked this device, or changed what it may do",
+            Self::ShuttingDown => "the server is shutting down",
+            Self::Done => "the server closed the connection",
+            Self::TimedOut => "no answer from the server",
+            Self::Other(e) => e,
+        })
+    }
+}
+
 /// A connection made by [`Connector::resync`].
 #[derive(Debug)]
 pub struct Resynced {
@@ -76,9 +140,24 @@ pub struct Resynced {
 
 impl std::error::Error for ConnectError {}
 
+/// How often an idle client says that it is still there. The server drops a
+/// connection that is silent for 30 seconds, and so does the client: this
+/// is how both keep one that is only quiet, and how the client notices a
+/// dead link.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// How many streams the server may have open to a client: one for each pane
+/// it watches. The server waits, with everything it has to send, once they
+/// are used up.
+const MAX_PANE_STREAMS: u32 = 1024;
+
+/// How much longer [`Connector::reach`] gives each address than the next:
+/// the first is the one most likely to work.
+const HEAD_START: Duration = Duration::from_millis(250);
+
 /// A client QUIC endpoint with a device key.
 pub struct Connector {
-    endpoint: quinn::Endpoint,
+    endpoints: Endpoints,
     device: Arc<dyn KeySigner>,
     configs: Mutex<HashMap<String, Cached>>,
 }
@@ -102,8 +181,18 @@ impl Connector {
     /// A connector on `endpoint` (a client endpoint: [`Connector::bind`]
     /// makes one).
     pub fn new(endpoint: quinn::Endpoint, device: Arc<dyn KeySigner>) -> Self {
+        Self::on(endpoint.into(), device)
+    }
+
+    /// A connector for servers at any address, on UDP sockets of its own.
+    /// Must be called within a Tokio runtime.
+    pub fn bind_any(device: Arc<dyn KeySigner>) -> std::io::Result<Self> {
+        Ok(Self::on(Endpoints::bind()?, device))
+    }
+
+    fn on(endpoints: Endpoints, device: Arc<dyn KeySigner>) -> Self {
         Self {
-            endpoint,
+            endpoints,
             device,
             configs: Mutex::new(HashMap::new()),
         }
@@ -115,9 +204,25 @@ impl Connector {
         Ok(Self::new(quinn::Endpoint::client(local)?, device))
     }
 
-    /// The endpoint, to close or wait on.
-    pub fn endpoint(&self) -> &quinn::Endpoint {
-        &self.endpoint
+    /// Waits until the last packets of every connection that was closed are
+    /// out.
+    pub async fn wait_idle(&self) {
+        self.endpoints.idle().await;
+    }
+
+    /// Connects to the server `id`, which has one of the keys `pins` and is
+    /// at one of `addresses` (the likeliest first): the first address to
+    /// complete a handshake wins. No early data. Returns the address too.
+    pub async fn reach(
+        &self,
+        id: &str,
+        pins: &[PublicKey],
+        addresses: &[Address],
+    ) -> Result<(quinn::Connection, Address), ReachError> {
+        let config = self.config_for(id, pins).map_err(ReachError::Config)?;
+        reach::first(&self.endpoints, &config, addresses, HEAD_START)
+            .await
+            .map_err(ReachError::Unreached)
     }
 
     /// Connects to `server` and returns once the handshake has completed:
@@ -192,8 +297,12 @@ impl Connector {
 
     /// Starts a connection, without turning it into a 0-RTT one.
     fn start(&self, server: &Server<'_>) -> Result<quinn::Connecting, ConnectError> {
-        let config = self.config_for(server)?;
-        self.endpoint
+        let config = self
+            .config_for(server.id, server.pins)
+            .map_err(ConnectError::Config)?;
+        self.endpoints
+            .for_address(&server.addr)
+            .map_err(ConnectError::Config)?
             .connect_with(config, server.addr, SERVER_NAME)
             .map_err(ConnectError::Quic)
     }
@@ -204,22 +313,25 @@ impl Connector {
         self.lock().remove(id);
     }
 
-    fn config_for(&self, server: &Server<'_>) -> Result<quinn::ClientConfig, ConnectError> {
-        let mut pins = server.pins.to_vec();
+    fn config_for(&self, id: &str, pins: &[PublicKey]) -> Result<quinn::ClientConfig, String> {
+        let mut pins = pins.to_vec();
         pins.sort_by_key(PublicKey::to_spki_der);
         pins.dedup();
         let mut configs = self.lock();
-        if let Some(cached) = configs.get(server.id)
+        if let Some(cached) = configs.get(id)
             && cached.pins == pins
         {
             return Ok(cached.config.clone());
         }
-        let tls = client_config(Arc::clone(&self.device), pins.clone())
-            .map_err(|e| ConnectError::Config(e.to_string()))?;
-        let crypto = quic_client_crypto(tls).map_err(ConnectError::Config)?;
-        let config = quinn::ClientConfig::new(Arc::new(crypto));
+        let tls =
+            client_config(Arc::clone(&self.device), pins.clone()).map_err(|e| e.to_string())?;
+        let mut config = quinn::ClientConfig::new(Arc::new(quic_client_crypto(tls)?));
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(KEEP_ALIVE));
+        transport.max_concurrent_uni_streams(MAX_PANE_STREAMS.into());
+        config.transport_config(Arc::new(transport));
         configs.insert(
-            server.id.to_owned(),
+            id.to_owned(),
             Cached {
                 pins,
                 config: config.clone(),

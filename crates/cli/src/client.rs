@@ -1,12 +1,14 @@
 //! A control plane connection to a server: connect to its local socket and
-//! check who is on the other end, or run `ssh host baud proxy` for one on
-//! another machine; do the handshake, then make calls.
+//! check who is on the other end, or for one on another machine run `ssh
+//! host baud proxy`, or use QUIC if this machine has paired with it; do the
+//! handshake, then make calls.
 //!
 //! Most verbs keep to one JSON text per line. Verbs that follow events
 //! (`wait`, `events`, `run --wait`) ask for frames in the handshake, since
 //! the server streams events only on a frames connection; their control
-//! messages then travel in control frames (see `spec/data-plane.md`). The
-//! CLI subscribes to no pane, so no other frame comes.
+//! messages then travel in control frames (see `spec/data-plane.md`). Over
+//! QUIC every verb uses frames, which is how the CLI hears of a new host
+//! key. The CLI subscribes to no pane, so no other frame comes.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -14,9 +16,11 @@ use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use baud_client_core::link::local;
+use baud_client_core::link::quic::{self, QuicDialer};
 use baud_client_core::link::ssh::{self, SshTarget};
-use baud_proto::frame::{self, Frame, ReadError};
+use baud_client_core::link::{FrameSink, FrameSource, StreamSink, StreamSource, local};
+use baud_client_core::servers::Servers;
+use baud_proto::frame::{Frame, ReadError};
 use baud_proto::methods::{Framing, HelloResult, Method, Software};
 use baud_proto::{ErrorCode, ErrorObject, Id, Message, Notification, Outcome, Request, Response};
 use serde_json::Value;
@@ -32,27 +36,32 @@ pub enum Target {
     Local(PathBuf),
     /// On another machine, through ssh.
     Ssh(SshTarget),
+    /// On another machine that this one has paired with, over QUIC: the
+    /// name it is saved under.
+    Paired(Servers, String),
+}
+
+/// What a connection carries after its handshake.
+pub enum Wire {
+    /// One JSON text a line, each way. The reader may hold some that came
+    /// right behind the handshake's answer.
+    Lines(Box<dyn BufRead + Send>, Box<dyn Write + Send>),
+    Frames(Box<dyn FrameSource>, Box<dyn FrameSink>),
 }
 
 /// A connection past its handshake, whatever it runs on.
 pub struct Opened {
-    /// The server's bytes: it may hold some that came right behind the
-    /// handshake's answer.
-    pub reader: Box<dyn BufRead + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub wire: Wire,
     /// Ends the connection from any thread: a read blocked on it fails.
     pub stop: Arc<dyn Fn() + Send + Sync>,
     pub hello: HelloResult,
 }
 
 pub struct Client {
-    reader: Box<dyn BufRead + Send>,
-    writer: Box<dyn Write + Send>,
+    wire: Wire,
     /// Ends the connection when the client is dropped (ssh is waited for).
     _stop: Arc<dyn Fn() + Send + Sync>,
     next_id: i64,
-    /// Whether messages go in control frames (after the handshake).
-    frames: bool,
     /// Notifications that came while waiting for a response.
     notes: VecDeque<Notification>,
 }
@@ -64,19 +73,11 @@ impl Client {
     /// `unsupported_version` (it shares no protocol version with this
     /// build).
     pub fn connect(target: &Target, framing: Framing) -> Result<(Self, HelloResult), Failure> {
-        let Opened {
-            reader,
-            writer,
-            stop,
-            hello,
-        } = connect(target, framing)?;
+        let Opened { wire, stop, hello } = connect(target, framing)?;
         let client = Client {
-            reader,
-            writer,
+            wire,
             _stop: stop,
             next_id: 1,
-            // Both sides switch right after the handshake's response line.
-            frames: framing == Framing::Frames,
             notes: VecDeque::new(),
         };
         Ok((client, hello))
@@ -167,73 +168,57 @@ impl Client {
     }
 
     fn send_message(&mut self, text: &str) -> Result<(), Failure> {
-        let buf = if self.frames {
-            Frame::Control(text.to_owned())
-                .to_bytes()
-                .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))?
-        } else {
-            let mut buf = Vec::with_capacity(text.len() + 1);
-            buf.extend_from_slice(text.as_bytes());
-            buf.push(b'\n');
-            buf
-        };
-        self.writer
-            .write_all(&buf)
-            .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))
+        match &mut self.wire {
+            Wire::Lines(_, writer) => writer.write_all(format!("{text}\n").as_bytes()),
+            Wire::Frames(_, sink) => sink.write(&[Frame::Control(text.to_owned())]),
+        }
+        .map_err(|e| Failure::Failed(format!("cannot send to the server: {e}")))
     }
 
     fn read_message(&mut self) -> Result<Message, Failure> {
-        if self.frames {
-            return self.read_frame_message();
-        }
-        loop {
-            let mut line = String::new();
-            let n = self
-                .reader
-                .read_line(&mut line)
-                .map_err(|e| Failure::Failed(format!("cannot read from the server: {e}")))?;
-            if n == 0 {
-                return Err(Failure::Failed(
-                    "the server closed the connection without answering".into(),
-                ));
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            return Message::parse(&line).map_err(|(_, e)| {
-                Failure::Failed(format!("the server sent a bad message: {}", e.message))
-            });
-        }
-    }
-
-    /// The next control frame's message; other frames are skipped (the CLI
-    /// subscribes to no pane, so none should come).
-    fn read_frame_message(&mut self) -> Result<Message, Failure> {
-        loop {
-            match frame::read_frame(&mut self.reader) {
-                Ok(Some(Frame::Control(text))) => {
-                    return Message::parse(&text).map_err(|(_, e)| {
-                        Failure::Failed(format!("the server sent a bad message: {}", e.message))
-                    });
+        let bad = |(_, e): (Option<Id>, ErrorObject)| {
+            Failure::Failed(format!("the server sent a bad message: {}", e.message))
+        };
+        match &mut self.wire {
+            Wire::Lines(reader, _) => loop {
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| Failure::Failed(format!("cannot read from the server: {e}")))?;
+                if n == 0 {
+                    return Err(Failure::Failed(
+                        "the server closed the connection without answering".into(),
+                    ));
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Err(Failure::Failed("the server closed the connection".into()));
+                if !line.trim().is_empty() {
+                    return Message::parse(&line).map_err(bad);
                 }
-                Err(ReadError::Io(e)) => {
-                    return Err(Failure::Failed(format!("cannot read from the server: {e}")));
+            },
+            // Frames that aren't control frames are skipped: the CLI
+            // subscribes to no pane, so none should come.
+            Wire::Frames(source, _) => loop {
+                match source.read() {
+                    Ok(Some(Frame::Control(text))) => return Message::parse(&text).map_err(bad),
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(Failure::Failed("the server closed the connection".into()));
+                    }
+                    Err(ReadError::Io(e)) => {
+                        return Err(Failure::Failed(format!("cannot read from the server: {e}")));
+                    }
+                    Err(ReadError::Frame(e)) => {
+                        return Err(Failure::Failed(format!("the server sent a bad frame: {e}")));
+                    }
                 }
-                Err(ReadError::Frame(e)) => {
-                    return Err(Failure::Failed(format!("the server sent a bad frame: {e}")));
-                }
-            }
+            },
         }
     }
 }
 
 /// Connects to the server at `target` as this CLI and does the handshake:
-/// on the local socket once the server is known to run as this user, or
-/// through ssh, which may ask for a password on the terminal.
+/// on the local socket once the server is known to run as this user,
+/// through ssh, which may ask for a password on the terminal, or over QUIC,
+/// which always carries frames.
 pub(crate) fn connect(target: &Target, framing: Framing) -> Result<Opened, Failure> {
     let me = Software {
         name: CLIENT_NAME.to_owned(),
@@ -256,8 +241,7 @@ pub(crate) fn connect(target: &Target, framing: Framing) -> Result<Opened, Failu
             };
             let (writer, stop) = (clone()?, clone()?);
             Ok(Opened {
-                reader: Box::new(reader),
-                writer: Box::new(writer),
+                wire: wire(framing, reader, writer),
                 stop: Arc::new(move || {
                     let _ = stop.shutdown(Shutdown::Both);
                 }),
@@ -272,11 +256,38 @@ pub(crate) fn connect(target: &Target, framing: Framing) -> Result<Opened, Failu
             })?;
             let process = opened.process;
             Ok(Opened {
-                reader: Box::new(opened.reader),
-                writer: Box::new(opened.writer),
+                wire: wire(framing, opened.reader, opened.writer),
                 stop: Arc::new(move || process.stop()),
                 hello: opened.hello,
             })
+        }
+        Target::Paired(servers, name) => {
+            let link = QuicDialer::new(servers.clone(), name, me)
+                .connect()
+                .map_err(|e| match e {
+                    quic::ConnectError::Unsupported(e) => Failure::Rpc(e),
+                    e => Failure::Unreachable(e.to_string()),
+                })?;
+            Ok(Opened {
+                wire: Wire::Frames(link.source, link.sink),
+                stop: Arc::from(link.stop),
+                hello: link.hello,
+            })
+        }
+    }
+}
+
+/// The two ends of a byte stream, on which both sides use `framing` right
+/// after the handshake's response line.
+fn wire(
+    framing: Framing,
+    reader: impl BufRead + Send + 'static,
+    writer: impl Write + Send + 'static,
+) -> Wire {
+    match framing {
+        Framing::Lines => Wire::Lines(Box::new(reader), Box::new(writer)),
+        Framing::Frames => {
+            Wire::Frames(Box::new(StreamSource(reader)), Box::new(StreamSink(writer)))
         }
     }
 }
