@@ -28,6 +28,18 @@ tabbar tab indicator {
   color: #8a5600;
   font-weight: 600;
 }
+/* A session that needs the person, in the picker. */
+.picker row.blocked {
+  background-color: #fdf2e1;
+}
+.picker row.blocked:selected {
+  background-color: mix(#fdf2e1, #b8730a, 0.22);
+}
+.picker .key {
+  padding: 0 5px;
+  border-radius: 4px;
+  background-color: alpha(currentColor, 0.1);
+}
 /* The chip in a pane whose connection isn't fine. The corners are half as
    high as a line of it, so they are round until there are more lines. */
 .connection {

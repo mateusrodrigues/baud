@@ -44,6 +44,8 @@ use crate::gpu::Gpu;
 use crate::host::Host;
 use crate::menus::{self, Action};
 use crate::panes::{self, Area, PaneGrid};
+use crate::picker::{Choice, Picker};
+use crate::search::{self, Target};
 use crate::settings::{self, Settings, Store};
 use crate::sidebar::{self, Group, Place, Sidebar, SidebarEvent};
 use crate::terminal::TerminalView;
@@ -370,6 +372,8 @@ struct AppWindow {
     split: adw::OverlaySplitView,
     sidebar: Rc<Sidebar>,
     sidebar_button: SidebarButton,
+    /// While it is open.
+    picker: RefCell<Option<Rc<Picker>>>,
     title: adw::WindowTitle,
     toasts: adw::ToastOverlay,
     notice: gtk::Label,
@@ -813,6 +817,7 @@ impl AppWindow {
             split,
             sidebar,
             sidebar_button,
+            picker: RefCell::default(),
             title,
             toasts,
             notice,
@@ -922,6 +927,9 @@ impl AppWindow {
         window.connect_close_request(move |window| {
             if let Some((win, globals)) = keep.take() {
                 win.host.set_viewing(window.id(), None);
+                if let Some(picker) = win.picker.take() {
+                    picker.remove();
+                }
                 for (object, id) in globals {
                     object.disconnect(id);
                 }
@@ -1360,6 +1368,89 @@ impl AppWindow {
         self.sidebar_button
             .update(self.split.shows_sidebar(), needs_you.as_deref());
         self.sidebar.update(vec![group], here);
+        let picker = self.picker.borrow().clone();
+        if let Some(picker) = picker {
+            picker.update(self.searchable());
+        }
+    }
+
+    // ---- The session picker ----
+
+    /// What the picker searches.
+    fn searchable(&self) -> Vec<search::Server> {
+        let sessions = self.host.sessions();
+        let status = self.host.tab_status(&sessions);
+        vec![search::Server::new(
+            self.host.server(),
+            self.host.name(),
+            &sessions,
+            status,
+            self.place().as_ref(),
+        )]
+    }
+
+    /// Opens the picker, or closes it if it is open.
+    fn toggle_picker(self: &Rc<Self>) {
+        let open = self.picker.borrow().clone();
+        if let Some(picker) = open {
+            return picker.close();
+        }
+        let (w, on_close) = (Rc::downgrade(self), Rc::downgrade(self));
+        let picker = Picker::open(
+            &self.split,
+            self.window.height() - self.area.height(),
+            self.searchable(),
+            menus::searchable(),
+            move |choice| {
+                if let Some(win) = w.upgrade() {
+                    win.go_to(choice);
+                }
+            },
+            move || {
+                let w = on_close.clone();
+                if let Some(win) = w.upgrade() {
+                    win.picker.take();
+                }
+                // GTK gives the focus back to what had it, which may have
+                // been a button.
+                glib::idle_add_local_once(move || {
+                    if let Some(win) = w.upgrade() {
+                        win.focus_pane();
+                    }
+                });
+            },
+        );
+        self.picker.replace(Some(picker));
+    }
+
+    /// Goes where the person chose to in the picker.
+    fn go_to(self: &Rc<Self>, choice: Choice) {
+        let place = match choice.target {
+            Target::Action(name) => {
+                // Every one of them is the window's.
+                let _ = WidgetExt::activate_action(&self.window, &name, None);
+                return;
+            }
+            Target::Session(place, block) => {
+                if let Some(block) = block {
+                    self.host.go_to(block.as_str());
+                }
+                place
+            }
+            Target::Tab(place, window) => {
+                if !choice.new_window && self.place().as_ref() == Some(&place) {
+                    self.go_to_session(place.session);
+                    return self.go_to_window(window);
+                }
+                self.host.go_to_tab(&window);
+                place
+            }
+        };
+        if !choice.new_window {
+            self.go_to_session(place.session);
+        } else if let Some(app) = self.app.upgrade() {
+            app.open_window(place);
+        }
     }
 
     // ---- Tabs and panes ----
@@ -1487,9 +1578,9 @@ impl AppWindow {
     }
 
     /// Puts the keyboard in the pane that has the window's focus, unless a
-    /// dialog has it: the pane gets it after that.
+    /// dialog or the picker has it: the pane gets it after that.
     fn focus_pane(&self) {
-        if self.window.visible_dialog().is_some() {
+        if self.window.visible_dialog().is_some() || self.picker.borrow().is_some() {
             return;
         }
         let block = self.state.borrow().block().map(|b| b.id.clone());
@@ -1701,6 +1792,7 @@ impl AppWindow {
         };
         match action {
             Action::About => return self.about(),
+            Action::GoToSession => return self.toggle_picker(),
             Action::NewSession => return self.new_session(),
             Action::ToggleSidebar => {
                 let shows = self.split.shows_sidebar();
@@ -1781,6 +1873,7 @@ impl AppWindow {
             }
             // Above.
             Action::About
+            | Action::GoToSession
             | Action::NewSession
             | Action::ToggleSidebar
             | Action::FocusSidebar
