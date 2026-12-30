@@ -130,10 +130,14 @@ impl Client {
         self.input(block, Input::Paste(text.into()));
     }
 
-    /// [`Engine::input`], or [`Event::InputRefused`].
+    /// [`Engine::input`], or [`Event::InputRefused`]: not for a key let go,
+    /// a modifier by itself or a step of a composition, which type nothing.
     pub fn input(&self, block: BlockId, input: Input) {
         self.post(move |e| {
-            if let Err(why) = e.input(&block, input) {
+            let typing = input.is_typing();
+            if let Err(why) = e.input(&block, input)
+                && typing
+            {
                 e.report_refused(block, why);
             }
         });

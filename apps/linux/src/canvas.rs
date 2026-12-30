@@ -2,15 +2,17 @@
 //! font, theme and glyph atlas, which would otherwise be made again for each
 //! pane.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use baud_client_core::BlockId;
 use baud_client_core::client::Client;
+use baud_client_core::connection::ConnectionState;
 use baud_proto::methods::session::Direction;
 use baud_render::{FontConfig, Renderer, Theme, View};
 use gtk::{gdk, glib};
 
+use crate::connection::Connection;
 use crate::gpu::{self, Gpu};
 use crate::terminal::TerminalView;
 
@@ -36,6 +38,7 @@ type Handler = Rc<dyn Fn(PaneEvent)>;
 
 pub struct Canvas {
     pub client: Rc<Client>,
+    connection: RefCell<Connection>,
     gpu: Rc<Gpu>,
     drawing: RefCell<Drawing>,
     handler: RefCell<Option<Handler>>,
@@ -53,9 +56,11 @@ struct Drawing {
 }
 
 impl Canvas {
-    /// Fails if the renderer finds no font.
+    /// For a client of the server called `host`. Fails if the renderer finds
+    /// no font.
     pub fn new(
         client: Rc<Client>,
+        host: String,
         gpu: Rc<Gpu>,
         font: FontConfig,
         theme: Theme,
@@ -63,6 +68,11 @@ impl Canvas {
         let renderer = Renderer::new(&gpu.device, gpu::FORMAT, font.clone(), theme)?;
         Ok(Self {
             client,
+            connection: RefCell::new(Connection {
+                state: ConnectionState::Connecting,
+                host,
+                read_only: false,
+            }),
             gpu,
             drawing: RefCell::new(Drawing {
                 renderer,
@@ -85,6 +95,19 @@ impl Canvas {
         if let Some(f) = handler {
             f(event);
         }
+    }
+
+    /// How the panes are connected to their server.
+    pub fn connection(&self) -> Ref<'_, Connection> {
+        self.connection.borrow()
+    }
+
+    /// The panes hear of it with
+    /// [`connection_changed`](crate::panes::PaneGrid::connection_changed).
+    pub fn set_connection(&self, state: ConnectionState, read_only: bool) {
+        let mut c = self.connection.borrow_mut();
+        c.state = state;
+        c.read_only = read_only;
     }
 
     pub fn set_theme(&self, theme: Theme) {
