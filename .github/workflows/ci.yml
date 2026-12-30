@@ -237,6 +237,8 @@ jobs:
           key: zig-0.17.1-${{ runner.os }}-${{ hashFiles('crates/vt/Cargo.toml') }}
           restore-keys: zig-0.17.1-${{ runner.os }}-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # One of those packages, so that no build depends on Codeberg.
+      - run: crates/vt/fetch-aro.sh
       - run: cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
       - run: cargo test -p baud-vt --features ghostty
       - run: cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
@@ -372,6 +374,8 @@ jobs:
           key: zig-0.17.1-${{ runner.os }}-${{ hashFiles('crates/vt/Cargo.toml') }}
           restore-keys: zig-0.17.1-${{ runner.os }}-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # One of those packages, so that no build depends on Codeberg.
+      - run: crates/vt/fetch-aro.sh
       - run: cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
       - run: cargo test -p baud-vt --features ghostty
       - run: cargo clippy -p baud-server --features ghostty --all-targets -- -D warnings
@@ -425,6 +429,7 @@ jobs:
             export PATH="$HOME/.cargo/bin:/opt/zig:$PATH"
             rustc --version
             zig version
+            crates/vt/fetch-aro.sh
             cargo xtask ci server --features baud-server/ghostty
             cargo test -p baud-vt --features ghostty
 
