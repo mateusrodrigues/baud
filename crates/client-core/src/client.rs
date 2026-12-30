@@ -31,8 +31,8 @@ use crate::status::NotifyPolicy;
 /// How many bytes of frames may wait for the engine.
 const MAX_WAITING: usize = 1 << 20;
 
-/// How long dropping a client waits for the last frames (keys typed just
-/// before) to go out.
+/// How long dropping a client waits for the server to say it has the keys
+/// typed and the calls made just before, and for the last frames to go out.
 const LAST_WRITE: Duration = Duration::from_millis(500);
 
 type Command = Box<dyn FnOnce(&mut Engine) + Send>;
@@ -130,10 +130,14 @@ impl Client {
         self.input(block, Input::Paste(text.into()));
     }
 
-    /// [`Engine::input`], or [`Event::InputRefused`].
+    /// [`Engine::input`], or [`Event::InputRefused`]: not for a key let go,
+    /// a modifier by itself or a step of a composition, which type nothing.
     pub fn input(&self, block: BlockId, input: Input) {
         self.post(move |e| {
-            if let Err(why) = e.input(&block, input) {
+            let typing = input.is_typing();
+            if let Err(why) = e.input(&block, input)
+                && typing
+            {
                 e.report_refused(block, why);
             }
         });
@@ -200,11 +204,12 @@ impl Client {
 }
 
 impl Drop for Client {
-    /// Ends the connection, after sending what was typed before.
+    /// Ends the connection, once the server has what was typed and called
+    /// before, or after half a second if it doesn't say so by then. No
+    /// events come meanwhile.
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
+        self.shared.lock().closing = true;
         self.shared.work.notify_one();
-        self.shared.room.notify_all();
         let own = self.thread_id() == Some(thread::current().id());
         if let Some(t) = self.thread.take()
             && !own
@@ -236,6 +241,9 @@ struct Inbox {
     waiting: usize,
     /// Why the connection ended. Handled after its last frames.
     ended: Option<String>,
+    /// The client was dropped: the engine's thread finishes up.
+    closing: bool,
+    /// The engine's thread is done, and takes nothing more.
     closed: bool,
 }
 
@@ -255,14 +263,16 @@ impl Shared {
         self.inbox.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The next thing to do, waiting for it until `deadline`.
-    fn next(&self, deadline: Option<Instant>) -> Work {
+    /// The next thing to do, waiting for it until `deadline`. Once the
+    /// client is dropped and its last commands are done, that is
+    /// [`Work::Close`], or, with `finishing`, whatever else comes.
+    fn next(&self, deadline: Option<Instant>, finishing: bool) -> Work {
         let mut inbox = self.lock();
         loop {
             if let Some(c) = inbox.commands.pop_front() {
                 return Work::Command(c);
             }
-            if inbox.closed {
+            if inbox.closing && !finishing {
                 return Work::Close;
             }
             if let Some(d) = inbox.dialed.take() {
@@ -355,29 +365,27 @@ impl Runner {
                 self.dial();
             }
             self.pass_on(&mut engine);
-            let work = self.shared.next(engine.deadline().map(|d| start + d));
+            let deadline = engine.deadline().map(|d| start + d);
+            let work = self.shared.next(deadline, false);
             engine.advance(start.elapsed());
-            match work {
-                Work::Command(f) => f(&mut engine),
-                Work::Dialed(Ok(link)) => {
-                    let hello = link.hello.clone();
-                    self.go_online(link);
-                    engine.connected(hello);
-                }
-                Work::Dialed(Err(e)) => engine.dial_failed(e),
-                Work::Frame(f) => {
-                    if let Err(e) = engine.frame(f) {
-                        self.go_offline();
-                        engine.disconnected(e.0);
-                    }
-                }
-                Work::Ended(why) => {
-                    self.go_offline();
-                    engine.disconnected(why);
-                }
-                Work::Tick => {}
-                Work::Close => break,
+            if let Work::Close = work {
+                break;
             }
+            self.work(&mut engine, work);
+        }
+        // Ending the connection may throw away what is still on its way
+        // (killing ssh does), so the server's acks for the last input, and
+        // its answers to the last calls, come first. They come among its
+        // other frames, so those are taken as before.
+        let give_up = Instant::now() + LAST_WRITE;
+        while engine.under_way() && Instant::now() < give_up {
+            let work = self.shared.next(Some(give_up), true);
+            engine.advance(start.elapsed());
+            self.work(&mut engine, work);
+            self.send(&mut engine);
+            // The shell is waiting for this thread, so it isn't handed
+            // anything it may have to make room for.
+            engine.take_events();
         }
         if let Some(Online {
             frames,
@@ -388,22 +396,50 @@ impl Runner {
             // Without the sender, the writer ends once it has sent the
             // rest.
             drop(frames);
-            let _ = written.recv_timeout(LAST_WRITE);
+            let left = give_up.saturating_duration_since(Instant::now());
+            let _ = written.recv_timeout(left);
             stop();
+        }
+    }
+
+    fn work(&mut self, engine: &mut Engine, work: Work) {
+        match work {
+            Work::Command(f) => f(engine),
+            Work::Dialed(Ok(link)) => {
+                let hello = link.hello.clone();
+                self.go_online(link);
+                engine.connected(hello);
+            }
+            Work::Dialed(Err(e)) => engine.dial_failed(e),
+            Work::Frame(f) => {
+                if let Err(e) = engine.frame(f) {
+                    self.go_offline();
+                    engine.disconnected(e.0);
+                }
+            }
+            Work::Ended(why) => {
+                self.go_offline();
+                engine.disconnected(why);
+            }
+            Work::Tick | Work::Close => {}
         }
     }
 
     /// Frames to the connection, events to the shell.
     fn pass_on(&mut self, engine: &mut Engine) {
+        self.send(engine);
+        for event in engine.take_events() {
+            (self.events)(event);
+        }
+    }
+
+    fn send(&self, engine: &mut Engine) {
         let frames = engine.take_frames();
         if !frames.is_empty()
             && let Some(o) = &self.online
         {
             // Fails if the writer ended; it said why.
             let _ = o.frames.send(frames);
-        }
-        for event in engine.take_events() {
-            (self.events)(event);
         }
     }
 
@@ -451,6 +487,15 @@ impl Runner {
         if let Some(o) = self.online.take() {
             (o.stop)();
         }
+    }
+}
+
+impl Drop for Runner {
+    /// However the thread ends, the readers and a dial still running don't
+    /// wait for it.
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.room.notify_all();
     }
 }
 

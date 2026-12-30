@@ -220,7 +220,8 @@ Outside the crates:
   Program status shows on the tabs and in the sidebar (`badge`; the icons
   and styles are in `data`, compiled in by `build.rs`), and as desktop
   notifications, decided once per server on its `host` connection
-  (`notify`); `settings` keeps what the person chose.
+  (`notify`); `settings` keeps what the person chose. How the connection is
+  shows in the panes, as a chip over the dimmed last screen (`connection`).
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.

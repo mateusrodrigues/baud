@@ -40,3 +40,26 @@ tabbar tab indicator {
   border-radius: 4px;
   background-color: alpha(currentColor, 0.1);
 }
+/* The chip in a pane whose connection isn't fine. The corners are half as
+   high as a line of it, so they are round until there are more lines. */
+.connection {
+  padding: 4px 10px;
+  border-radius: 14px;
+  border: 1px solid #e2e5e7;
+  background: #f6f7f7;
+  color: #16191b;
+  transition: border-color 120ms;
+}
+.connection.refused {
+  border-color: #16191b;
+}
+.connection .reason {
+  margin: 2px 0 4px;
+  color: #5d666b;
+}
+.connection button {
+  min-height: 0;
+  padding: 0 8px;
+  margin-right: -4px;
+  border-radius: 999px;
+}

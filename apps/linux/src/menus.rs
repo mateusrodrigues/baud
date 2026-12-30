@@ -34,6 +34,8 @@ pub enum Action {
     Resize(Direction),
     Copy,
     Paste,
+    /// Try to connect at once, rather than when it is next due.
+    Retry,
     About,
 }
 
@@ -205,6 +207,8 @@ const TEXT: &[Entry] = &[
     entry(Action::Paste, "paste", "Paste", "<Ctrl><Shift>v"),
 ];
 
+const CONNECTION: &[Entry] = &[entry(Action::Retry, "retry", "Retry Now", "<Ctrl><Shift>r")];
+
 const ABOUT: Entry = entry(Action::About, "about", "About Baud", "");
 
 /// The app's switch for notifications from programs that finish or fail.
@@ -227,6 +231,7 @@ pub fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(TABS)
         .chain(PANES)
         .chain(TEXT)
+        .chain(CONNECTION)
         .chain(std::iter::once(&ABOUT))
 }
 
@@ -385,6 +390,7 @@ fn shortcuts_ui() -> String {
         ("Tabs", TABS),
         ("Panes", PANES),
         ("Text", TEXT),
+        ("Connection", CONNECTION),
     ];
     let mut ui = String::from(
         "<interface><object class=\"GtkShortcutsWindow\" id=\"shortcuts\">\

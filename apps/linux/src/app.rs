@@ -24,7 +24,7 @@ use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event, Refused};
 use baud_client_core::link::local::LocalDialer;
 use baud_client_core::session::{Block, Session, Window};
-use baud_client_core::status::Summary;
+use baud_client_core::status::{Summary, sanitize};
 use baud_client_core::{BlockId, SessionId, WindowId};
 use baud_proto::ErrorCode;
 use baud_proto::local;
@@ -60,6 +60,9 @@ const NARROW: f64 = 640.0;
 
 /// The smallest a window gets, in logical pixels.
 const SMALLEST: (i32, i32) = (360, 200);
+
+/// The longest reason for having no connection, in characters.
+const MAX_REASON: usize = 300;
 
 /// How long the room for the panes must stay the same, while something
 /// slides in or out, before the server hears of it.
@@ -311,20 +314,8 @@ enum Msg {
     Failed(CallError),
 }
 
-/// What the person should know about the connection: a line under the
-/// title, unless all is well, and a banner while there is something to do
-/// or wait for.
-pub fn connection_text(state: &ConnectionState) -> (&'static str, Option<String>) {
-    match state {
-        ConnectionState::Connecting => ("Connecting…", None),
-        ConnectionState::Connected => ("", None),
-        ConnectionState::Reconnecting { .. } => (
-            "Reconnecting…",
-            Some("Reconnecting to the server on this computer. What you type is sent once it's back.".to_owned()),
-        ),
-        ConnectionState::Offline { reason, .. } => ("Offline", Some(format!("Offline: {reason}"))),
-    }
-}
+/// What the server is called in a sentence.
+const HOST: &str = "this computer";
 
 /// Why something the person did had no effect.
 fn call_error_text(e: &CallError) -> String {
@@ -357,9 +348,10 @@ struct AppWindow {
     /// While it is open.
     picker: RefCell<Option<Rc<Picker>>>,
     title: adw::WindowTitle,
-    banner: adw::Banner,
     toasts: adw::ToastOverlay,
     notice: gtk::Label,
+    /// Under the notice, while there is a connection to retry.
+    retry: gtk::Button,
     tabs: adw::TabView,
     area: Area,
     canvas: Rc<Canvas>,
@@ -699,6 +691,7 @@ impl AppWindow {
         }));
         let canvas = Canvas::new(
             Rc::clone(&client),
+            HOST.to_owned(),
             gpu,
             desktop::font(interface.as_ref()),
             desktop::theme(style.is_dark()),
@@ -723,10 +716,6 @@ impl AppWindow {
             "view-dual-symbolic",
             Action::Split(Direction::Right),
         ));
-        let banner = adw::Banner::builder()
-            .use_markup(false)
-            .button_label("Retry Now")
-            .build();
 
         let tabs = adw::TabView::new();
         // Its own shortcuts are Ctrl and Alt ones, which belong to programs.
@@ -738,7 +727,22 @@ impl AppWindow {
         let area = Area::new(Rc::clone(&canvas), &tabs);
         let notice = panes::notice();
         let overlay = gtk::Overlay::builder().child(&area).build();
-        overlay.add_overlay(&notice);
+        let retry = gtk::Button::builder()
+            .label("Retry Now")
+            .action_name("win.retry")
+            .halign(gtk::Align::Center)
+            .visible(false)
+            .css_classes(["pill"])
+            .build();
+        let said = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(24)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        said.append(&notice);
+        said.append(&retry);
+        overlay.add_overlay(&said);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&overlay));
         let toolbar = adw::ToolbarView::builder()
@@ -747,7 +751,6 @@ impl AppWindow {
             .build();
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&bar);
-        toolbar.add_top_bar(&banner);
 
         // The window comes later.
         let events = Rc::new(RefCell::new(Weak::<Self>::new()));
@@ -793,9 +796,9 @@ impl AppWindow {
             sidebar_button,
             picker: RefCell::default(),
             title,
-            banner,
             toasts,
             notice,
+            retry,
             tabs,
             area,
             canvas: Rc::clone(&canvas),
@@ -818,13 +821,6 @@ impl AppWindow {
             client.attach(session.clone());
         }
 
-        let w = Rc::downgrade(&win);
-        win.banner.connect_button_clicked(move |_| {
-            if let Some(win) = w.upgrade() {
-                win.client.retry_now();
-                win.host.retry_now();
-            }
-        });
         let w = Rc::downgrade(&win);
         canvas.connect(move |e| {
             if let Some(win) = w.upgrade() {
@@ -1071,6 +1067,15 @@ impl AppWindow {
                 }
             }
             Event::SetClipboard(p) => self.set_clipboard(&p),
+            // The pane's chip says so.
+            Event::InputRefused {
+                block,
+                why: Refused::Offline,
+            } => {
+                for p in &self.state.borrow().pages {
+                    p.grid.refuse(&block);
+                }
+            }
             Event::InputRefused { why, .. } => self.toast(refused_text(why)),
             Event::InputDiscarded { count, .. } => self.toast(&format!(
                 "{count} {} typed while disconnected weren't sent",
@@ -1655,8 +1660,7 @@ impl AppWindow {
                 if self.state.borrow().window_size != size {
                     self.report_viewport();
                 } else {
-                    // The sidebar, the tab bar or the banner is sliding in
-                    // or out.
+                    // The sidebar or the tab bar is sliding in or out.
                     self.settle_viewport();
                 }
             }
@@ -1749,6 +1753,11 @@ impl AppWindow {
                 self.split.set_show_sidebar(true);
                 return self.sidebar.focus();
             }
+            Action::Retry => {
+                self.client.retry_now();
+                self.host.retry_now();
+                return;
+            }
             _ => {}
         }
         let (Some(session), Some(window), Some(block)) = (session, window, block) else {
@@ -1818,7 +1827,8 @@ impl AppWindow {
             | Action::GoToSession
             | Action::NewSession
             | Action::ToggleSidebar
-            | Action::FocusSidebar => {}
+            | Action::FocusSidebar
+            | Action::Retry => {}
         }
     }
 
@@ -1897,32 +1907,44 @@ impl AppWindow {
 
     // ---- What the window says ----
 
+    /// Shows how the connection is where it matters: in each pane, or in
+    /// the middle of a window that has none yet.
     fn update_connection(&self) {
-        let s = self.state.borrow();
-        let Some(state) = &s.connection else { return };
-        let (subtitle, banner) = connection_text(state);
-        if subtitle.is_empty() {
-            self.title.set_subtitle(&self.host.name());
-        } else {
-            self.title.set_subtitle(subtitle);
+        let Some(state) = self.state.borrow().connection.clone() else {
+            return;
+        };
+        self.title.set_subtitle(&match state {
+            ConnectionState::Connecting => "Connecting…".to_owned(),
+            _ => self.host.name(),
+        });
+        let read_only = self.client.with(|e| e.read_only());
+        self.canvas.set_connection(state, read_only);
+        for p in &self.state.borrow().pages {
+            p.grid.connection_changed();
         }
-        let retry = matches!(state, ConnectionState::Offline { .. });
-        self.banner
-            .set_button_label(if retry { Some("Retry Now") } else { None });
-        match banner {
-            Some(text) => {
-                self.banner.set_title(&text);
-                self.banner.set_revealed(true);
-            }
-            None => self.banner.set_revealed(false),
-        }
+        self.update_notice();
     }
 
     /// Says over the panes why there are none, or why they aren't drawn. A
     /// pane says itself what is wrong with it alone.
     fn update_notice(&self) {
-        let error = self.state.borrow().attach_error.clone();
-        let text = error.or_else(|| {
+        let (error, connection, offline) = {
+            let s = self.state.borrow();
+            // Panes say it themselves.
+            let (text, offline) = match s.connection.as_ref().filter(|_| s.pages.is_empty()) {
+                Some(ConnectionState::Reconnecting { .. }) => {
+                    (Some(format!("Reconnecting to {}", HOST)), false)
+                }
+                Some(ConnectionState::Offline { reason, .. }) => {
+                    let why = sanitize(reason, MAX_REASON);
+                    (Some(format!("Can't connect to {}: {why}", HOST)), true)
+                }
+                _ => (None, false),
+            };
+            (s.attach_error.clone(), text, offline)
+        };
+        self.retry.set_visible(offline);
+        let text = connection.or(error).or_else(|| {
             let e = self.canvas.error()?;
             Some(format!("Can't draw the terminal: {e}"))
         });

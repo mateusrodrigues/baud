@@ -24,3 +24,14 @@ tabbar tab indicator {
 .picker row.blocked:selected {
   background-color: mix(#33260f, #f0a43a, 0.22);
 }
+.connection {
+  border-color: #2c3033;
+  background: #1e2123;
+  color: #eceeef;
+}
+.connection.refused {
+  border-color: #eceeef;
+}
+.connection .reason {
+  color: #9aa3a8;
+}
