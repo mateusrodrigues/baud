@@ -44,6 +44,7 @@
         "layout_changed",
         "focus_changed",
         "active_window_changed",
+        "window_order_changed",
         "block_created",
         "block_closed",
         "block_moved",

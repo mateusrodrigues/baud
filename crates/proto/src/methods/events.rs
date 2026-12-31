@@ -51,6 +51,7 @@ pub enum EventKind {
     LayoutChanged,
     FocusChanged,
     ActiveWindowChanged,
+    WindowOrderChanged,
     BlockCreated,
     BlockClosed,
     BlockMoved,
@@ -69,7 +70,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every kind, in the order the enum lists them.
-    pub const ALL: [EventKind; 22] = [
+    pub const ALL: [EventKind; 23] = [
         Self::SessionCreated,
         Self::SessionClosed,
         Self::WindowCreated,
@@ -78,6 +79,7 @@ impl EventKind {
         Self::LayoutChanged,
         Self::FocusChanged,
         Self::ActiveWindowChanged,
+        Self::WindowOrderChanged,
         Self::BlockCreated,
         Self::BlockClosed,
         Self::BlockMoved,
@@ -105,6 +107,7 @@ impl EventKind {
             Self::LayoutChanged => "layout_changed",
             Self::FocusChanged => "focus_changed",
             Self::ActiveWindowChanged => "active_window_changed",
+            Self::WindowOrderChanged => "window_order_changed",
             Self::BlockCreated => "block_created",
             Self::BlockClosed => "block_closed",
             Self::BlockMoved => "block_moved",
@@ -178,6 +181,13 @@ pub enum Event {
         session: String,
         /// The window that is active now.
         window: String,
+    },
+    /// A session's windows changed places. Not sent for a window that was
+    /// made, which comes last, or closed.
+    WindowOrderChanged {
+        session: String,
+        /// Every window of the session, in tab order.
+        windows: Vec<String>,
     },
     /// A block (pane) was created.
     BlockCreated {
@@ -293,6 +303,7 @@ impl Event {
             Self::LayoutChanged { .. } => EventKind::LayoutChanged,
             Self::FocusChanged { .. } => EventKind::FocusChanged,
             Self::ActiveWindowChanged { .. } => EventKind::ActiveWindowChanged,
+            Self::WindowOrderChanged { .. } => EventKind::WindowOrderChanged,
             Self::BlockCreated { .. } => EventKind::BlockCreated,
             Self::BlockClosed { .. } => EventKind::BlockClosed,
             Self::BlockMoved { .. } => EventKind::BlockMoved,

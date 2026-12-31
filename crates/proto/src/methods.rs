@@ -376,6 +376,7 @@ pub fn all() -> Vec<MethodInfo> {
         MethodInfo::of::<session::SessionClose>(),
         MethodInfo::of::<session::NewWindow>(),
         MethodInfo::of::<session::SelectWindow>(),
+        MethodInfo::of::<session::MoveWindow>(),
         MethodInfo::of::<session::FocusBlock>(),
         MethodInfo::of::<session::SetLabel>(),
         MethodInfo::of::<session::SetWindowLabel>(),

@@ -65,6 +65,8 @@ jobs:
           path: ~/.cache/zig
           key: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/vt/Cargo.toml') }}
           restore-keys: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-
+      # One of ghostty's Zig packages, so that no build depends on Codeberg.
+      - run: crates/vt/fetch-aro.sh
       # Also caches ~/.cargo/bin, so the cargo installs below are skipped
       # when the pinned versions are already there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

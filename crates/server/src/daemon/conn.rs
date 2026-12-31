@@ -649,6 +649,9 @@ impl<W: Write> Conn<'_, W> {
             proto::CloseBlock::NAME => {
                 self.call(Call::CloseBlock(req.params::<proto::CloseBlock>()?))
             }
+            proto::MoveWindow::NAME => {
+                self.call(Call::MoveWindow(req.params::<proto::MoveWindow>()?))
+            }
             proto::SelectWindow::NAME => self.call(Call::SelectWindow(
                 req.params::<proto::SelectWindow>()?,
                 reach,

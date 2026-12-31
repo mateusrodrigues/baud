@@ -304,6 +304,31 @@
           ]
         },
         {
+          "description": "A session's windows changed places. Not sent for a window that was\nmade, which comes last, or closed.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "window_order_changed"
+            },
+            "session": {
+              "type": "string"
+            },
+            "windows": {
+              "description": "Every window of the session, in tab order.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "windows"
+          ]
+        },
+        {
           "description": "A block (pane) was created.",
           "type": "object",
           "properties": {
