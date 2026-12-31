@@ -43,6 +43,7 @@ for the rules.
 | `session.detach` | read output: the attached session | yes | yes | yes | own session | own session |
 | `session.focus_block` | send input: the `block` param | yes | yes | no | own session | no |
 | `session.list` | read output: every session, filtered | yes | yes | yes | own session | own session |
+| `session.move_window` | start or kill sessions | yes | no | no | no | no |
 | `session.new_split` | start or kill sessions | yes | no | no | no | no |
 | `session.new_window` | start or kill sessions | yes | no | no | no | no |
 | `session.resize_block` | start or kill sessions | yes | no | no | no | no |

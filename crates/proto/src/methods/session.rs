@@ -420,6 +420,40 @@ impl Method for SelectWindow {
     type Result = SelectWindowResult;
 }
 
+// ---- session.move_window ----
+
+/// `session.move_window`: give a window another place among its session's
+/// tabs. The others keep their order.
+pub struct MoveWindow;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveWindowParams {
+    /// Target: the window to move.
+    pub window: String,
+    /// The place it has afterwards, counting from 1. Past the last one
+    /// means last.
+    #[schemars(range(min = 1, max = u32::MAX))]
+    pub to: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveWindowResult {
+    /// The window's session.
+    pub session: String,
+    /// The session's windows, in their new order.
+    pub windows: Vec<String>,
+}
+
+impl Method for MoveWindow {
+    const NAME: &'static str = "session.move_window";
+    const ACCESS: Access = Access::Sessions;
+    const SUMMARY: &'static str = "Move a window to another place among its session's tabs";
+    type Params = MoveWindowParams;
+    type Result = MoveWindowResult;
+}
+
 // ---- session.focus_block ----
 
 /// `session.focus_block`: give a block its window's focus, and make that

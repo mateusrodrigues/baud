@@ -148,7 +148,7 @@ impl Drop for Dirs {
     }
 }
 
-/// Writes authorized_devices (atomically, mode 0600).
+/// Writes authorized_devices for these devices.
 fn write_devices(path: &Path, devices: &[(&PublicKey, &str)]) {
     let mut text = String::from("# test devices\n");
     for (i, (key, scope)) in devices.iter().enumerate() {
@@ -157,6 +157,13 @@ fn write_devices(path: &Path, devices: &[(&PublicKey, &str)]) {
             key.to_openssh()
         ));
     }
+    write_devices_raw(path, &text);
+}
+
+/// Writes authorized_devices as `text` (atomically, mode 0600). Written in
+/// place, a server that reloads just then finds it empty, and closes every
+/// connection.
+fn write_devices_raw(path: &Path, text: &str) {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).unwrap();
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -224,7 +231,7 @@ impl Net {
     /// reloaded it.
     async fn set_devices_raw(&self, text: &str) {
         let before = self.get(|s| &s.reloads);
-        std::fs::write(&self.devices, text).unwrap();
+        write_devices_raw(&self.devices, text);
         let start = Instant::now();
         while self.get(|s| &s.reloads) == before {
             assert!(start.elapsed() < TIMEOUT, "the server didn't reload");
@@ -677,6 +684,7 @@ fn params_for(method: &str, block: &str, pane: Option<u32>, events: Option<u32>)
             json!({"block": "no-such-block", "direction": "right", "delta": 0.1})
         }
         "session.close_block" => json!({"block": "no-such-block"}),
+        "session.move_window" => json!({"window": "no-such-window", "to": 1}),
         // The granted session's one window, already active.
         "session.select_window" => json!({"window": "1"}),
         "session.focus_block" => json!({"block": block}),

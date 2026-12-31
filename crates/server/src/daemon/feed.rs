@@ -197,6 +197,10 @@ pub(super) fn to_wire(event: &Event) -> wire::Event {
             session: s(session),
             window: s(window),
         },
+        Event::WindowOrderChanged { session, windows } => W::WindowOrderChanged {
+            session: s(session),
+            windows: windows.iter().map(ToString::to_string).collect(),
+        },
         Event::BlockCreated {
             session,
             window,
@@ -380,6 +384,7 @@ pub(super) fn bus_kind(kind: wire::EventKind) -> crate::events::EventKind {
         K::LayoutChanged => B::LayoutChanged,
         K::FocusChanged => B::FocusChanged,
         K::ActiveWindowChanged => B::ActiveWindowChanged,
+        K::WindowOrderChanged => B::WindowOrderChanged,
         K::BlockCreated => B::BlockCreated,
         K::BlockClosed => B::BlockClosed,
         K::BlockMoved => B::BlockMoved,
