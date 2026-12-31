@@ -8,6 +8,8 @@ mod badge;
 #[cfg(target_os = "linux")]
 mod canvas;
 #[cfg(target_os = "linux")]
+mod compose;
+#[cfg(target_os = "linux")]
 mod connection;
 #[cfg(target_os = "linux")]
 mod desktop;
@@ -37,6 +39,8 @@ mod panes;
 mod picker;
 #[cfg(target_os = "linux")]
 mod prefs;
+#[cfg(target_os = "linux")]
+mod reader;
 #[cfg(target_os = "linux")]
 mod search;
 #[cfg(target_os = "linux")]

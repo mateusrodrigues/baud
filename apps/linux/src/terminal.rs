@@ -3,7 +3,8 @@
 //!
 //! The block's terminal lives on the client's thread. Each frame that has
 //! something new, the widget copies what a person sees out of it
-//! ([`Terminal::styled_screen`]) and draws that.
+//! ([`Terminal::styled_screen`]) and draws that, with the text an input
+//! method is composing laid over it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -12,6 +13,8 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use baud_client_core::BlockId;
+use baud_client_core::preedit::Preedit;
+use baud_client_core::reading::ScreenText;
 use baud_client_core::vt::{
     InputModes, KeyAction, KeyEvent, MouseAction, MouseButton, MouseEvent, SelectBy, StyledScreen,
     Terminal, ViewPoint,
@@ -23,7 +26,8 @@ use gtk::{gdk, glib, graphene};
 use crate::canvas::{Canvas, PaneEvent};
 use crate::connection::CALM;
 use crate::layout::PADDING;
-use crate::{gpu, keys};
+use crate::reader::{self, Reader};
+use crate::{compose, gpu, keys};
 
 /// How long each half of a blinking cursor's blink lasts.
 const BLINK: Duration = Duration::from_millis(600);
@@ -41,7 +45,7 @@ const DIMMED: f64 = 0.45;
 glib::wrapper! {
     pub struct TerminalView(ObjectSubclass<imp::TerminalView>)
         @extends gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+        @implements gtk::Accessible, gtk::AccessibleText, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 impl TerminalView {
@@ -69,6 +73,8 @@ impl TerminalView {
             scroll_left: 0.0,
             pointer: (0.0, 0.0),
             im: im.clone(),
+            preedit: Preedit::default(),
+            im_spot: None,
         });
         view.connect_input(&im);
         view
@@ -78,10 +84,12 @@ impl TerminalView {
     /// before.
     pub fn set_block(&self, block: Option<BlockId>) {
         let focused = self.has_focus();
+        if self.block() == block {
+            return;
+        }
+        // What was being composed was for the old one.
+        self.reset_im();
         self.with(|i| {
-            if i.block == block {
-                return;
-            }
             if let Some(old) = i.block.take() {
                 i.canvas.client.unwatch(old);
             }
@@ -99,6 +107,7 @@ impl TerminalView {
             i.render = true;
         });
         self.queue_draw();
+        self.read_soon();
     }
 
     pub fn block(&self) -> Option<BlockId> {
@@ -109,6 +118,27 @@ impl TerminalView {
     pub fn changed(&self) {
         self.with(|i| i.fetch = true);
         self.queue_draw();
+        self.read_soon();
+    }
+
+    /// Tells assistive technology what the pane shows, soon.
+    fn read_soon(&self) {
+        // One in a tab that isn't shown is read when it is.
+        if !self.is_mapped() {
+            return;
+        }
+        let view = self.downgrade();
+        self.imp().reader.soon(move || {
+            let Some(view) = view.upgrade() else { return };
+            if view.with(|i| i.fetch) {
+                view.fetch();
+            }
+            let text = view.with(|i| {
+                let screen = i.screen.as_ref().filter(|_| i.has_screen);
+                screen.map(ScreenText::new)
+            });
+            view.imp().reader.update(&view, text);
+        });
     }
 
     /// Copies the selected text to the clipboard. Without any, the
@@ -226,6 +256,7 @@ impl TerminalView {
         }
         let focused = self.has_focus();
         let (w, h) = (self.width(), self.height());
+        let (dx, dy) = self.to_pixels();
         self.with(|i| {
             let (scale, generation) = (i.canvas.scale(), i.canvas.generation());
             if i.render || i.texture.is_none() || i.generation != generation {
@@ -237,6 +268,12 @@ impl TerminalView {
                     (Some(s), true) => s,
                     _ => &empty,
                 };
+                let composed = (!i.preedit.is_empty()).then(|| {
+                    let mut screen = screen.clone();
+                    i.preedit.show_in(&mut screen);
+                    screen
+                });
+                let screen = composed.as_ref().unwrap_or(screen);
                 let view = View {
                     screen,
                     target_size: (
@@ -254,8 +291,8 @@ impl TerminalView {
             }
             if let Some(t) = &i.texture {
                 let rect = graphene::Rect::new(
-                    0.0,
-                    0.0,
+                    dx as f32,
+                    dy as f32,
                     (f64::from(t.width()) / scale) as f32,
                     (f64::from(t.height()) / scale) as f32,
                 );
@@ -269,25 +306,124 @@ impl TerminalView {
         });
     }
 
+    /// How far the widget's corner is from the nearest of the screen's
+    /// pixels: with a fractional scale factor it can lie between two, and
+    /// the text would blur.
+    fn to_pixels(&self) -> (f64, f64) {
+        let Some(native) = self.native() else {
+            return (0.0, 0.0);
+        };
+        let origin = graphene::Point::zero();
+        let Some(at) = self.compute_point(&native, &origin) else {
+            return (0.0, 0.0);
+        };
+        // The window's shadow is around it on its surface.
+        let shadow = native.surface_transform();
+        let scale = self.with(|i| i.canvas.scale());
+        let off = |at: f32, shadow: f64| {
+            let px = (f64::from(at) + shadow) * scale;
+            (px.round() - px) / scale
+        };
+        (off(at.x(), shadow.0), off(at.y(), shadow.1))
+    }
+
     /// Something was typed: the view goes back to the screen and the cursor
     /// shows.
     fn typed(&self) {
-        let redraw = self.with(|i| {
+        let (back, redraw) = self.with(|i| {
             let fetch = i.scroll != 0;
             i.scroll = 0;
             i.fetch |= fetch;
             let render = !i.blink_on;
             i.blink_on = true;
             i.render |= render;
-            fetch || render
+            (fetch, fetch || render)
         });
         if redraw {
+            self.queue_draw();
+        }
+        if back {
+            // The program may print nothing for it.
+            self.read_soon();
+        }
+    }
+
+    /// Tells the input method where the cursor is, for its list of
+    /// candidates to show next to it.
+    fn place_im(&self) {
+        let moved = self.with(|i| {
+            let screen = i.screen.as_ref().filter(|_| i.has_screen)?;
+            let cursor = if i.preedit.is_empty() {
+                screen.cursor
+            } else {
+                let mut screen = screen.clone();
+                i.preedit.show_in(&mut screen);
+                screen.cursor
+            };
+            if usize::from(cursor.row) >= screen.rows.len() {
+                return None;
+            }
+            let (w, h) = i.canvas.cell();
+            let pad = padding(i.canvas.scale()) / i.canvas.scale();
+            let spot = gdk::Rectangle::new(
+                (pad + f64::from(cursor.col) * w) as i32,
+                (pad + f64::from(cursor.row) * h) as i32,
+                w.ceil() as i32,
+                h.ceil() as i32,
+            );
+            let moved = i.im_spot.replace(spot) != Some(spot);
+            moved.then(|| (i.im.clone(), spot))
+        });
+        if let Some((im, spot)) = moved {
+            im.set_cursor_location(&spot);
+        }
+    }
+
+    /// The input method is composing other text, or no longer any.
+    fn preedit_changed(&self) {
+        let im = self.with(|i| i.im.clone());
+        let preedit = compose::preedit(&im);
+        let composing = !preedit.is_empty();
+        if self.with(|i| std::mem::replace(&mut i.preedit, preedit.clone()) == preedit) {
+            return;
+        }
+        self.with(|i| i.render = true);
+        if composing {
+            self.typed();
+        }
+        self.queue_draw();
+    }
+
+    /// Ends what is being composed: the person went elsewhere. The input
+    /// method may commit it.
+    fn reset_im(&self) {
+        let (im, composing) = self.with(|i| (i.im.clone(), !i.preedit.is_empty()));
+        if composing {
+            im.reset();
+            self.with(|i| {
+                i.preedit = Preedit::default();
+                i.render = true;
+            });
             self.queue_draw();
         }
     }
 
     fn connect_input(&self, im: &gtk::IMMulticontext) {
-        im.set_client_widget(Some(self));
+        // On-screen keyboards show the keys a terminal needs, and nothing
+        // corrects what is typed.
+        im.set_input_purpose(gtk::InputPurpose::Terminal);
+        let view = self.downgrade();
+        im.connect_preedit_changed(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.preedit_changed();
+            }
+        });
+        let view = self.downgrade();
+        im.connect_preedit_end(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.preedit_changed();
+            }
+        });
         // A commit during a key press belongs to that key; any other (an
         // input method that answers later, an on-screen keyboard) is text
         // on its own.
@@ -302,12 +438,7 @@ impl TerminalView {
                     .push_str(text);
                 return;
             }
-            view.with(|i| {
-                if let Some(b) = &i.block {
-                    i.canvas.client.key(b.clone(), KeyEvent::text(text));
-                }
-            });
-            view.typed();
+            view.commit(text);
         });
 
         let keys = gtk::EventControllerKey::new();
@@ -406,11 +537,6 @@ impl TerminalView {
             return glib::Propagation::Proceed;
         };
         let mods = keys::mods(state, num_lock(&event));
-        // A release goes where its press went: not to the program if the
-        // app took the press, or it came before the pane had focus.
-        if !pressed && !self.with(|i| i.pressed.remove(&keycode)) {
-            return glib::Propagation::Stop;
-        }
         // Ctrl+Shift belongs to the app: its shortcuts are the window's
         // actions, which got the key before this did.
         if pressed
@@ -432,16 +558,36 @@ impl TerminalView {
             return glib::Propagation::Stop;
         }
 
-        let im = self.with(|i| i.im.clone());
+        // The input method hears of every key, releases too: some switch
+        // modes on a modifier tapped alone.
+        let (im, composing) = self.with(|i| (i.im.clone(), !i.preedit.is_empty()));
         let imp = self.imp();
         imp.in_filter.set(true);
         imp.committed.take();
         let handled = im.filter_keypress(&event);
         imp.in_filter.set(false);
-        let committed = imp.committed.take();
+        let typed = keys::text(keyval);
+        let send = match (handled, imp.committed.take()) {
+            // The input method has the key: it composes with it, or gives
+            // it back as another event once it knows it has no use for it.
+            (true, None) => return glib::Propagation::Stop,
+            // The key's own text, as most are without an input method.
+            (true, Some(text)) if text == typed && !composing => true,
+            // Text that was composed is nobody's key.
+            (handled, Some(text)) => {
+                self.commit(&text);
+                !handled
+            }
+            (false, None) => true,
+        };
+        // A release goes where its press went: not to the program if the
+        // app or the input method took the press, or it came before the
+        // pane had focus.
+        if !send || (!pressed && !self.with(|i| i.pressed.remove(&keycode))) {
+            return glib::Propagation::Stop;
+        }
 
-        let mut key = keys::physical_key(keycode);
-        key = keys::keypad_navigation(key, keyval);
+        let key = keys::key(keycode, keyval);
         let action = self.with(|i| {
             if !pressed {
                 KeyAction::Release
@@ -456,32 +602,42 @@ impl TerminalView {
             .translate_key(keycode, gdk::ModifierType::empty(), event.layout() as i32)
             .and_then(|(k, ..)| k.to_unicode())
             .filter(|c| !c.is_control());
-        let mut ev = KeyEvent {
+        self.send_key(KeyEvent {
             action,
             key,
             mods,
             consumed: keys::mods(event.consumed_modifiers(), false),
-            text: keys::text(keyval),
+            text: typed,
             unshifted,
             composing: false,
-        };
-        if handled {
-            match committed {
-                Some(text) => ev.text = text,
-                // Part of a composition: the input method commits the text
-                // when it's done.
-                None => ev.composing = true,
-            }
-        }
-        self.with(|i| {
-            if let Some(b) = &i.block {
-                i.canvas.client.key(b.clone(), ev);
-            }
         });
         if pressed && !key.is_modifier() {
             self.typed();
         }
         glib::Propagation::Stop
+    }
+
+    /// Types text that no key did.
+    fn commit(&self, text: &str) {
+        self.send_key(KeyEvent::text(text));
+        self.with(|i| {
+            // IBus 1.5.29 (Ubuntu 24.04's) doesn't say that what it
+            // committed is no longer being composed.
+            if i.preedit.text == text {
+                i.preedit = Preedit::default();
+                i.render = true;
+            }
+        });
+        self.typed();
+        self.queue_draw();
+    }
+
+    fn send_key(&self, event: KeyEvent) {
+        self.with(|i| {
+            if let Some(b) = &i.block {
+                i.canvas.client.key(b.clone(), event);
+            }
+        });
     }
 
     fn focus_changed(&self, focused: bool) {
@@ -496,6 +652,9 @@ impl TerminalView {
         self.with(|i| {
             if !focused {
                 i.pressed.clear();
+                // An input method that didn't end what it was composing
+                // doesn't go on with it either.
+                i.preedit = Preedit::default();
             }
             if let Some(b) = &i.block {
                 i.canvas.client.focus(b.clone(), focused);
@@ -570,6 +729,7 @@ impl TerminalView {
         let Some(button) = mouse_button(gesture.current_button()) else {
             return;
         };
+        self.reset_im();
         let state = gesture.current_event_state();
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         // Shift keeps a click from a program that takes the mouse.
@@ -751,6 +911,7 @@ impl TerminalView {
             i.fetch = true;
         });
         self.queue_draw();
+        self.read_soon();
     }
 }
 
@@ -834,6 +995,10 @@ pub struct Inner {
     /// Where the pointer is over the widget, in logical pixels.
     pointer: (f64, f64),
     im: gtk::IMMulticontext,
+    /// What the input method is composing.
+    preedit: Preedit,
+    /// Where it was last told the cursor is, in the widget.
+    im_spot: Option<gdk::Rectangle>,
 }
 
 mod imp {
@@ -849,6 +1014,7 @@ mod imp {
         pub in_filter: Cell<bool>,
         /// What the input method committed while it was.
         pub committed: RefCell<Option<String>>,
+        pub reader: Reader,
         /// How dim the screen is, on its way to `dim_to`.
         pub dim: Cell<f64>,
         pub dim_to: Cell<f64>,
@@ -860,6 +1026,7 @@ mod imp {
         const NAME: &'static str = "BaudTerminalView";
         type Type = super::TerminalView;
         type ParentType = gtk::Widget;
+        type Interfaces = (gtk::AccessibleText,);
 
         fn class_init(klass: &mut Self::Class) {
             klass.set_css_name("baud-terminal");
@@ -877,6 +1044,7 @@ mod imp {
             obj.set_vexpand(true);
             obj.set_overflow(gtk::Overflow::Hidden);
             obj.set_cursor_from_name(Some("text"));
+            obj.update_property(&[gtk::accessible::Property::MultiLine(true)]);
         }
 
         fn dispose(&self) {
@@ -886,6 +1054,7 @@ mod imp {
             {
                 source.remove();
             }
+            self.reader.stop();
             if let Some(inner) = self.inner.borrow_mut().as_mut()
                 && let Some(b) = inner.block.take()
             {
@@ -905,7 +1074,62 @@ mod imp {
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            self.obj().draw(snapshot);
+            let obj = self.obj();
+            obj.draw(snapshot);
+            obj.place_im();
+        }
+
+        fn realize(&self) {
+            self.parent_realize();
+            let obj = self.obj();
+            obj.with(|i| i.im.clone()).set_client_widget(Some(&*obj));
+        }
+
+        fn unrealize(&self) {
+            let im = self.obj().with(|i| i.im.clone());
+            im.set_client_widget(gtk::Widget::NONE);
+            self.parent_unrealize();
+        }
+
+        fn map(&self) {
+            self.parent_map();
+            self.obj().read_soon();
+        }
+    }
+
+    impl AccessibleTextImpl for TerminalView {
+        fn contents(&self, start: u32, end: u32) -> Option<glib::Bytes> {
+            Some(self.reader.contents(start, end))
+        }
+
+        fn contents_at(
+            &self,
+            offset: u32,
+            granularity: gtk::AccessibleTextGranularity,
+        ) -> Option<(u32, u32, glib::Bytes)> {
+            Some(self.reader.contents_at(offset, granularity))
+        }
+
+        fn caret_position(&self) -> u32 {
+            self.reader.caret()
+        }
+
+        fn selection(&self) -> Vec<gtk::AccessibleTextRange> {
+            self.reader.selection()
+        }
+
+        fn attributes(
+            &self,
+            offset: u32,
+        ) -> Vec<(gtk::AccessibleTextRange, glib::GString, glib::GString)> {
+            let canvas = self.obj().with(|i| Rc::clone(&i.canvas));
+            canvas.with_theme(|theme| self.reader.attributes(offset, theme))
+        }
+
+        fn default_attributes(&self) -> Vec<(glib::GString, glib::GString)> {
+            let canvas = self.obj().with(|i| Rc::clone(&i.canvas));
+            let family = canvas.family();
+            canvas.with_theme(|theme| reader::default_attributes(&family, theme))
         }
     }
 }

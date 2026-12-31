@@ -46,6 +46,13 @@ pub fn window(window: &Window) -> String {
     )
 }
 
+/// What a pane is called to those who can't see where it is: its
+/// program's title, else its label.
+pub fn pane(block: &Block) -> String {
+    let names = [block.title.as_deref(), block.label.as_deref(), None];
+    first(names, "Terminal")
+}
+
 /// A session's name in lists and notifications: its label, else its number
 /// in the server's order, `at` counting from 0.
 pub fn session(session: &Session, at: usize) -> String {

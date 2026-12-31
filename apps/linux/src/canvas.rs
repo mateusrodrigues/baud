@@ -155,6 +155,19 @@ impl Canvas {
         self.drawing.borrow().generation
     }
 
+    pub fn with_theme<R>(&self, f: impl FnOnce(&Theme) -> R) -> R {
+        f(self.drawing.borrow().renderer.theme())
+    }
+
+    /// The font family the text is in, as it was asked for.
+    pub fn family(&self) -> String {
+        let d = self.drawing.borrow();
+        d.font
+            .families
+            .first()
+            .map_or_else(|| "Monospace".to_owned(), Clone::clone)
+    }
+
     /// A cell in device pixels.
     pub fn cell_px(&self) -> (u32, u32) {
         let m = self.drawing.borrow().renderer.metrics();
