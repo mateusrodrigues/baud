@@ -48,7 +48,7 @@ use crate::search::{self, Target};
 use crate::settings::{self, Settings, Store};
 use crate::sidebar::{self, Group, Place, Sidebar, SidebarEvent};
 use crate::terminal::TerminalView;
-use crate::{desktop, dialogs, layout, names, notify, prefs};
+use crate::{compose, desktop, dialogs, layout, names, notify, prefs};
 
 /// The sidebar's width, in logical pixels.
 const SIDEBAR: (f64, f64) = (180.0, 264.0);
@@ -867,6 +867,7 @@ impl AppWindow {
             .application(&app.app)
             .title("Baud")
             .build();
+        compose::prepare(&window);
         match Self::build(app, &window, options) {
             Ok(win) => {
                 let first = app.windows().is_empty();

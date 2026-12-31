@@ -3,13 +3,88 @@
 //! The key is the physical one, from the scan code, so programs that read
 //! keys rather than text (the kitty keyboard protocol) see the same key on
 //! every layout. The text is what the layout makes of it, from the keyval.
+//! So is what the key does, for one that types nothing: Caps Lock turned
+//! into Escape is Escape.
 
 use baud_client_core::vt::{Key, Mods};
 use gtk::gdk;
 
+/// The key a program is told of: the physical one, unless the person or a
+/// virtual keyboard put something else there that its position says nothing
+/// about.
+pub fn key(keycode: u32, keyval: gdk::Key) -> Key {
+    let physical = physical_key(keycode);
+    if let Some(named) = named_key(keyval) {
+        return named;
+    }
+    let types_here = physical.us_char().is_some()
+        || matches!(physical, Key::IntlBackslash | Key::IntlRo | Key::IntlYen);
+    match keyval.to_unicode().filter(|c| !c.is_control()) {
+        // Virtual keyboards (on-screen ones, remote desktops) number their
+        // keys as they like: a letter may be where F5 is.
+        Some(c) if !types_here => Key::ALL
+            .iter()
+            .copied()
+            .filter(|k| !format!("{k:?}").starts_with("Numpad"))
+            .find(|k| k.us_char() == Some(c.to_ascii_lowercase()))
+            .unwrap_or(Key::Unidentified),
+        _ => keypad_navigation(physical, keyval),
+    }
+}
+
+/// The key a keyval that types nothing names: what the layout has the key
+/// do, wherever it is.
+fn named_key(keyval: gdk::Key) -> Option<Key> {
+    Some(match keyval {
+        gdk::Key::Escape => Key::Escape,
+        gdk::Key::Return => Key::Enter,
+        gdk::Key::KP_Enter => Key::NumpadEnter,
+        gdk::Key::BackSpace => Key::Backspace,
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Key::Tab,
+        gdk::Key::Insert => Key::Insert,
+        gdk::Key::Delete => Key::Delete,
+        gdk::Key::Home => Key::Home,
+        gdk::Key::End => Key::End,
+        gdk::Key::Page_Up => Key::PageUp,
+        gdk::Key::Page_Down => Key::PageDown,
+        gdk::Key::Up => Key::ArrowUp,
+        gdk::Key::Down => Key::ArrowDown,
+        gdk::Key::Left => Key::ArrowLeft,
+        gdk::Key::Right => Key::ArrowRight,
+        gdk::Key::Menu => Key::ContextMenu,
+        gdk::Key::Caps_Lock => Key::CapsLock,
+        gdk::Key::Num_Lock => Key::NumLock,
+        gdk::Key::Scroll_Lock => Key::ScrollLock,
+        gdk::Key::Pause => Key::Pause,
+        gdk::Key::Print => Key::PrintScreen,
+        // Not Meta: on many layouts it is what Shift makes of Alt.
+        gdk::Key::Shift_L => Key::ShiftLeft,
+        gdk::Key::Shift_R => Key::ShiftRight,
+        gdk::Key::Control_L => Key::ControlLeft,
+        gdk::Key::Control_R => Key::ControlRight,
+        gdk::Key::Alt_L => Key::AltLeft,
+        gdk::Key::Alt_R => Key::AltRight,
+        gdk::Key::Super_L => Key::MetaLeft,
+        gdk::Key::Super_R => Key::MetaRight,
+        gdk::Key::F1 => Key::F1,
+        gdk::Key::F2 => Key::F2,
+        gdk::Key::F3 => Key::F3,
+        gdk::Key::F4 => Key::F4,
+        gdk::Key::F5 => Key::F5,
+        gdk::Key::F6 => Key::F6,
+        gdk::Key::F7 => Key::F7,
+        gdk::Key::F8 => Key::F8,
+        gdk::Key::F9 => Key::F9,
+        gdk::Key::F10 => Key::F10,
+        gdk::Key::F11 => Key::F11,
+        gdk::Key::F12 => Key::F12,
+        _ => return None,
+    })
+}
+
 /// The physical key behind an evdev scan code. GDK's hardware keycode is
 /// the evdev code plus 8, on Wayland and X11 alike.
-pub fn physical_key(keycode: u32) -> Key {
+fn physical_key(keycode: u32) -> Key {
     let Some(evdev) = keycode.checked_sub(8) else {
         return Key::Unidentified;
     };
@@ -153,7 +228,7 @@ pub fn physical_key(keycode: u32) -> Key {
 
 /// A keypad key with Num Lock off is its navigation key: the keyval says
 /// which the layout made of it.
-pub fn keypad_navigation(key: Key, keyval: gdk::Key) -> Key {
+fn keypad_navigation(key: Key, keyval: gdk::Key) -> Key {
     let nav = match keyval {
         gdk::Key::KP_Home => Key::NumpadHome,
         gdk::Key::KP_Up => Key::NumpadUp,
@@ -244,6 +319,34 @@ mod tests {
             .filter(|k| k.us_char().is_some_and(|c| c.is_ascii_lowercase()))
             .count();
         assert_eq!(letters, 26);
+    }
+
+    #[test]
+    fn remapped_keys_are_what_they_were_made() {
+        // Caps Lock as Escape or as Ctrl.
+        assert_eq!(key(66, gdk::Key::Caps_Lock), Key::CapsLock);
+        assert_eq!(key(66, gdk::Key::Escape), Key::Escape);
+        assert_eq!(key(66, gdk::Key::Control_L), Key::ControlLeft);
+        // Shift+Alt on many layouts.
+        assert_eq!(key(64, gdk::Key::Meta_L), Key::AltLeft);
+        // A layout's letters stay where they are.
+        assert_eq!(key(24, gdk::Key::a), Key::Q);
+        assert_eq!(key(38, gdk::Key::Cyrillic_ef), Key::A);
+        assert_eq!(key(94, gdk::Key::less), Key::IntlBackslash);
+        assert_eq!(key(34, gdk::Key::dead_acute), Key::BracketLeft);
+        assert_eq!(key(79, gdk::Key::KP_Home), Key::NumpadHome);
+        assert_eq!(key(79, gdk::Key::KP_7), Key::Numpad7);
+    }
+
+    #[test]
+    fn virtual_keyboards_put_keys_anywhere() {
+        // Return where 1 is, a letter where F5 is.
+        assert_eq!(key(10, gdk::Key::Return), Key::Enter);
+        assert_eq!(key(71, gdk::Key::c), Key::C);
+        assert_eq!(key(71, gdk::Key::C), Key::C);
+        assert_eq!(key(9, gdk::Key::_1), Key::Digit1);
+        assert_eq!(key(71, gdk::Key::eacute), Key::Unidentified);
+        assert_eq!(key(9999, gdk::Key::space), Key::Space);
     }
 
     #[test]

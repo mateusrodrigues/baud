@@ -16,6 +16,9 @@
 //! - [`servers`]: this device's key, and the servers it has paired with.
 //! - [`pairing`]: pairing with a server, from its link or its words.
 //! - [`pane`]: one pane's stream: snapshots, offsets, acks, input frames.
+//! - [`preedit`]: the text an input method is composing, shown in a pane.
+//! - [`reading`]: a pane's screen as text for screen readers, and what
+//!   changed in it.
 //! - [`session`]: the sessions, windows and blocks.
 //! - [`status`]: program status (OSC 7501) as clients show it, with the
 //!   roll-ups behind badges and the policy for blocked notifications.
@@ -31,6 +34,8 @@ pub mod link;
 #[cfg(unix)]
 pub mod pairing;
 pub mod pane;
+pub mod preedit;
+pub mod reading;
 #[cfg(unix)]
 pub mod servers;
 pub mod session;

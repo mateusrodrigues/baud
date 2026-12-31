@@ -31,7 +31,10 @@ of the one the window shows.
   common ones.
 - Sends typing to it: keys by scan code (so the kitty keyboard protocol
   sees the physical key on every layout) with the layout's text, through
-  the input method (IBus, Fcitx, dead keys).
+  the input method (IBus, Fcitx, dead keys), whose text shows at the
+  cursor while it is being composed (below).
+- Lets screen readers read the screen, the cursor's line and new output
+  (below).
 - Selects text with the pointer: a drag by character, a double click by
   word, a triple click by line, with Ctrl a rectangle, and Shift+click
   selects from the last click or moves the end of the selection. Dragging
@@ -56,8 +59,7 @@ of the one the window shows.
   blocked (below).
 
 Not yet: servers reached through ssh, scaling a window sized for another
-client, the preedit shown in the pane, the screen read to assistive
-technology, and Flatpak packaging.
+client, and Flatpak packaging.
 
 ## Running it
 
@@ -175,6 +177,46 @@ memory texture, which GTK composites with the window. Only frames with
 something new are drawn. The panes of a window share one renderer, with its
 fonts and glyph atlas (`canvas`). Handing GTK the GPU texture itself as a dmabuf
 (which GTK 4.14 takes) would save the copy.
+
+With a fractional scale factor (Wayland) the pane is drawn at the screen's
+own pixels and placed on whole ones, so text stays sharp. GTK picks Wayland
+or X11 by itself; `GDK_BACKEND=x11` or `=wayland` forces one.
+
+## Input methods
+
+Keys go to GTK's input method first, releases included, and only what it
+leaves reaches the program: IBus answers a key late and then sends it
+again, so a key counts as pressed only once it really goes to the program.
+What is being composed (`compose`) is laid over the screen at the cursor by
+the client core (`preedit`), with the input method's underlines and
+colours; the program sees nothing until it is committed. Candidate windows
+open at the cursor. A click, or the pane changing, commits or drops what was
+being composed, as the input method decides.
+
+A key's scan code names it, except where the desktop's layout made another
+key of it (Caps Lock as Escape) or where the keyboard is virtual and its scan
+codes mean nothing (on-screen keyboards): there the key symbol does.
+
+IBus 1.5.29 (Ubuntu 24.04) loses the message that hides composed text in
+GTK 4 apps. The app hides it itself once it is committed, but text dropped
+with Escape can stay on screen until the next key; later versions of IBus
+don't have the bug.
+
+## Screen readers
+
+A pane is a terminal to AT-SPI, named after its program's title, and gives
+it the text on the screen with the cursor, the selection and the styles
+(`reader`, through GTK's `GtkAccessibleText`). The model is the client
+core's (`reading`): wrapped rows read as one line, and each change of the
+screen becomes the smallest edits, so a screen reader hears the new output
+of a screen that scrolled and not the screen again. What is being typed is
+told at once, and output at most every 150 ms. Text above the screen is read
+by scrolling to it.
+
+GTK 4.14 has no way to say where on screen a character is, so a magnifier
+can't follow the cursor; GTK 4.16 has. On GNOME 46 with Wayland, Orca isn't
+told of key presses in GTK 4 apps, so it speaks what is typed and printed
+but not the character that Backspace or an arrow key reaches; on X11 it does.
 
 ## The connection
 
