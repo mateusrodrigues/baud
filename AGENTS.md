@@ -328,7 +328,9 @@ on `crates/vt/**`, `crates/server/**`, `crates/client-core/**`,
 xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
 10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server`, `cargo xtask
 ci core` and `cargo xtask ci render`, each on its own target's paths) and `vt-ghostty-macos` (the same
-six ghostty commands, on the same paths). On FreeBSD: `freebsd` runs
+six ghostty commands, on the same paths). On Windows: `windows` (the same
+three targets as `macos`; the daemon, the CLI and their tests are Unix only
+and build to nothing there). On FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
@@ -344,11 +346,11 @@ a `server-v*` tag: `dist.yml` again, then keyless Sigstore signatures
 `packaging/linux/README.md`).
 
 A target's paths are its crates, the workspace crates they depend on, and the
-shared files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`,
-`crates/xtask/`, the workflow). When a crate gains a path dependency on
-another workspace crate, update the patterns in the `changes` job. A push to
-`main` runs everything. Run the matching `cargo xtask ci <target>` before
-pushing.
+shared files (`.gitattributes`, `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `.cargo/`, `crates/xtask/`, the workflow). When a crate
+gains a path dependency on another workspace crate, update the patterns in the
+`changes` job. A push to `main` runs everything. Run the matching
+`cargo xtask ci <target>` before pushing.
 
 The `ci-ok` job is the one to make a required check in branch protection: it
 always runs, fails if any other job failed or was cancelled, and passes when
