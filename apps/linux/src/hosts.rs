@@ -11,22 +11,22 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
-use baud_client_core::client::Client;
 use baud_client_core::connection::ConnectionState;
 use baud_client_core::engine::{CallError, EngineConfig, Event};
-use baud_client_core::link::local::LocalDialer;
 use baud_client_core::servers::{SavedServer, Servers};
 use baud_client_core::session::Session;
 use baud_client_core::status::sanitize;
+use baud_proto::ErrorCode;
 use baud_proto::methods::NoParams;
 use baud_proto::methods::client::PairingEndedParams;
 use baud_proto::methods::devices::{
     DeviceInfo, DevicesCancelPairing, DevicesList, DevicesPair, DevicesPairParams,
     DevicesPairResult, DevicesRevoke, DevicesRevokeParams,
 };
-use baud_proto::{ErrorCode, local};
 use gtk::{gio, glib};
 
+use crate::client::Client;
+use crate::host::{Dialer, ServerId};
 use crate::pair::{AddHost, Offer};
 use crate::prefs;
 
@@ -71,7 +71,7 @@ pub struct Hosts {
     page: adw::PreferencesPage,
     client: Client,
     tx: async_channel::Sender<Msg>,
-    server: String,
+    server: ServerId,
     hosts: Rows,
     key: adw::ActionRow,
     copy: gtk::Button,
@@ -93,7 +93,7 @@ pub struct Hosts {
 }
 
 impl Hosts {
-    pub fn start(dialog: &adw::PreferencesDialog, server: &str, dialer: LocalDialer) -> Rc<Self> {
+    pub fn start(dialog: &adw::PreferencesDialog, server: &ServerId, dialer: Dialer) -> Rc<Self> {
         let page = prefs::page("Hosts & Devices", "network-server-symbolic");
         let hosts = prefs::group("Hosts");
         let add = button("Add Host…");
@@ -139,7 +139,7 @@ impl Hosts {
             page,
             client,
             tx,
-            server: server.to_owned(),
+            server: server.clone(),
             hosts: Rows::new(hosts),
             key,
             copy: copy.clone(),
@@ -265,7 +265,7 @@ impl Hosts {
         });
     }
 
-    fn loaded(&self, own: Own) {
+    fn loaded(self: &Rc<Self>, own: Own) {
         match own.key {
             Ok((fingerprint, kind, whole)) => {
                 self.key.set_subtitle(&format!("{fingerprint} · {kind}"));
@@ -278,23 +278,33 @@ impl Hosts {
         self.show_hosts();
     }
 
-    fn show_hosts(&self) {
+    fn show_hosts(self: &Rc<Self>) {
         let mut rows = Vec::new();
         match self.servers.borrow().as_ref() {
             Ok(servers) => {
                 for s in servers {
                     let address = s.addresses.first().map(ToString::to_string);
                     let row = host_row(&s.name, &address.unwrap_or_default(), "Paired Key");
+                    let remove = button("Remove");
+                    remove.add_css_class("revoke");
+                    let (weak, name) = (Rc::downgrade(self), s.name.clone());
+                    remove.connect_clicked(move |_| {
+                        if let Some(this) = weak.upgrade() {
+                            this.ask_to_remove(&name);
+                        }
+                    });
+                    row.add_suffix(&remove);
                     rows.push(row.upcast());
                 }
             }
             Err(e) => rows.push(note("Can't Read the Paired Hosts", e)),
         }
         let state = connection_text(&self.connection.borrow());
-        let about = if self.server == local::DEFAULT_SERVER {
-            format!("Local socket · {state}")
-        } else {
-            format!("Local socket · server {} · {state}", self.server)
+        let about = match &self.server {
+            ServerId::Local(name) if self.server != ServerId::default() => {
+                format!("Local socket · server {name} · {state}")
+            }
+            _ => format!("Local socket · {state}"),
         };
         let row = host_row("This Computer", &about, "Local");
         if self.connected() {
@@ -315,6 +325,37 @@ impl Hosts {
             }
         });
         dialog.push_subpage(&page);
+    }
+
+    fn ask_to_remove(self: &Rc<Self>, name: &str) {
+        let ask = adw::AlertDialog::new(
+            Some("Remove Host?"),
+            Some(&format!(
+                "This computer forgets “{name}”, and can't connect to it until it is paired \
+                 with it again. “{name}” still allows this computer until this device is revoked \
+                 there."
+            )),
+        );
+        ask.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
+        ask.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        ask.set_default_response(Some("cancel"));
+        ask.set_close_response("cancel");
+        let (weak, name) = (Rc::downgrade(self), name.to_owned());
+        ask.connect_response(Some("remove"), move |_, _| {
+            let (weak, name) = (weak.clone(), name.clone());
+            glib::spawn_future_local(async move {
+                let removed = gio::spawn_blocking(move || {
+                    Servers::of_this_user().and_then(|s| s.remove(&name))
+                })
+                .await;
+                let Some(this) = weak.upgrade() else { return };
+                if let Ok(Err(e)) = removed {
+                    this.toast(&format!("Can't remove it: {e}"));
+                }
+                this.load();
+            });
+        });
+        ask.present(self.dialog.upgrade().as_ref());
     }
 
     // ---- The devices of the server here ----

@@ -91,12 +91,12 @@ impl TerminalView {
         self.reset_im();
         self.with(|i| {
             if let Some(old) = i.block.take() {
-                i.canvas.client.unwatch(old);
+                i.canvas.client().unwatch(old);
             }
             if let Some(new) = &block {
-                i.canvas.client.watch(new.clone());
+                i.canvas.client().watch(new.clone());
                 if focused {
-                    i.canvas.client.focus(new.clone(), true);
+                    i.canvas.client().focus(new.clone(), true);
                 }
             }
             i.block = block;
@@ -152,7 +152,7 @@ impl TerminalView {
     fn selected_text(&self) -> Option<String> {
         self.with(|i| {
             let block = i.block.clone()?;
-            i.canvas.client.with(move |e| e.selection_text(&block))
+            i.canvas.client().with(move |e| e.selection_text(&block))
         })
         // GLib would cut the text at a NUL; a terminal's cells have none.
         .filter(|t| !t.contains('\0'))
@@ -173,7 +173,7 @@ impl TerminalView {
             if let Some(view) = view.upgrade() {
                 view.with(|i| {
                     if let Some(b) = &i.block {
-                        i.canvas.client.paste(b.clone(), text.to_string());
+                        i.canvas.client().paste(b.clone(), text.to_string());
                     }
                 });
                 view.typed();
@@ -228,7 +228,7 @@ impl TerminalView {
             };
             let mut screen = i.screen.take().unwrap_or_default();
             let (mut scroll, before) = (i.scroll, i.history);
-            let (screen, modes, history) = i.canvas.client.with(move |e| {
+            let (screen, modes, history) = i.canvas.client().with(move |e| {
                 let history = e
                     .pane(&block)
                     .and_then(|p| p.terminal)
@@ -396,7 +396,7 @@ impl TerminalView {
 
     /// Ends what is being composed: the person went elsewhere. The input
     /// method may commit it.
-    fn reset_im(&self) {
+    pub fn reset_im(&self) {
         let (im, composing) = self.with(|i| (i.im.clone(), !i.preedit.is_empty()));
         if composing {
             im.reset();
@@ -635,7 +635,7 @@ impl TerminalView {
     fn send_key(&self, event: KeyEvent) {
         self.with(|i| {
             if let Some(b) = &i.block {
-                i.canvas.client.key(b.clone(), event);
+                i.canvas.client().key(b.clone(), event);
             }
         });
     }
@@ -657,7 +657,7 @@ impl TerminalView {
                 i.preedit = Preedit::default();
             }
             if let Some(b) = &i.block {
-                i.canvas.client.focus(b.clone(), focused);
+                i.canvas.client().focus(b.clone(), focused);
             }
             i.blink_on = true;
             i.render = true;
@@ -753,9 +753,11 @@ impl TerminalView {
                     // In a program that takes the mouse, Shift is how to
                     // select at all.
                     if shift && clicks == 1 && !i.modes.mouse {
-                        i.canvas.client.extend_or_select(block, at, block_of_cells);
+                        i.canvas
+                            .client()
+                            .extend_or_select(block, at, block_of_cells);
                     } else {
-                        i.canvas.client.select(block, at, by, block_of_cells);
+                        i.canvas.client().select(block, at, by, block_of_cells);
                     }
                 });
             }
@@ -812,7 +814,7 @@ impl TerminalView {
         y: f64,
     ) {
         if let Some((block, ev)) = self.mouse_event(action, button, state, x, y) {
-            self.with(|i| i.canvas.client.mouse(block, ev));
+            self.with(|i| i.canvas.client().mouse(block, ev));
         }
     }
 
@@ -839,7 +841,7 @@ impl TerminalView {
         let to = self.view_point(x, y);
         self.with(|i| {
             if let Some(b) = &i.block {
-                i.canvas.client.extend_selection(b.clone(), to);
+                i.canvas.client().extend_selection(b.clone(), to);
             }
         });
         let imp = self.imp();
@@ -895,7 +897,7 @@ impl TerminalView {
                 if let Some((block, ev)) =
                     self.mouse_event(MouseAction::Press, Some(button), state, x, y)
                 {
-                    self.with(|i| i.canvas.client.mouse(block, ev));
+                    self.with(|i| i.canvas.client().mouse(block, ev));
                 }
             }
             return;
@@ -1058,7 +1060,7 @@ mod imp {
             if let Some(inner) = self.inner.borrow_mut().as_mut()
                 && let Some(b) = inner.block.take()
             {
-                inner.canvas.client.unwatch(b);
+                inner.canvas.client().unwatch(b);
             }
             // A menu may still be up.
             while let Some(child) = self.obj().first_child() {

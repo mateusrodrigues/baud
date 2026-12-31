@@ -106,6 +106,29 @@ impl PaneGrid {
         self.queue_draw();
     }
 
+    /// Ends what is being composed in its panes, as
+    /// [`TerminalView::reset_im`] does.
+    pub fn reset_im(&self) {
+        let views: Vec<_> = {
+            let panes = self.imp().panes.borrow();
+            panes.iter().map(|p| p.view.clone()).collect()
+        };
+        for view in views {
+            view.reset_im();
+        }
+    }
+
+    /// Shows nothing any more: its window is another server's.
+    pub fn clear(&self) {
+        let imp = self.imp();
+        for pane in imp.panes.take() {
+            pane.view.set_block(None);
+            pane.holder.unparent();
+        }
+        self.update_handles(Vec::new());
+        imp.window.take();
+    }
+
     fn update_handles(&self, dividers: Vec<Divider>) {
         let mut handles = self.imp().handles.borrow_mut();
         // The same widgets as long as there are as many of them.

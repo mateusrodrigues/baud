@@ -10,7 +10,9 @@ of the one the window shows.
 - Connects to the Baud server on this computer (its local socket, as
   `baud` finds it) and opens a session: the one named on the command line,
   else the first there is, else a new one.
-- Lists the server's sessions in a sidebar, each with what it is doing, and
+- Connects to every server this computer has paired with (`baud pair`),
+  over the network and without ssh (below).
+- Lists the servers' sessions in a sidebar, each with what it is doing, and
   switches between them (below).
 - Finds sessions, tabs and actions in a search popover (below).
 - Shows each window of the session as a tab, titled with its label or its
@@ -56,8 +58,8 @@ of the one the window shows.
 - Shows on each tab what its programs report, and notifies when one is
   blocked (below).
 
-Not yet: other hosts in the sidebar, scaling a window sized for another
-client, windows on remote servers, and Flatpak packaging.
+Not yet: servers reached through ssh, scaling a window sized for another
+client, and Flatpak packaging.
 
 ## Running it
 
@@ -71,7 +73,8 @@ cargo run -p baud-server &
 cargo run -p baud-gtk                    # or: cargo run -p baud-gtk -- SESSION
 ```
 
-`--server NAME` picks another local server, as `baud --server` does.
+`--server NAME` picks another local server, as `baud --server` does, and
+`--host NAME` opens the window on a server this computer has paired with.
 Launched while it is running, the app opens the window in the process that
 is there: close its windows first to try a new build.
 Feature `ghostty` runs the panes' terminals on libghostty-vt, as the app
@@ -105,6 +108,30 @@ the row is "needs you", "error", the progress, or how many tabs it has.
 What it lists comes from a connection the app has to each server, attached
 to no session (`host`), which notifications use as well. A window's own
 connection is for the session it shows.
+
+## Paired servers
+
+`baud pair` on a server, then *Add Host* in the preferences or `baud pair
+join` here, pair this computer with it. From then on the app connects to it
+while it is open, directly over QUIC. The preferences and `baud hosts` list
+those servers and forget one.
+
+- Each server has a heading in the sidebar with its sessions under it: this
+  computer first, then the paired ones in the order they were paired. The +
+  next to a heading makes a session there; Ctrl+Shift+N makes one on the
+  server the window shows.
+- Clicking a session on another server moves the window there: what was
+  typed before is still sent, and the window connects to the new server.
+- The app follows the saved servers (`servers.json`), so one that is paired
+  with or forgotten while it runs appears or goes by itself, and pairing
+  again brings an offline one back. A window that shows a forgotten server
+  keeps it until it goes elsewhere.
+- A server that can't be reached says "reconnecting…" by its heading and is
+  tried again. One that doesn't trust this computer any more, or has
+  another host key, is "offline", and is not tried again by itself; the
+  heading's tooltip and the window say why.
+- A notification about a program on a paired server names the server, and
+  clicking it goes there.
 
 ## The session picker
 
@@ -226,7 +253,8 @@ choose here and whether they hid the sidebar:
   any monospace family at a size) and ligatures. The windows themselves
   always follow the desktop.
 - Hosts & Devices (`hosts`): the servers this computer has paired with
-  (`baud_client_core::servers`, shared with the CLI) and its key; the devices
+  (`baud_client_core::servers`, shared with the CLI), which *Remove* forgets,
+  and its key; the devices
   that may connect to the server here, which can be revoked. *Show QR Code*
   lets a new device in, as `baud pair` does, and *Add Host* makes this
   computer the new device, as `baud pair join` does (`pair`). Without the
@@ -234,8 +262,8 @@ choose here and whether they hid the sidebar:
 - Notifications (below).
 
 The page of hosts and devices has a connection of its own, for as long as the
-dialog is open; a pairing code stops working when its page closes. The app
-can't open a window on a paired server yet, and the page can't remove one.
+dialog is open; a pairing code stops working when its page closes. It is
+about the server on this computer, also when the window shows another one.
 
 ## Program status
 

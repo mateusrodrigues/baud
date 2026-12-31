@@ -139,6 +139,12 @@ impl Servers {
         Self { dir: dir.into() }
     }
 
+    /// The file the servers are in, for an app that follows its changes. It
+    /// may not be there yet.
+    pub fn file(&self) -> PathBuf {
+        self.dir.join(SERVERS)
+    }
+
     /// This device's key, made on first use.
     pub fn device_key(&self) -> Result<SigningKey, StoreError> {
         self.make_dir()?;
@@ -148,7 +154,7 @@ impl Servers {
 
     /// Every saved server, in the order they were first saved.
     pub fn list(&self) -> Result<Vec<SavedServer>, StoreError> {
-        let path = self.dir.join(SERVERS);
+        let path = self.file();
         match read(&path)? {
             Some(text) => parse(&text).map_err(|why| StoreError::Bad(path, why)),
             None => Ok(Vec::new()),

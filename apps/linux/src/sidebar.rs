@@ -11,16 +11,23 @@ use adw::prelude::*;
 use baud_client_core::SessionId;
 use baud_client_core::connection::ConnectionState;
 use baud_client_core::session::Session;
-use baud_client_core::status::{StatusState, Summary, state_label};
+use baud_client_core::status::{StatusState, Summary, sanitize, state_label};
 use gtk::{gdk, gio, glib, graphene, pango};
 
 use crate::badge::Badge;
+use crate::host::ServerId;
 use crate::{menus, names};
 
-/// A session of a server, by name.
+/// How high a host's name is, in logical pixels, with the button after it.
+const HEADING: i32 = 24;
+
+/// The longest reason for having no connection, in characters.
+const MAX_REASON: usize = 300;
+
+/// A session of a server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
-    pub server: String,
+    pub server: ServerId,
     pub session: SessionId,
 }
 
@@ -33,6 +40,8 @@ pub enum SidebarEvent {
     OpenWindow(Place),
     Rename(Place),
     Close(Place),
+    /// Make one on this server and show it.
+    New(ServerId),
     /// Back to the terminal.
     Leave,
 }
@@ -43,11 +52,13 @@ type MenuItem = (&'static str, &'static str, fn(Place) -> SidebarEvent);
 /// A host and its sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
-    pub server: String,
+    pub server: ServerId,
     /// What the person calls the host.
     pub name: String,
     /// Said after the name while it isn't connected.
     pub away: Option<&'static str>,
+    /// Why it isn't, if that is known.
+    pub why: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -66,7 +77,7 @@ pub struct Row {
 
 impl Group {
     pub fn new(
-        server: &str,
+        server: &ServerId,
         name: String,
         connection: &ConnectionState,
         sessions: &[Session],
@@ -78,13 +89,18 @@ impl Group {
             .map(|(i, s)| Row::new(s, i, status.get(i).and_then(Option::as_ref)))
             .collect();
         Self {
-            server: server.to_owned(),
+            server: server.clone(),
             name,
             away: match connection {
                 ConnectionState::Connected => None,
                 ConnectionState::Connecting => Some("connecting…"),
                 ConnectionState::Reconnecting { .. } => Some("reconnecting…"),
                 ConnectionState::Offline { .. } => Some("offline"),
+            },
+            why: match connection {
+                ConnectionState::Reconnecting { reason }
+                | ConnectionState::Offline { reason, .. } => Some(sanitize(reason, MAX_REASON)),
+                _ => None,
             },
             rows,
         }
@@ -153,8 +169,12 @@ pub struct Sidebar {
 struct GroupView {
     shown: RefCell<Group>,
     widget: gtk::Box,
+    heading: gtk::Box,
     name: gtk::Label,
     away: gtk::Label,
+    /// Makes a session there. With one host the button over the sidebar
+    /// does.
+    new: gtk::Button,
     list: gtk::ListBox,
     rows: Vec<RowView>,
 }
@@ -229,6 +249,7 @@ impl Sidebar {
     /// Shows these hosts, with `current` as the session on screen.
     pub fn update(self: &Rc<Self>, hosts: Vec<Group>, current: Option<Place>) {
         let moved = self.current.replace(current.clone()) != current;
+        let several = hosts.len() > 1;
         {
             let mut groups = self.groups.borrow_mut();
             groups.retain(|g| {
@@ -249,7 +270,7 @@ impl Sidebar {
                 let before = i.checked_sub(1).map(|b| groups[b].widget.clone());
                 self.hosts
                     .reorder_child_after(&group.widget, before.as_ref());
-                group.update(host);
+                group.update(host, several);
                 groups.insert(i, group);
             }
         }
@@ -277,12 +298,29 @@ impl Sidebar {
         let away = label(&["caption", "dim-label"]);
         let heading = gtk::Box::builder()
             .spacing(6)
-            .margin_top(12)
+            // As high with the button as without.
+            .height_request(HEADING)
+            .margin_top(8)
             .margin_start(16)
             .margin_end(12)
             .build();
+        let new = gtk::Button::builder()
+            .icon_name("list-add-symbolic")
+            .css_classes(["flat", "new-session"])
+            .focus_on_click(false)
+            .hexpand(true)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Center)
+            .build();
+        let (sidebar, server) = (Rc::downgrade(self), host.server.clone());
+        new.connect_clicked(move |_| {
+            if let Some(s) = sidebar.upgrade() {
+                (s.on_event)(SidebarEvent::New(server.clone()));
+            }
+        });
         heading.append(&name);
         heading.append(&away);
+        heading.append(&new);
         let list = gtk::ListBox::builder()
             .css_classes(["navigation-sidebar"])
             .build();
@@ -323,8 +361,10 @@ impl Sidebar {
                 ..host.clone()
             }),
             widget,
+            heading,
             name,
             away,
+            new,
             list,
             rows: Vec::new(),
         }
@@ -467,8 +507,15 @@ fn menu_at(
 }
 
 impl GroupView {
-    fn update(&mut self, host: Group) {
+    /// `several` hosts are listed.
+    fn update(&mut self, host: Group, several: bool) {
         self.name.set_text(&host.name);
+        self.heading.set_tooltip_text(host.why.as_deref());
+        self.new.set_visible(several && host.away.is_none());
+        let new = format!("New Session on {}", host.name);
+        self.new.set_tooltip_text(Some(&new));
+        self.new
+            .update_property(&[gtk::accessible::Property::Label(&new)]);
         self.away.set_text(host.away.unwrap_or_default());
         self.away.set_visible(host.away.is_some());
         let list = &self.list;

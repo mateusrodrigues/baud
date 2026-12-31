@@ -8,6 +8,8 @@ mod badge;
 #[cfg(target_os = "linux")]
 mod canvas;
 #[cfg(target_os = "linux")]
+mod client;
+#[cfg(target_os = "linux")]
 mod compose;
 #[cfg(target_os = "linux")]
 mod connection;

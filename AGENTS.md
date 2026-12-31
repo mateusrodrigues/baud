@@ -213,12 +213,14 @@ Outside the crates:
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
   `apps/linux` (`baud-gtk`) is the GTK4 and libadwaita app, a workspace
   member that builds to a stub off Linux: one process with windows that
-  each show a session of the local server, with a tab for each of the
-  session's windows (`app`) and a sidebar to switch, create, rename and
-  close sessions (`sidebar`; the questions are in `dialogs`, what things
-  are called in `names`), which it lists from one connection per server
-  that is attached to no session (`host`), and a popover that finds
-  sessions, tabs and actions (`picker`; what matches, and in which order,
+  each show a session of the local server or of one this machine has
+  paired with, with a tab for each of the session's windows (`app`) and
+  a sidebar to switch, create, rename and close sessions (`sidebar`; the
+  questions are in `dialogs`, what things are called in `names`), which
+  it lists from one connection per server that is attached to no session
+  (`host`, which also names the servers and picks how to dial each;
+  `client` is the client core's, hanging up off the main thread), and a
+  popover that finds sessions, tabs and actions (`picker`; what matches, and in which order,
   is in `search`). A tab shows the window's panes where
   the server has them and the dividers to drag (`panes`, over the pixel
   geometry in `layout`), a pane being the terminal widget (`terminal`: keys
