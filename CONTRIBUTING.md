@@ -1,8 +1,14 @@
 # Contributing to Baud
 
-Thanks for your interest in Baud. The project is in early development: most
-crates are still stubs and the design is moving quickly, so open an issue to
-discuss anything larger than a small fix before you write it.
+Thanks for your interest in Baud. The project is in early development and the
+design still moves, so open an issue to discuss anything larger than a small
+fix before you write it.
+
+To find something to work on, look at the
+[open issues](https://github.com/mateusrodrigues/baud/issues) and
+[milestones](https://github.com/mateusrodrigues/baud/milestones). Labels say
+which part an issue is about (`area:`, `client:`, `os:`). Say on the issue
+that you are taking it, so two people don't write the same thing.
 
 ## Design decisions
 
@@ -22,37 +28,43 @@ These constraints are fixed:
 
 ## Repository layout
 
-A Cargo workspace (edition 2024, resolver 3); every crate lives in `crates/`.
+A Cargo workspace (edition 2024, resolver 3). Every crate lives in `crates/`,
+except the Linux app in `apps/linux`.
 
 | Path | Contents |
 |---|---|
-| `crates/server` | `baud-server`: server daemon, including the PTY layer |
-| `crates/client-core` | `baud-client-core`: client logic shared by every native shell |
+| `crates/server` | `baud-server`: the server daemon: PTYs, sessions, persistence, the listeners, program resume |
+| `crates/client-core` | `baud-client-core`: client logic shared by every native app |
+| `crates/render` | `baud-render`: the terminal renderer every app embeds ([README](crates/render/README.md)) |
+| `crates/vt` | `baud-vt`: the terminal engine: libghostty-vt, with an `alacritty_terminal` fallback ([README](crates/vt/README.md)) |
 | `crates/proto` | `baud-proto`: wire protocol types |
+| `crates/osc` | `baud-osc`: parsers for OSC 7501 (program status), OSC 7577 (program resume) and others |
 | `crates/auth` | `baud-auth`: device keys, pairing and access scopes |
-| `crates/ffi` | `baud-ffi`: bindings that expose the client core to native shells |
-| `crates/cli` | `baud-cli`: the `baud` binary |
-| `crates/vt` | `baud-vt`: the terminal engine (libghostty-vt, with an `alacritty_terminal` fallback) ([README](crates/vt/README.md)) |
-| `crates/render` | `baud-render`: the terminal renderer every shell embeds: wgpu, text shaping, font discovery ([README](crates/render/README.md)) |
-| `crates/netsim` | `baud-netsim`: network simulator and the sync protocol bench ([README](crates/netsim/README.md)) |
+| `crates/transport` | `baud-transport`: QUIC and TLS 1.3 with pinned keys |
+| `crates/cli` | `baud-cli`: the `baud` command ([README](crates/cli/README.md)) |
+| `crates/ffi` | `baud-ffi`: bindings that expose the client core to native apps (a stub so far) |
+| `crates/netsim` | `baud-netsim`: network simulator and sync protocol bench ([README](crates/netsim/README.md)) |
 | `crates/xtask` | `xtask`: the `cargo xtask` task runner |
-| `apps/` | Native UI shells: `linux/` (GTK4/libadwaita), `macos-ios/` (SwiftUI), `android/` (Compose), `windows/` (WinUI 3) |
-| `design/` | Design tokens and terminal themes, generated per platform |
+| `apps/linux` | `baud-gtk`: the GTK 4 and libadwaita app ([README](apps/linux/README.md)) |
+| `apps/` | Places for the other apps: `macos-ios/` (SwiftUI), `android/` (Compose), `windows/` (WinUI 3) |
+| `design/` | Design tokens and terminal themes |
+| `docs/` | Proposals, and the README's images |
 | `spec/` | Wire protocol and OSC 7501/7577 docs, test vectors |
-| `packaging/` | Build recipes only |
+| `packaging/` | Build recipes and service units |
 
 The mobile push relay and distro packaging live in separate repositories.
 
 ## Building and testing
 
-Rust stable is pinned in `rust-toolchain.toml`; rustup picks it up.
+The [README](README.md#build-and-run) has what to install and how to run Baud.
+`rust-toolchain.toml` asks for Rust stable; rustup picks it up.
 
 `cargo xtask` runs the project's tasks per target. `cargo xtask --help`
 lists them.
 
 ```sh
 # Commands: build | test | fmt [--check] | lint | ci
-# Targets:  server | core | netsim | all (default)
+# Targets:  server | core | render | linux | netsim | all (default)
 cargo xtask ci server      # exactly what CI runs for the server target
 cargo xtask lint core      # clippy, warnings denied
 cargo xtask fmt            # format the workspace
@@ -60,7 +72,10 @@ cargo xtask fmt            # format the workspace
 
 `cargo xtask ci <target>` runs `fmt --check` on the whole workspace, then
 clippy with `-D warnings`, then the tests, then the target's extra gates. Run
-the matching target before you push.
+the matching target before you push. `linux`, and so `all` on Linux, needs the
+GTK 4 and libadwaita development files. The drawing tests of `render` and
+`linux` skip without a GPU adapter; Mesa's lavapipe (`mesa-vulkan-drivers` on
+Debian, Ubuntu and Fedora) is enough to run them.
 
 ### Sync protocol bench
 
@@ -87,25 +102,30 @@ cargo clippy -p baud-vt --features ghostty --all-targets -- -D warnings
 cargo test -p baud-vt --features ghostty
 ```
 
+CI runs the same two commands for `baud-server` and `baud-client-core`. Set
+`LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseSafe` as CI does, or the server's tests
+take minutes.
+
 ## CI
 
 CI is one workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml),
-on Linux, for every pull request and every push to `main`. A `changes` job
-diffs the pull request against its base and runs only the jobs whose paths
-changed:
+for every pull request and every push to `main`. A `changes` job diffs the
+pull request against its base and runs only the jobs whose paths changed:
 
-| Job | Runs | When these change |
-|---|---|---|
-| `server` | `cargo xtask ci server` | `crates/{server,proto,auth,cli}/` |
-| `core` | `cargo xtask ci core` | `crates/{client-core,ffi,vt,proto}/` |
-| `netsim` | `cargo xtask ci netsim` | `crates/netsim/` |
-| `vt-ghostty` | the two ghostty commands above | `crates/vt/` |
-| `xtask` | clippy and tests for xtask | `crates/xtask/` |
+| Job | Runs |
+|---|---|
+| `server`, `core`, `render`, `linux`, `netsim` | `cargo xtask ci <target>` on Linux |
+| `macos` | the `server`, `core` and `render` targets on macOS |
+| `freebsd` | the `server` target and `baud-vt`'s tests on FreeBSD, with libghostty-vt |
+| `vt-ghostty`, `vt-ghostty-macos` | clippy and tests with the `ghostty` feature |
+| `xtask` | clippy and tests for xtask |
+| `fuzz` | `baud-auth`'s fuzz targets, 10 minutes each |
+| `dist` | the Linux packages, built and smoke-tested |
 
 Changes to the shared files (`Cargo.toml`, `Cargo.lock`,
 `rust-toolchain.toml`, `.cargo/`, `crates/xtask/` and the workflow) run every
 job, and so does a push to `main`. The workflow file is the source of truth
-for these patterns.
+for which paths run what.
 
 - If your change adds a path dependency from one workspace crate on another,
   add the dependency's directory to the dependent target's pattern in the
@@ -125,7 +145,8 @@ for these patterns.
 - Keep CI green: run `cargo xtask ci <target>` for what you touched. Don't
   skip, disable or loosen tests or lints to get a green run.
 - Add or update tests with behavior changes, and update docs (READMEs,
-  `spec/`, `crates/netsim/results.md`) when the change affects them.
+  `spec/`, `crates/netsim/results.md`) when the change affects them. The
+  README's status table and screenshots count too.
 - Changes to the wire protocol or OSC handling should update `spec/` and its
   test vectors in the same pull request.
 - Report security problems privately, as described in

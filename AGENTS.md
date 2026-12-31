@@ -240,6 +240,9 @@ Outside the crates:
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.
+- `docs/`: proposals, and the README's screenshots (`images/`, a light and a
+  dark one of each). When an app's state or look changes, update the README's
+  status table and these.
 - `spec/`: wire protocol and OSC 7501/7577 docs, test vectors, and
   `scopes.md`, the table of every method against every scope, generated
   by `crates/server/tests/scopes.rs` (`BAUD_UPDATE_SCOPES=1` rewrites it).
