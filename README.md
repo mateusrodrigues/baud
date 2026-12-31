@@ -48,13 +48,13 @@ sudo apt install build-essential libgtk-4-dev libadwaita-1-dev   # Debian, Ubunt
 sudo dnf install gcc gtk4-devel libadwaita-devel                 # Fedora
 ```
 
-Start the server, then the app in another terminal:
+Start the server, then the app:
 
 ```sh
 git clone https://github.com/mateusrodrigues/baud
 cd baud
-cargo run --release -p baud-server
-cargo run --release -p baud-gtk
+cargo run --release -p baud-server   # leave it running
+cargo run --release -p baud-gtk      # in another terminal
 ```
 
 On macOS, or without the app, use a session from the terminal you are in:
