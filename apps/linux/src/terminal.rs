@@ -396,7 +396,7 @@ impl TerminalView {
 
     /// Ends what is being composed: the person went elsewhere. The input
     /// method may commit it.
-    fn reset_im(&self) {
+    pub fn reset_im(&self) {
         let (im, composing) = self.with(|i| (i.im.clone(), !i.preedit.is_empty()));
         if composing {
             im.reset();

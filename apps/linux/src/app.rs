@@ -1433,8 +1433,13 @@ impl AppWindow {
         if let Some(settling) = self.settling.take() {
             settling.remove();
         }
-        // First, so that the panes on their way out take nothing back from
-        // the client they were typed into.
+        // While what the input method commits still goes to the old client.
+        let pages = self.state.borrow().pages.clone();
+        for page in &pages {
+            page.grid.reset_im();
+        }
+        // Before the panes go, so that they take nothing back from the
+        // client they were typed into.
         self.canvas
             .set_client(Rc::clone(&link.client), link.host.server().in_a_sentence());
         let before = self.link.replace(link);
