@@ -349,6 +349,10 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef";
 
+    /// An absolute path on the system the tests run on: `/x/run` has no drive,
+    /// so it isn't one on Windows.
+    const ABSOLUTE: &str = if cfg!(windows) { r"C:\x\run" } else { "/x/run" };
+
     /// Resolves with `vars` as the environment and `private` as the only
     /// private directory, and counts how often the machine key was read.
     fn resolve(vars: &[(&str, &str)], private: Option<&str>) -> (Option<RuntimeDir>, u32) {
@@ -372,28 +376,28 @@ mod tests {
         assert_eq!(runtime_dir_from(Some("".into())), None);
         assert_eq!(runtime_dir_from(Some("run/user/1000".into())), None);
         assert_eq!(
-            runtime_dir_from(Some("/run/user/1000".into())),
-            Some(PathBuf::from("/run/user/1000"))
+            runtime_dir_from(Some(ABSOLUTE.into())),
+            Some(PathBuf::from(ABSOLUTE))
         );
     }
 
     #[test]
     fn env_var_comes_first() {
         let (r, asked) = resolve(
-            &[("XDG_RUNTIME_DIR", "/x/run"), ("HOME", "/home/u")],
+            &[("XDG_RUNTIME_DIR", ABSOLUTE), ("HOME", "/home/u")],
             Some("/run/user/1000"),
         );
         assert_eq!(
             r,
             Some(RuntimeDir {
-                path: "/x/run".into(),
+                path: ABSOLUTE.into(),
                 source: RuntimeDirSource::Env
             })
         );
         assert_eq!(asked, 0, "the machine key is read only when needed");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn run_user_when_the_env_var_is_missing() {
         for vars in [
