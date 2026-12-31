@@ -1,0 +1,7 @@
+# LF in every checkout, Windows ones included: the build embeds some files
+# and tests compare others byte for byte (the pairing word list, spec/schemas).
+* text=auto eol=lf
+
+*.png binary
+# Fuzz inputs are bytes, and some have CRLF on purpose.
+crates/auth/fuzz/corpus/** -text
