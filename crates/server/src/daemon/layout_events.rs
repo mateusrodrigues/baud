@@ -1,5 +1,5 @@
 //! Events for how sessions look: each window's layout and focused block,
-//! each session's active window, and labels.
+//! each session's active window and the order of its windows, and labels.
 //!
 //! Many operations change these, some of them as a side effect: closing a
 //! block moves its window's focus and gives its area to its sibling, and
@@ -23,6 +23,8 @@ use crate::model::{BlockId, CellRect, Label, Model, ObjectId, SessionId, Size, W
 #[derive(Default)]
 pub(super) struct Published {
     active: HashMap<SessionId, WindowId>,
+    /// Each session's windows, in tab order.
+    order: HashMap<SessionId, Vec<WindowId>>,
     windows: HashMap<WindowId, WindowView>,
     /// Labels of the objects that have one.
     labels: HashMap<ObjectId, Label>,
@@ -113,6 +115,18 @@ impl Published {
                 });
             }
             self.active.insert(session, active);
+            // A window that was made is last, and a closed one leaves the
+            // others as they were: their own events say so.
+            let order = s.windows();
+            let was = old.order.get(&session).map_or(&[][..], Vec::as_slice);
+            let kept = was.iter().filter(|w| order.contains(w));
+            if !kept.eq(order.iter().filter(|w| was.contains(w))) {
+                events.push(Event::WindowOrderChanged {
+                    session,
+                    windows: order.to_vec(),
+                });
+            }
+            self.order.insert(session, order.to_vec());
         }
         events
     }
@@ -156,6 +170,9 @@ mod tests {
                     }
                     Event::ActiveWindowChanged { session, window } => {
                         self.0.active.insert(session, window);
+                    }
+                    Event::WindowOrderChanged { session, windows } => {
+                        self.0.order.insert(session, windows);
                     }
                     Event::LabelChanged { object, label, .. } => {
                         match label {
@@ -241,6 +258,21 @@ mod tests {
         model.set_label(w2.window, None).unwrap();
         step(&model, &["LabelChanged"]);
 
+        // Places among the tabs.
+        model.move_window(w2.window, 0).unwrap();
+        let events = step(&model, &["WindowOrderChanged"]);
+        assert_eq!(
+            events,
+            [Event::WindowOrderChanged {
+                session: s.session,
+                windows: vec![w2.window, s.window],
+            }]
+        );
+        model.move_window(w2.window, 0).unwrap();
+        step(&model, &[]);
+        model.move_window(w2.window, 9).unwrap();
+        step(&model, &["WindowOrderChanged"]);
+
         // A resize lays out every window of the session again.
         let c = model.connect_client(None);
         model.attach(c, s.session).unwrap();
@@ -264,6 +296,7 @@ mod tests {
         model.close_session(s.session).unwrap();
         step(&model, &[]);
         assert!(published.windows.is_empty() && published.active.is_empty());
+        assert!(published.order.is_empty());
         assert!(published.labels.is_empty());
     }
 }

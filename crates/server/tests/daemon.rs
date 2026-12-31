@@ -2489,7 +2489,7 @@ fn events_follow_layout_focus_and_labels() {
     c.ok(
         "events.subscribe",
         json!({"session": s.session, "kinds": ["layout_changed", "focus_changed",
-               "active_window_changed", "label_changed"]}),
+               "active_window_changed", "window_order_changed", "label_changed"]}),
     );
     let mut next = || {
         let mut e = c.event()["event"].take();
@@ -2567,6 +2567,24 @@ fn events_follow_layout_focus_and_labels() {
     assert_eq!(next(), focus(&s.window, &s.block));
     assert_eq!(next(), active(&s.window));
 
+    // A window's place among the tabs. Past the end is last.
+    let order = |windows: [&str; 2]| json!({"session": s.session, "windows": windows});
+    let r = lines.ok("session.move_window", json!({"window": window2, "to": 1}));
+    assert_eq!(r, order([&window2, &s.window]));
+    assert_eq!(
+        next(),
+        json!({"kind": "window_order_changed", "windows": [window2, s.window]})
+    );
+    let r = lines.ok("session.move_window", json!({"window": window2, "to": 1}));
+    assert_eq!(r, order([&window2, &s.window]), "no change, no event");
+    lines.ok("session.move_window", json!({"window": window2, "to": 9}));
+    assert_eq!(
+        next(),
+        json!({"kind": "window_order_changed", "windows": [s.window, window2]})
+    );
+    let e = lines.err("session.move_window", json!({"window": window2, "to": 0}));
+    assert_eq!(e, code(ErrorCode::InvalidParams));
+
     // Labels: set, found by, cleared.
     let label = |object: &str, label: Option<&str>| {
         let mut e = json!({"kind": "label_changed", "object": object});
@@ -2600,6 +2618,11 @@ fn events_follow_layout_focus_and_labels() {
         (
             "session.select_window",
             json!({"window": "no"}),
+            ErrorCode::NotFound,
+        ),
+        (
+            "session.move_window",
+            json!({"window": "no", "to": 1}),
             ErrorCode::NotFound,
         ),
         (

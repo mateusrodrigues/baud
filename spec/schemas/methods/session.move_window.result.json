@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MoveWindowResult",
+  "type": "object",
+  "properties": {
+    "session": {
+      "description": "The window's session.",
+      "type": "string"
+    },
+    "windows": {
+      "description": "The session's windows, in their new order.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session",
+    "windows"
+  ]
+}

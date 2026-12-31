@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MoveWindowParams",
+  "type": "object",
+  "properties": {
+    "to": {
+      "description": "The place it has afterwards, counting from 1. Past the last one\nmeans last.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1
+    },
+    "window": {
+      "description": "Target: the window to move.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "window",
+    "to"
+  ]
+}

@@ -27,10 +27,11 @@ use baud_proto::ErrorCode;
 use baud_proto::local;
 use baud_proto::methods::client::{Selection, SetClipboardParams};
 use baud_proto::methods::session::{
-    CellSize, CloseBlock, CloseBlockParams, Direction, FocusBlock, FocusBlockParams, NewSplit,
-    NewSplitParams, NewWindow, NewWindowParams, ResizeBlock, ResizeBlockParams, SelectWindow,
-    SelectWindowParams, SessionClose, SessionCloseParams, SessionCreate, SessionCreateParams,
-    SessionList, SetLabel, SetLabelParams,
+    CellSize, CloseBlock, CloseBlockParams, Direction, FocusBlock, FocusBlockParams, MoveWindow,
+    MoveWindowParams, NewSplit, NewSplitParams, NewWindow, NewWindowParams, ResizeBlock,
+    ResizeBlockParams, SelectWindow, SelectWindowParams, SessionClose, SessionCloseParams,
+    SessionCreate, SessionCreateParams, SessionList, SetLabel, SetLabelParams, SetWindowLabel,
+    SetWindowLabelParams,
 };
 use baud_proto::methods::{Method, NoParams};
 use gtk::{gdk, gio, glib};
@@ -465,9 +466,11 @@ enum Msg {
         trip: u64,
         there: bool,
     },
-    /// Answers to going to a tab, going to a pane and moving a divider.
+    /// Answers to going to a tab, going to a pane, moving a tab and moving
+    /// a divider.
     Selected(WindowId, Result<(), CallError>),
     Focused(BlockId, Result<(), CallError>),
+    Moved(Vec<WindowId>, Result<(), CallError>),
     Resized(Result<(), CallError>),
     /// Something else the person asked for failed.
     Failed(CallError),
@@ -509,6 +512,7 @@ struct AppWindow {
     /// Under the notice, while there is a connection to retry.
     retry: gtk::Button,
     tabs: adw::TabView,
+    tab_bar: adw::TabBar,
     area: Area,
     canvas: Rc<Canvas>,
     link: RefCell<ServerLink>,
@@ -584,6 +588,10 @@ struct State {
     /// The tab and the pane the person went to, until the server says so.
     to_window: Wish<WindowId>,
     to_block: Wish<BlockId>,
+    /// The order the person put the tabs in, until the server has it.
+    to_order: Wish<Vec<WindowId>>,
+    /// The tab whose menu is open.
+    menu_tab: Option<WindowId>,
     /// A divider being dragged.
     drag: Drag,
     /// The viewport last reported, and the size the app's window had then.
@@ -678,6 +686,15 @@ impl State {
         self.sessions.iter().find(|s| &s.id == id)
     }
 
+    /// The session with its windows in the order on screen.
+    fn arranged(&self) -> Option<Session> {
+        let mut session = self.session()?.clone();
+        if let Some(order) = self.to_order.get() {
+            layout::arrange(&mut session, order);
+        }
+        Some(session)
+    }
+
     /// The session on screen, or the one it is on its way to.
     fn shown(&self) -> Option<&SessionId> {
         self.going.as_ref().or(self.attached.as_ref())
@@ -718,6 +735,7 @@ impl State {
         // What was asked of the session before is nothing to this one.
         self.to_window = Wish::default();
         self.to_block = Wish::default();
+        self.to_order = Wish::default();
         self.drag = Drag::default();
     }
 
@@ -784,6 +802,16 @@ impl State {
         };
         self.to_window.settle(active.as_ref());
         self.to_block.settle(focused.as_ref());
+
+        let order: Option<Vec<WindowId>> = self
+            .session()
+            .map(|s| s.windows.iter().map(|w| w.id.clone()).collect());
+        // One with other tabs in it is no order of these.
+        let same = |wish: &Vec<WindowId>, now: &Vec<WindowId>| {
+            wish.len() == now.len() && wish.iter().all(|w| now.contains(w))
+        };
+        let order = order.filter(|now| self.to_order.get().is_none_or(|w| same(w, now)));
+        self.to_order.settle(order.as_ref());
     }
 }
 
@@ -908,7 +936,8 @@ impl AppWindow {
         // Nor the focus: the keyboard stays with the pane, and every tab is
         // reached with the window's shortcuts.
         let bar = adw::TabBar::builder().view(&tabs).can_focus(false).build();
-        bar.add_controller(no_tab_dragging());
+        bar.add_controller(tabs_stay_on_the_bar());
+        tabs.set_menu_model(Some(&menus::tab_menu()));
         let area = Area::new(Rc::clone(&canvas), &tabs);
         let notice = panes::notice();
         let overlay = gtk::Overlay::builder().child(&area).build();
@@ -985,6 +1014,7 @@ impl AppWindow {
             notice,
             retry,
             tabs,
+            tab_bar: bar,
             area,
             canvas: Rc::clone(&canvas),
             link: RefCell::new(link),
@@ -1176,6 +1206,10 @@ impl AppWindow {
             }
             Msg::Focused(block, r) => {
                 self.state.borrow_mut().to_block.answer(&block, r.is_ok());
+                self.refused(r);
+            }
+            Msg::Moved(order, r) => {
+                self.state.borrow_mut().to_order.answer(&order, r.is_ok());
                 self.refused(r);
             }
             Msg::Resized(r) => {
@@ -1794,8 +1828,10 @@ impl AppWindow {
     fn update_session(self: &Rc<Self>, take_focus: bool) {
         let (session, shown) = {
             let s = self.state.borrow();
-            let Some(session) = s.session() else { return };
-            (session.clone(), s.window().map(|w| w.id.clone()))
+            let Some(session) = s.arranged() else {
+                return;
+            };
+            (session, s.window().map(|w| w.id.clone()))
         };
         {
             let mut s = self.state.borrow_mut();
@@ -1943,14 +1979,7 @@ impl AppWindow {
             if win.updating.get() {
                 return;
             }
-            let window = {
-                let s = win.state.borrow();
-                s.pages
-                    .iter()
-                    .find(|p| p.tab == tab)
-                    .map(|p| p.window.clone())
-            };
-            if let Some(window) = window {
+            if let Some(window) = win.window_of(&tab) {
                 win.go_to_window(window);
             }
         });
@@ -1962,20 +1991,51 @@ impl AppWindow {
             // The tab goes when the server says the window did.
             let gone = win.updating.get();
             tabs.close_page_finish(tab, gone);
-            if !gone {
-                let window = {
-                    let s = win.state.borrow();
-                    s.pages
-                        .iter()
-                        .find(|p| &p.tab == tab)
-                        .map(|p| p.window.clone())
-                };
-                if let Some(window) = window {
-                    win.close_window(&window);
-                }
+            if !gone && let Some(window) = win.window_of(tab) {
+                win.close_window(&window);
             }
             glib::Propagation::Stop
         });
+        let w = Rc::downgrade(self);
+        self.tabs.connect_page_reordered(move |_, tab, to| {
+            let Some(win) = w.upgrade() else { return };
+            if win.updating.get() {
+                return;
+            }
+            // Dragged there.
+            if let (Some(window), Ok(to)) = (win.window_of(tab), usize::try_from(to)) {
+                win.move_window(&window, to);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.tabs.connect_setup_menu(move |tabs, tab| {
+            let Some(win) = w.upgrade() else { return };
+            let window = tab.and_then(|t| win.window_of(t));
+            win.state.borrow_mut().menu_tab = window;
+            // Only while the menu is open: a shortcut that is off goes to
+            // the program in the pane instead.
+            let at = tab.map(|t| tabs.page_position(t));
+            win.enable(Action::MoveTabLeft, at != Some(0));
+            win.enable(Action::MoveTabRight, at != Some(tabs.n_pages() - 1));
+            if tab.is_none() {
+                let_go(win.tab_bar.upcast_ref());
+            }
+        });
+    }
+
+    fn window_of(&self, tab: &adw::TabPage) -> Option<WindowId> {
+        let s = self.state.borrow();
+        let page = s.pages.iter().find(|p| &p.tab == tab)?;
+        Some(page.window.clone())
+    }
+
+    /// Turns an action on or off.
+    fn enable(&self, action: Action, on: bool) {
+        let name = menus::entries().find(|e| e.action == action);
+        let action = name.and_then(|e| self.window.lookup_action(e.name));
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(on);
+        }
     }
 
     /// Shows a tab, for every client of the session.
@@ -2118,7 +2178,7 @@ impl AppWindow {
         let (session, window, block) = {
             let s = self.state.borrow();
             (
-                s.session().cloned(),
+                s.arranged(),
                 s.window().cloned(),
                 s.block().map(|b| b.id.clone()),
             )
@@ -2154,13 +2214,27 @@ impl AppWindow {
             server: self.host().server().clone(),
             session,
         };
+        // The one with the menu, else the one on screen.
+        let tab = {
+            let s = self.state.borrow();
+            s.menu_tab.clone().unwrap_or_else(|| window.id.clone())
+        };
+        let move_tab = |by: isize| {
+            let at = session.windows.iter().position(|w| w.id == tab);
+            if let Some(to) = at.and_then(|at| at.checked_add_signed(by)) {
+                self.move_window(&tab, to);
+            }
+        };
         match action {
             Action::NewTab => self.call::<NewWindow>(NewWindowParams {
                 session: session.id.to_string(),
                 label: None,
                 command: None,
             }),
-            Action::CloseTab => self.close_window(&window.id),
+            Action::CloseTab => self.close_window(&tab),
+            Action::RenameTab => self.rename_window(&tab),
+            Action::MoveTabLeft => move_tab(-1),
+            Action::MoveTabRight => move_tab(1),
             Action::NextTab => along(1).into_iter().for_each(|w| self.go_to_window(w)),
             Action::PreviousTab => along(-1).into_iter().for_each(|w| self.go_to_window(w)),
             Action::Split(direction) => self.call::<NewSplit>(NewSplitParams {
@@ -2267,6 +2341,65 @@ impl AppWindow {
             if let Some(client) = client.upgrade() {
                 close_blocks(&client, &tx, &blocks);
             }
+        });
+    }
+
+    /// Asks for a tab's name.
+    fn rename_window(self: &Rc<Self>, window: &WindowId) {
+        let label = {
+            let s = self.state.borrow();
+            let mut windows = s.session().into_iter().flat_map(|s| &s.windows);
+            let Some(w) = windows.find(|w| &w.id == window) else {
+                return;
+            };
+            w.label.clone()
+        };
+        let (w, id) = (Rc::downgrade(self), window.to_string());
+        // The window may be on another by the time there is a name.
+        let host = self.host();
+        dialogs::rename(
+            &self.window,
+            "Rename Tab",
+            "Commands can use the name too. Without one it is what its program calls itself.",
+            label.as_deref(),
+            move |label| {
+                if let Some(win) = w.upgrade() {
+                    win.call_on::<SetWindowLabel>(
+                        &host,
+                        SetWindowLabelParams {
+                            window: id.clone(),
+                            label,
+                        },
+                    );
+                }
+            },
+        );
+    }
+
+    /// Moves a tab to a place counted from 0, for every client of the
+    /// session.
+    fn move_window(self: &Rc<Self>, window: &WindowId, to: usize) {
+        let order: Vec<WindowId> = {
+            let mut s = self.state.borrow_mut();
+            let Some(session) = s.arranged() else { return };
+            let mut order: Vec<_> = session.windows.into_iter().map(|w| w.id).collect();
+            let at = order.iter().position(|w| w == window);
+            let Some(at) = at.filter(|at| *at != to && to < order.len()) else {
+                return;
+            };
+            let id = order.remove(at);
+            order.insert(to, id);
+            s.to_order.make(order.clone());
+            order
+        };
+        self.update_session(false);
+        let tx = self.tx();
+        let params = MoveWindowParams {
+            window: window.to_string(),
+            to: u32::try_from(to + 1).unwrap_or(u32::MAX),
+        };
+        self.client().call::<MoveWindow>(params, move |r| {
+            let _ = tx.send_blocking(Msg::Moved(order, r.map(drop)));
         });
     }
 
@@ -2396,17 +2529,34 @@ fn close_blocks(client: &Client, tx: &async_channel::Sender<Msg>, blocks: &[Bloc
     }
 }
 
-/// Keeps tabs where they are. Their order is the server's and no call
-/// changes it yet, and a tab can't leave its session. (On X11, one dragged
-/// off the bar would be lost as well: libadwaita 1.5 waits for a drop that
-/// the window manager took.)
-fn no_tab_dragging() -> gtk::GestureDrag {
+/// Ends the pressed look of a widget and those in it. On X11, a menu takes
+/// the release of the button that opened it, and GTK leaves what was
+/// clicked looking pressed for good.
+fn let_go(widget: &gtk::Widget) {
+    widget.unset_state_flags(gtk::StateFlags::ACTIVE);
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        let_go(&c);
+        child = c.next_sibling();
+    }
+}
+
+/// Lets a tab be dragged along the bar but not off it, where it is let go
+/// of: it can't leave its session. (On X11, one dragged off would be
+/// lost as well: libadwaita 1.5 waits for a drop that the window manager
+/// took.)
+fn tabs_stay_on_the_bar() -> gtk::GestureDrag {
+    /// Less than what libadwaita takes for leaving, which is 32.
+    const SLACK: f64 = 16.0;
     let drag = gtk::GestureDrag::builder()
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
     drag.connect_drag_update(|drag, x, y| {
-        let bar = drag.widget();
-        if bar.is_some_and(|b| b.drag_check_threshold(0, 0, x as i32, y as i32)) {
+        let (Some(bar), Some((x0, y0))) = (drag.widget(), drag.start_point()) else {
+            return;
+        };
+        let on = |at: f64, size: i32| (-SLACK..=f64::from(size) + SLACK).contains(&at);
+        if !on(x0 + x, bar.width()) || !on(y0 + y, bar.height()) {
             drag.set_state(gtk::EventSequenceState::Claimed);
         }
     });
@@ -2607,6 +2757,37 @@ mod tests {
         // From then on the server's, whoever moves it.
         change(&mut s, |x| x.active_window = "1".into());
         assert_eq!(at(&s).0, "1");
+    }
+
+    #[test]
+    fn a_moved_tab_stays_until_the_server_says_otherwise() {
+        let order = |s: &State| -> Vec<String> {
+            let windows = s.arranged().unwrap().windows;
+            windows.iter().map(|w| w.id.to_string()).collect()
+        };
+        let swapped: Vec<WindowId> = vec!["2".into(), "1".into()];
+        let mut s = state();
+        s.to_order.make(swapped.clone());
+        assert_eq!(order(&s), ["2", "1"]);
+        // Something else changed: it stays moved.
+        change(&mut s, |x| x.windows[0].label = Some("x".into()));
+        assert_eq!(order(&s), ["2", "1"]);
+        // The server has it: from then on the order is the server's.
+        change(&mut s, |x| x.windows.reverse());
+        change(&mut s, |x| x.windows.reverse());
+        assert_eq!(order(&s), ["1", "2"]);
+
+        // Refused, it goes back.
+        s.to_order.make(swapped.clone());
+        s.to_order.answer(&swapped, false);
+        assert_eq!(order(&s), ["1", "2"]);
+
+        // And another client's new tab makes it an order of the past.
+        s.to_order.make(swapped);
+        change(&mut s, |x| {
+            x.windows.push(a_window("3", vec![a_block("d", None)]));
+        });
+        assert_eq!(order(&s), ["1", "2", "3"]);
     }
 
     #[test]

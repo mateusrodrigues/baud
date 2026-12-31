@@ -888,6 +888,17 @@ impl<H> Model<H> {
         Ok(())
     }
 
+    /// Gives `window` the place `to` among its session's windows, counting
+    /// from 0, or the last one if there are fewer. The others keep their
+    /// order, and the active window stays active.
+    pub fn move_window(&mut self, window: WindowId, to: usize) -> Result<(), ModelError> {
+        let session = self.window_ref(window)?.session;
+        let windows = &mut self.sessions.get_mut(&session).expect("exists").windows;
+        windows.retain(|w| *w != window);
+        windows.insert(to.min(windows.len()), window);
+        Ok(())
+    }
+
     // ---- Labels ----
 
     /// Sets or clears an object's label, returning the old one.

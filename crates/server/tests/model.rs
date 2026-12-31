@@ -103,6 +103,27 @@ fn moving_the_active_windows_last_block_follows_it() {
 }
 
 #[test]
+fn a_moved_window_goes_among_its_sessions_tabs() {
+    let mut m: Model = Model::new();
+    let n = m.create_session(None);
+    let [a, b] = [(); 2].map(|()| m.create_window(n.session, None).unwrap().window);
+    m.select_window(a).unwrap();
+    let mut moved = |window, to| {
+        m.move_window(window, to).unwrap();
+        ok(&m);
+        let s = m.session(n.session).unwrap();
+        assert_eq!(s.active_window(), a);
+        s.windows().to_vec()
+    };
+    assert_eq!(moved(b, 0), [b, n.window, a]);
+    assert_eq!(moved(b, 1), [n.window, b, a]);
+    assert_eq!(moved(n.window, 2), [b, a, n.window]);
+    assert_eq!(moved(b, usize::MAX), [a, n.window, b]);
+    m.close_window(b).unwrap();
+    assert!(m.move_window(b, 0).is_err());
+}
+
+#[test]
 fn closing_last_block_cascades_to_window_and_session() {
     let mut m: Model<&'static str> = Model::new();
     let n = m.create_session(None);

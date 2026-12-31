@@ -91,6 +91,7 @@ Their shapes may change until protocol version 1.
 | `session.close` | [params](schemas/methods/session.close.params.json) | [result](schemas/methods/session.close.result.json) | close a session and stop its programs |
 | `session.new_window` | [params](schemas/methods/session.new_window.params.json) | [result](schemas/methods/session.new_window.result.json) | add a window (tab) running a program, and make it active |
 | `session.select_window` | [params](schemas/methods/session.select_window.params.json) | [result](schemas/methods/session.select_window.result.json) | make a window its session's active one |
+| `session.move_window` | [params](schemas/methods/session.move_window.params.json) | [result](schemas/methods/session.move_window.result.json) | move a window to another place among its session's tabs |
 | `session.focus_block` | [params](schemas/methods/session.focus_block.params.json) | [result](schemas/methods/session.focus_block.result.json) | focus a block, and make its window active |
 | `session.set_label` | [params](schemas/methods/session.set_label.params.json) | [result](schemas/methods/session.set_label.result.json) | set or clear a session's label |
 | `session.set_window_label` | [params](schemas/methods/session.set_window_label.params.json) | [result](schemas/methods/session.set_window_label.result.json) | set or clear a window's label |
@@ -151,6 +152,11 @@ happens inside it (its label, input, capture, title).
   block closes, a neighbour takes the focus; when the active window
   closes, the tab that takes its place becomes active. Neither call counts
   as activity for the size policy, and calls that change nothing succeed.
+- **Tab order.** A session's windows are in the order they were made until
+  `session.move_window` gives one another place: `to` counts from 1, and
+  past the last place means last. The others keep their order, the active
+  window stays active, and the order is every client's and survives a
+  restart. Positions, as targets, follow it.
 - **Sizes.** Every window of a session has the same size in cells, set by
   the session's size policy from the viewports of the clients attached to
   it ([Sizes and attaching](#sizes-and-attaching)); blocks split it with
@@ -329,6 +335,7 @@ objects involved by ID, as of when it happened:
 | `layout_changed` | `session`, `window`, `size`, `effective_size`, `blocks` (each `block`, `area`) | where the window's blocks sit changed: a split, a close, a divider, a resize |
 | `focus_changed` | `session`, `window`, `block` | the window's focus moved to `block` |
 | `active_window_changed` | `session`, `window` | the session's active window is now `window` |
+| `window_order_changed` | `session`, `windows` | the session's windows changed places; `windows` is all of them in tab order. Not sent for a window that was made, which comes last, or closed |
 | `block_created` | `session`, `window`, `block` | a block was made |
 | `block_closed` | `session`, `window`, `block` | a block was closed: its program exited, or a call closed it |
 | `block_moved` | `block`, `from_session`, `from_window`, `session`, `window` | a block moved (no call moves blocks yet) |
@@ -342,8 +349,8 @@ objects involved by ID, as of when it happened:
 | `client_connected`, `client_disconnected` | `client` | a client finished its handshake, or left |
 | `client_attached`, `client_detached` | `client`, `session` | a client attached to or detached from a session |
 
-`layout_changed`, `focus_changed`, `active_window_changed` and
-`label_changed` say how things are now, whatever changed them, and are
+`layout_changed`, `focus_changed`, `active_window_changed`,
+`window_order_changed` and `label_changed` say how things are now, whatever changed them, and are
 sent only when something did change:
 
 - `layout_changed` carries the window's whole layout as `session.list`
@@ -517,7 +524,7 @@ generated from the declarations, with a test that fails if it is stale or
 misses a method that has schemas. A method the server doesn't list is
 `method_not_found`; a call the scope doesn't allow is `permission_denied`.
 Layout changes (`session.new_split`, `session.resize_block`,
-`session.close_block`) count as starting or killing sessions. So do labels,
+`session.close_block`, `session.move_window`) count as starting or killing sessions. So do labels,
 because scripts find blocks by them: whoever may set one can point another
 client's `block.send` somewhere else. Changing the focus or the active
 window (`session.focus_block`, `session.select_window`) counts as sending

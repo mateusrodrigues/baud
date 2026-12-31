@@ -230,6 +230,7 @@ impl SessionModel {
                     _ => Change::Stale,
                 }
             }
+            Event::WindowOrderChanged { session, windows } => self.set_order(session, windows),
             // The window's layout follows, with its size.
             Event::WindowResized { .. }
             | Event::StatusChanged { .. }
@@ -297,6 +298,25 @@ impl SessionModel {
             (Change::None, Change::None) => Change::None,
             _ => Change::Updated,
         }
+    }
+
+    /// Puts a session's windows in another order. Stale if they aren't the
+    /// ones the model has.
+    fn set_order(&mut self, session: &str, order: &[String]) -> Change {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id.as_str() == session) else {
+            return Change::Stale;
+        };
+        let place = |w: &Window| order.iter().position(|id| id == w.id.as_str());
+        let mut places: Vec<_> = s.windows.iter().filter_map(place).collect();
+        places.sort_unstable();
+        if order.len() != s.windows.len() || !places.into_iter().eq(0..order.len()) {
+            return Change::Stale;
+        }
+        if s.windows.is_sorted_by_key(place) {
+            return Change::None;
+        }
+        s.windows.sort_by_key(place);
+        Change::Updated
     }
 
     fn set_label(&mut self, object: &str, label: &Option<String>) -> Change {
@@ -532,6 +552,15 @@ mod tests {
         assert_eq!(m.apply(&active("window:2")), Change::Updated);
         assert_eq!(m.sessions()[0].active_window.as_str(), "window:2");
 
+        let order = |windows: &[&str]| Event::WindowOrderChanged {
+            session: "session:1".into(),
+            windows: windows.iter().map(|w| (*w).into()).collect(),
+        };
+        assert_eq!(m.apply(&order(&["window:2", "window:1"])), Change::Updated);
+        assert_eq!(m.apply(&order(&["window:2", "window:1"])), Change::None);
+        assert_eq!(m.sessions()[0].windows[0].id.as_str(), "window:2");
+        assert_eq!(m.apply(&order(&["window:1", "window:2"])), Change::Updated);
+
         // Anything the model doesn't have: only a list describes it.
         let before = m.sessions().to_vec();
         for e in [
@@ -541,6 +570,9 @@ mod tests {
             focus("window:1", "block:3"),
             focus("window:9", "block:1"),
             active("window:9"),
+            order(&["window:2"]),
+            order(&["window:2", "window:9"]),
+            order(&["window:2", "window:2"]),
         ] {
             assert_eq!(m.apply(&e), Change::Stale, "{e:?}");
         }
