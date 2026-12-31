@@ -1,47 +1,78 @@
 # Baud
 
-Baud is an open-source (MIT) terminal and multiplexer. A server keeps your
-terminals alive, and native clients on Linux, macOS, Windows, iOS/iPadOS and
-Android pick them up where you left off. The server and a shared client core are
-written in Rust on libghostty-vt, with a native UI shell per platform. Baud is
-in early development and not yet usable; Linux ships first.
+A terminal and multiplexer. A server keeps your terminals alive, and native
+apps pick them up where you left off, on the same machine or another one.
 
-## Layout
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/linux-dark.png">
+  <img src="docs/images/linux-light.png" alt="Baud's Linux app: a sidebar with four sessions, one of them waiting for an answer, next to a tab split into three panes">
+</picture>
 
-| Path | Contents |
-|---|---|
-| `crates/server` | `baud-server`: server daemon |
-| `crates/client-core` | `baud-client-core`: client logic shared by every shell |
-| `crates/proto` | `baud-proto`: wire protocol types |
-| `crates/auth` | `baud-auth`: device keys, pairing and access scopes |
-| `crates/ffi` | `baud-ffi`: bindings for native shells |
-| `crates/cli` | `baud-cli`: the `baud` command |
-| `crates/render` | `baud-render`: the terminal renderer (wgpu, text shaping, font discovery) ([README](crates/render/README.md)) |
-| `crates/netsim` | `baud-netsim`: network simulator and sync protocol bench ([README](crates/netsim/README.md)) |
-| `apps/` | Native UI shells: [Linux](apps/linux), [macOS and iOS](apps/macos-ios), [Android](apps/android), [Windows](apps/windows) |
-| `design/` | Design tokens and terminal themes |
-| `spec/` | Wire protocol and OSC 7501/7577 documentation, test vectors |
-| `packaging/` | Build recipes (distro packaging lives in separate repos) |
+- **Nothing is lost when you disconnect.** Sessions, tabs and splits live in
+  the server. Close the app or lose the network, and your programs keep
+  running.
+- **It shows which program needs you.** Programs can report that they are
+  working, done or blocked, and only a blocked one interrupts you.
+- **Other machines, securely.** Reach them through ssh, or pair a device and
+  connect directly over QUIC. There is no network access without a key.
+- **Scriptable.** The `baud` command runs, reads and types into terminals, with
+  JSON output and dependable exit codes.
 
-## Building
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/linux-picker-dark.png">
+  <img src="docs/images/linux-picker-light.png" alt="The session picker, with the session that needs an answer first, then the other sessions and common actions">
+</picture>
 
-Rust stable is pinned in `rust-toolchain.toml`.
+## Status
+
+Baud is in early development: there is no release yet, and things still
+change. Linux comes first. The [milestones](https://github.com/mateusrodrigues/baud/milestones)
+show what is next.
+
+| Platform | App | Server and `baud` command |
+|---|---|---|
+| Linux | 🚧 In progress: [usable, built from source](apps/linux) (GTK 4) | 🚧 In progress: usable |
+| macOS | ⬜ To do (SwiftUI) | 🚧 In progress: builds and passes its tests |
+| Windows | ⬜ To do (WinUI 3) | ⬜ To do |
+| iOS and iPadOS | ⬜ To do (SwiftUI) | – |
+| Android | ⬜ To do (Jetpack Compose) | – |
+| FreeBSD | – | 🚧 In progress: builds and passes its tests |
+
+## Build and run
+
+You need [Rust](https://rustup.rs) and a C compiler. The Linux app also needs
+GTK 4.14 and libadwaita 1.5 or later:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# Sync protocol CI gate (LAN and 3G, about 1-2 min)
-cargo run --release -p baud-netsim --example sync_bench -- --gate
-# Full suite (~15 min)
-cargo run --release -p baud-netsim --example sync_bench
-# Subset
-cargo run --release -p baud-netsim --example sync_bench -- --only lan,3g --scenario typing,interrupt,mixed
+sudo apt install build-essential libgtk-4-dev libadwaita-1-dev   # Debian, Ubuntu
+sudo dnf install gcc gtk4-devel libadwaita-devel                 # Fedora
 ```
 
-Static Linux builds for trying Baud (tarball, deb, rpm), how to verify their
-signatures, and how to build them yourself: [packaging/linux](packaging/linux).
+Start the server, then the app:
+
+```sh
+git clone https://github.com/mateusrodrigues/baud
+cd baud
+cargo run --release -p baud-server   # leave it running
+cargo run --release -p baud-gtk      # in another terminal
+```
+
+On macOS, or without the app, use a session from the terminal you are in:
+
+```sh
+cargo run --release -p baud-cli -- session create --label work
+cargo run --release -p baud-cli -- attach work     # Ctrl-\ detaches
+```
+
+More on the [Linux app](apps/linux), the [`baud` command](crates/cli),
+[running the server with systemd](packaging/systemd) and
+[building Linux packages](packaging/linux).
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has how the repository is laid out, how to
+test a change and what a pull request needs. Report security problems as
+[SECURITY.md](SECURITY.md) says, not in a public issue.
 
 ## License
 
