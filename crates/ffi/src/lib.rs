@@ -5,8 +5,9 @@
 //! paired with ([`paired_servers`]), and a connection to one that reports
 //! its state and sessions ([`ServerClient`]).
 //!
-//! Text that a program or another client chose (titles, labels) is made
-//! safe to show here, so no shell can forget to.
+//! Text that a program, another client or the server chose (titles, labels,
+//! why a connection failed) is made safe to show here, so no shell can
+//! forget to.
 
 use std::sync::Arc;
 
@@ -23,6 +24,9 @@ uniffi::setup_scaffolding!("baud");
 
 /// The longest name handed to a shell, in characters.
 const MAX_NAME: usize = 200;
+
+/// The longest reason handed to a shell, in characters.
+const MAX_REASON: usize = 300;
 
 /// Why something couldn't be done.
 #[derive(Debug, PartialEq, Eq, uniffi::Error)]
@@ -102,8 +106,13 @@ impl From<connection::ConnectionState> for ConnectionState {
         match state {
             Core::Connecting => Self::Connecting,
             Core::Connected => Self::Connected,
-            Core::Reconnecting { reason } => Self::Reconnecting { reason },
-            Core::Offline { reason, retrying } => Self::Offline { reason, retrying },
+            Core::Reconnecting { reason } => Self::Reconnecting {
+                reason: sanitize(&reason, MAX_REASON),
+            },
+            Core::Offline { reason, retrying } => Self::Offline {
+                reason: sanitize(&reason, MAX_REASON),
+                retrying,
+            },
         }
     }
 }
@@ -240,7 +249,7 @@ impl ServerClient {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
     use std::time::Duration;
 
     use baud_client_core::connection::DialError;
@@ -288,7 +297,36 @@ mod tests {
         drop(client);
         // The client lets go of the listener, so an app's isn't leaked.
         while states.recv_timeout(Duration::from_secs(10)).is_ok() {}
-        assert!(states.try_recv().is_err());
+        assert_eq!(states.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn why_a_connection_failed_is_made_safe_to_show() {
+        // A server's own words can be in it.
+        let reason = format!("no\u{202e}\u{2028}{}", "x".repeat(MAX_REASON));
+        let safe = sanitize(&reason, MAX_REASON);
+        assert!(!safe.contains(['\u{202e}', '\u{2028}']));
+        assert!(safe.chars().count() <= MAX_REASON);
+        let lost = connection::ConnectionState::Reconnecting {
+            reason: reason.clone(),
+        };
+        assert_eq!(
+            ConnectionState::from(lost),
+            ConnectionState::Reconnecting {
+                reason: safe.clone()
+            }
+        );
+        let offline = connection::ConnectionState::Offline {
+            reason,
+            retrying: true,
+        };
+        assert_eq!(
+            ConnectionState::from(offline),
+            ConnectionState::Offline {
+                reason: safe,
+                retrying: true
+            }
+        );
     }
 
     #[test]

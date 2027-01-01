@@ -175,8 +175,8 @@ Push relay and distro packaging live in separate repos.
   UniFFI: the servers this device has paired with, and a connection to one
   that reports its state and sessions to a listener. The WinUI 3 app uses it
   through uniffi-bindgen-cs, which supports one UniFFI version per release, so
-  `uniffi` is pinned to that (see `apps/windows/README.md`). Names that
-  programs choose are made safe to show here.
+  `uniffi` is pinned to that (see `apps/windows/README.md`). Text from
+  programs and servers is made safe to show here.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
   control plane: `run`, `wait`, `capture`, `send`, `events`,
   `api list|describe|call`, the `session` verbs, `devices` and

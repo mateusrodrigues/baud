@@ -72,7 +72,8 @@ fn reach(address: &str) -> Result<(), Error> {
             Name::Exactly("server"),
         )
         .map(|_| QuicDialer::new(servers, "server", software()).connect());
-    std::fs::remove_dir_all(&dir)?;
+    // Not there if nothing could be saved, which `said` then tells.
+    let _ = std::fs::remove_dir_all(&dir);
     match said? {
         Err(ConnectError::Failed { fatal: true, .. }) => {
             println!("a server answers there");
