@@ -2,19 +2,18 @@
 //! client's device key where no OS keystore holds it.
 //!
 //! The file is one line: a [`Kind`]'s name, `ed25519`, then the 32-byte
-//! secret seed in lowercase hex. It is created on first use with mode 0600:
-//! written in full to a temporary file next to it, then linked into place,
-//! so a crash or a full disk never leaves a partial key. Loading refuses a
-//! file another user owns or that group or others can read or write, and a
-//! key of another kind. [`replace`] writes a new key the same way and
-//! renames it over the old one.
+//! secret seed in lowercase hex. It is created on first use, for this user
+//! only (mode 0600, or an ACL on Windows; see [`baud_private_file`]): written
+//! in full to a temporary file next to it, then linked into place, so a crash
+//! or a full disk never leaves a partial key. Loading refuses a file that
+//! another user owns or can open, and a key of another kind. [`replace`]
+//! writes a new key the same way and renames it over the old one.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rustix::fs::OFlags;
+use baud_private_file::{self as private_file, Others, Refused};
 use zeroize::Zeroizing;
 
 use crate::{KeyAlgorithm, SigningKey};
@@ -47,24 +46,17 @@ impl Kind {
 
 /// Loads the key at `path`, creating a new one if there is none.
 pub fn load_or_create(path: &Path, kind: Kind) -> io::Result<SigningKey> {
-    match open(path) {
+    match private_file::open(path) {
         Ok(file) => load(path, kind, file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => match create(path, kind) {
             // Someone else created it meanwhile: use that one.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => load(path, kind, open(path)?),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                load(path, kind, private_file::open(path)?)
+            }
             created => created,
         },
         Err(e) => Err(e),
     }
-}
-
-/// Opens for reading without blocking, so a FIFO in the key's place can't
-/// hang the caller; `load` refuses anything but a regular file.
-fn open(path: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32)
-        .open(path)
 }
 
 fn load(path: &Path, kind: Kind, file: File) -> io::Result<SigningKey> {
@@ -74,20 +66,10 @@ fn load(path: &Path, kind: Kind, file: File) -> io::Result<SigningKey> {
             format!("{} {}: {why}", kind.name(), path.display()),
         )
     };
-    let meta = file.metadata()?;
-    let euid = rustix::process::geteuid().as_raw();
-    if !meta.is_file() {
-        return Err(invalid(&"not a regular file"));
-    }
-    if meta.uid() != euid {
-        return Err(invalid(&format!("owned by uid {}, not {euid}", meta.uid())));
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err(invalid(&format!(
-            "mode {:o}: other users can reach it; it must be 0600",
-            meta.mode() & 0o7777
-        )));
-    }
+    private_file::check(&file, Others::Nothing).map_err(|e| match e {
+        Refused::Io(e) => e,
+        Refused::Untrusted(why) => invalid(&why),
+    })?;
     let mut text = Zeroizing::new(String::new());
     file.take(256).read_to_string(&mut text)?;
     let hex = text
@@ -146,11 +128,7 @@ fn write_new(path: &Path, kind: Kind, place: Place) -> io::Result<SigningKey> {
     let mut tmp_name = name.to_os_string();
     tmp_name.push(format!(".tmp.{:016x}", u64::from_le_bytes(suffix)));
     let tmp = dir.join(tmp_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut file = private_file::create_new(&tmp)?;
     // From here the temporary file is this call's to remove.
     let written = (|| {
         file.write_all(line.as_bytes())?;
@@ -163,7 +141,7 @@ fn write_new(path: &Path, kind: Kind, place: Place) -> io::Result<SigningKey> {
     })();
     let _ = std::fs::remove_file(&tmp);
     written?;
-    File::open(dir)?.sync_all()?;
+    private_file::sync_dir(dir)?;
     Ok(key)
 }
 
@@ -187,7 +165,6 @@ fn decode_hex(hex: &str) -> Option<Zeroizing<[u8; 32]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("baud-key-file-{}-{name}", std::process::id()));
@@ -196,13 +173,41 @@ mod tests {
         dir
     }
 
+    /// Whether nobody else can open the file.
+    fn is_private(path: &Path) -> bool {
+        let file = private_file::open(path).unwrap();
+        private_file::check(&file, Others::Nothing).is_ok()
+    }
+
+    fn names_in(dir: &Path) -> Vec<std::ffi::OsString> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        entries.map(|e| e.unwrap().file_name()).collect()
+    }
+
+    #[cfg(unix)]
+    fn let_others_read(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// `*S-1-1-0` is everyone, whatever the system's language.
+    #[cfg(windows)]
+    fn let_others_read(path: &Path) {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
     #[test]
     fn created_once_then_loaded() {
         let dir = scratch("roundtrip");
         let path = dir.join("host_key");
         let a = load_or_create(&path, Kind::Host).unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(is_private(&path));
+        assert_eq!(names_in(&dir), ["host_key"]);
         let b = load_or_create(&path, Kind::Host).unwrap();
         assert_eq!(a.public_key(), b.public_key());
         assert_eq!(a.algorithm(), KeyAlgorithm::Ed25519);
@@ -232,27 +237,16 @@ mod tests {
         assert_ne!(old.public_key(), new.public_key());
         let loaded = load_or_create(&path, Kind::Host).unwrap();
         assert_eq!(loaded.public_key(), new.public_key());
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["host_key"]);
+        assert!(is_private(&path));
+        assert_eq!(names_in(&dir), ["host_key"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn leaves_no_temporary_file_and_refuses_a_fifo() {
-        let dir = scratch("tmp");
+    fn refuses_a_fifo() {
+        let dir = scratch("fifo");
         let path = dir.join("host_key");
-        load_or_create(&path, Kind::Host).unwrap();
-        let names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["host_key"]);
-        std::fs::remove_file(&path).unwrap();
         let made = std::process::Command::new("mkfifo")
             .arg(&path)
             .status()
@@ -267,11 +261,17 @@ mod tests {
     fn refuses_a_readable_or_malformed_file() {
         let dir = scratch("refuse");
         let path = dir.join("host_key");
-        load_or_create(&path, Kind::Host).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let write = |key: &str| {
+            let _ = std::fs::remove_file(&path);
+            let mut file = private_file::create_new(&path).unwrap();
+            writeln!(file, "baud-host-key ed25519 {key}").unwrap();
+        };
+        let good = "07".repeat(32);
+        write(&good);
+        assert!(load_or_create(&path, Kind::Host).is_ok());
+        let_others_read(&path);
         assert!(load_or_create(&path, Kind::Host).is_err());
-        std::fs::write(&path, "baud-host-key ed25519 zz\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write("zz");
         assert!(load_or_create(&path, Kind::Host).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

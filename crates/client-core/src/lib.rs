@@ -31,12 +31,10 @@ pub mod connection;
 pub mod engine;
 mod ids;
 pub mod link;
-#[cfg(unix)]
 pub mod pairing;
 pub mod pane;
 pub mod preedit;
 pub mod reading;
-#[cfg(unix)]
 pub mod servers;
 pub mod session;
 pub mod status;

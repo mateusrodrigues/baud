@@ -24,8 +24,8 @@ Commands:
           test, then the target's extra gates
 
 Targets (default: all):
-  server  baud-server, baud-proto, baud-osc, baud-auth, baud-transport,
-          baud-cli
+  server  baud-server, baud-proto, baud-osc, baud-auth, baud-private-file,
+          baud-transport, baud-cli
   core    baud-client-core, baud-ffi, baud-vt, baud-proto
   render  baud-render (its GPU tests skip without an adapter unless
           BAUD_REQUIRE_GPU is set)
@@ -112,6 +112,7 @@ impl Target {
                 "baud-proto",
                 "baud-osc",
                 "baud-auth",
+                "baud-private-file",
                 "baud-transport",
                 "baud-cli",
             ]),

@@ -18,7 +18,6 @@ use crate::connection::DialError;
 
 #[cfg(unix)]
 pub mod local;
-#[cfg(unix)]
 pub mod quic;
 pub mod ssh;
 
