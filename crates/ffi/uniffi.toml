@@ -1,0 +1,3 @@
+[bindings.csharp]
+namespace = "Baud.Core"
+global_methods_class_name = "BaudCore"

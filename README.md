@@ -33,7 +33,7 @@ show what is next.
 |---|---|---|
 | Linux | 🚧 In progress: [usable, built from source](apps/linux) (GTK 4) | 🚧 In progress: usable |
 | macOS | ⬜ To do (SwiftUI) | 🚧 In progress: builds and passes its tests |
-| Windows | ⬜ To do (WinUI 3) | ⬜ To do |
+| Windows | 🚧 In progress: [a first trial](apps/windows) (WinUI 3) | ⬜ To do |
 | iOS and iPadOS | ⬜ To do (SwiftUI) | – |
 | Android | ⬜ To do (Jetpack Compose) | – |
 | FreeBSD | – | 🚧 In progress: builds and passes its tests |
