@@ -112,9 +112,11 @@ Push relay and distro packaging live in separate repos.
   from one screen to the next; every shell maps both to its platform.
   `pairing` pairs this device with a server from its link or words, and
   `servers` keeps this device's key and the servers it has paired with
-  (0600 files in the per-machine state directory). Its tests run a client
-  against a daemon started in the test process. Feature `ghostty` switches
-  it to libghostty-vt.
+  (files only the user can open, in the per-machine state directory). All
+  of it but `link::local` builds on Windows. Its tests run a client
+  against a daemon started in the test process (Unix only), and
+  `tests/network.rs` pairs and connects on every platform, with a stand-in
+  for the server. Feature `ghostty` switches it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the `session.*` methods (create, close, split, focus, label, move), the
@@ -150,6 +152,10 @@ Push relay and distro packaging live in separate repos.
   reader for it (`ssh_file`: sshd-style owner and mode checks, never as
   root) and the merge of the two files (`trust`), with cargo-fuzz targets
   in `crates/auth/fuzz` (its own workspace, nightly; see its README).
+- `crates/private-file` (`baud-private-file`): files and directories that
+  only this user can open, for keys and the list of paired servers: creates
+  them so, and checks an open file's owner and who else can reach it. Modes
+  on Unix, ACLs on Windows.
 - `crates/transport` (`baud-transport`): the network transport shared by
   server and clients: mutual TLS 1.3 with RFC 7250 raw public keys on
   aws-lc-rs, the pinning verifiers (Ed25519 and P-256 only), the rustls
@@ -323,10 +329,11 @@ rather than skip without an adapter, on `crates/render/**` and
 and libadwaita, the oldest the app supports, with lavapipe the same way,
 on `apps/linux/**` and the crates it depends on), `vt-ghostty` (the six ghostty commands above,
 on `crates/vt/**`, `crates/server/**`, `crates/client-core/**`,
-`crates/proto/**`, `crates/osc/**`, `crates/auth/**` and
-`crates/transport/**`), `xtask` (clippy and tests for
-xtask itself) and `fuzz` (each cargo-fuzz target in `crates/auth/fuzz` for
-10 minutes on a pinned nightly, on `crates/auth/**`). On macOS: `macos` (`cargo xtask ci server`, `cargo xtask
+`crates/proto/**`, `crates/osc/**`, `crates/auth/**`,
+`crates/private-file/**` and `crates/transport/**`), `xtask` (clippy and
+tests for xtask itself) and `fuzz` (each cargo-fuzz target in
+`crates/auth/fuzz` for 10 minutes on a pinned nightly, on `crates/auth/**`
+and `crates/private-file/**`). On macOS: `macos` (`cargo xtask ci server`, `cargo xtask
 ci core` and `cargo xtask ci render`, each on its own target's paths) and `vt-ghostty-macos` (the same
 six ghostty commands, on the same paths). On Windows: `windows` (the same
 three targets as `macos`; the daemon, the CLI and their tests are Unix only
@@ -335,8 +342,8 @@ and build to nothing there). On FreeBSD: `freebsd` runs
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,
 with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
-runs on server, proto, osc, auth, transport and vt changes, for the real
-server's sync gate. `dist` calls the reusable `dist.yml` on
+runs on server, proto, osc, auth, private-file, transport and vt changes, for
+the real server's sync gate. `dist` calls the reusable `dist.yml` on
 `packaging/linux/**`, `packaging/systemd/**` and the dist and release
 workflows: it builds the Linux dogfood artifacts for x86_64 and aarch64
 (each on its own native runner), smoke-tests the tarball, the deb on Ubuntu

@@ -17,7 +17,6 @@ pub mod authorized_keys;
 mod base64;
 pub mod fingerprint;
 pub mod key;
-#[cfg(unix)]
 pub mod key_file;
 pub mod pairing;
 pub mod scope;

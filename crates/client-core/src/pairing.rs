@@ -113,13 +113,24 @@ pub fn join(
 
 /// What to call this device: its host name, made to fit a label's rules.
 pub fn this_device() -> String {
-    let name = rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned();
+    let name = host_name();
     let name = name.trim().trim_end_matches(".local");
     match Label::new(name) {
         Ok(label) => label.as_str().to_owned(),
         Err(_) => "Baud client".to_owned(),
     }
+}
+
+#[cfg(unix)]
+fn host_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Windows sets it for every process.
+#[cfg(windows)]
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }

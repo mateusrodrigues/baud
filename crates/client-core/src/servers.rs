@@ -2,7 +2,8 @@
 //! key, and the servers it has paired with, their host keys and addresses.
 //!
 //! Both are files in one directory, the client's part of this machine's
-//! state directory (`<state base>/hosts/<machine key>/client`, see
+//! state directory (`<state base>/hosts/<machine key>/client`, or on Windows
+//! `%LocalAppData%\baud\client`, which never leaves the machine; see
 //! [`baud_proto::local`]), so every client on the machine shares them and
 //! two machines with one home directory don't share a key:
 //!
@@ -13,19 +14,19 @@
 //! The host keys in `servers.json` are the pins that decide which server a
 //! client trusts, so it is only read if it belongs to this user and nobody
 //! else can write to it. A file that can't be read, or that a newer version
-//! wrote, is an error: it is never replaced with an empty one. Both files
-//! are 0600 in a 0700 directory. Moving the key into the OS keystore comes
-//! later.
+//! wrote, is an error: it is never replaced with an empty one. Only this
+//! user can open the files or their directory ([`baud_private_file`]).
+//! Moving the key into the OS keystore comes later.
 
 use std::fmt;
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use baud_auth::key_file::{self, Kind};
 use baud_auth::pairing::Address;
 use baud_auth::{PublicKey, SigningKey};
+use baud_private_file::{self as private_file, Others, Refused};
 use baud_proto::local;
 use baud_transport::rotation::Rotation;
 use serde::{Deserialize, Serialize};
@@ -130,8 +131,13 @@ impl Servers {
     pub fn of_this_user() -> Result<Self, StoreError> {
         let base =
             local::state_base_from(&|key| std::env::var_os(key)).ok_or(StoreError::NoDirectory)?;
-        let machine = local::machine_key().ok_or(StoreError::NoDirectory)?;
-        Ok(Self::at(local::host_dir(&base, &machine).join("client")))
+        let state = if cfg!(windows) {
+            base
+        } else {
+            let machine = local::machine_key().ok_or(StoreError::NoDirectory)?;
+            local::host_dir(&base, &machine)
+        };
+        Ok(Self::at(state.join("client")))
     }
 
     /// Those in `dir`, which is created when something is saved.
@@ -275,23 +281,14 @@ impl Servers {
     }
 
     fn make_dir(&self) -> Result<(), StoreError> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| StoreError::Io(self.dir.clone(), e))
+        private_file::create_dir_all(&self.dir).map_err(|e| StoreError::Io(self.dir.clone(), e))
     }
 
     /// Waits for whoever else is changing the servers. Released on drop.
     fn lock(&self) -> Result<File, StoreError> {
         self.make_dir()?;
         let path = self.dir.join(LOCK);
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
+        private_file::open_or_create(&path)
             .and_then(|file| file.lock().map(|()| file))
             .map_err(|e| StoreError::Io(path, e))
     }
@@ -317,17 +314,13 @@ impl Servers {
         let tmp = self.dir.join(format!("{SERVERS}.tmp"));
         let written = match std::fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
+            _ => private_file::create_new(&tmp)
                 .and_then(|mut file| {
                     file.write_all(text.as_bytes())?;
                     file.sync_all()
                 })
                 .and_then(|()| std::fs::rename(&tmp, &path))
-                .and_then(|()| File::open(&self.dir)?.sync_all()),
+                .and_then(|()| private_file::sync_dir(&self.dir)),
         };
         written.map_err(|e| StoreError::Io(path, e))
     }
@@ -336,29 +329,17 @@ impl Servers {
 /// The file's text, or `None` if there is no file.
 fn read(path: &Path) -> Result<Option<String>, StoreError> {
     let io_error = |e| StoreError::Io(path.to_owned(), e);
-    // Non-blocking, so something else in its place can't hang the open.
-    let file = match File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match private_file::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         opened => opened.map_err(io_error)?,
     };
-    let meta = file.metadata().map_err(io_error)?;
-    let euid = rustix::process::geteuid().as_raw();
-    let bad = |why: &str| Err(StoreError::Bad(path.to_owned(), why.to_owned()));
-    if !meta.is_file() {
-        return bad("not a regular file");
-    }
-    if meta.uid() != euid {
-        return bad("it belongs to another user; not trusting it");
-    }
-    if meta.mode() & 0o022 != 0 {
-        return bad("other users can write to it; run chmod go-w on it");
-    }
-    if meta.len() > MAX_LEN {
-        return bad("too large");
+    let bad = |why: String| StoreError::Bad(path.to_owned(), why);
+    private_file::check(&file, Others::Read).map_err(|e| match e {
+        Refused::Io(e) => io_error(e),
+        Refused::Untrusted(why) => bad(why),
+    })?;
+    if file.metadata().map_err(io_error)?.len() > MAX_LEN {
+        return Err(bad("too large".into()));
     }
     let mut text = String::new();
     file.take(MAX_LEN)
@@ -440,7 +421,6 @@ fn free_name(wanted: &str, servers: &[SavedServer]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use baud_auth::KeyAlgorithm;
@@ -471,6 +451,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    fn let_others_write(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o620)).unwrap();
+    }
+
+    /// `*S-1-1-0` is everyone, whatever the system's language.
+    #[cfg(windows)]
+    fn let_others_write(path: &Path) {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
 
     fn key() -> PublicKey {
@@ -517,10 +514,8 @@ mod tests {
                 addresses
             }
         );
-        for (path, mode) in [(dir.file(), 0o600), (dir.0.join("state/client"), 0o700)] {
-            let have = std::fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(have & 0o777, mode);
-        }
+        let file = private_file::open(&dir.file()).unwrap();
+        private_file::check(&file, Others::Nothing).unwrap();
         // The same device key each time.
         let first = servers.device_key().unwrap();
         assert_eq!(
@@ -688,8 +683,7 @@ mod tests {
         }
         std::fs::write(dir.file(), &good).unwrap();
         assert_eq!(names(&servers), ["desk"]);
-        let writable = std::fs::Permissions::from_mode(0o620);
-        std::fs::set_permissions(dir.file(), writable).unwrap();
+        let_others_write(&dir.file());
         assert!(matches!(servers.list(), Err(StoreError::Bad(..))));
     }
 
