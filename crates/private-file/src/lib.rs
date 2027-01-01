@@ -194,20 +194,25 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
     }
 
+    /// Windows' own view of who has access: one entry, with full access.
+    #[cfg(windows)]
+    fn assert_one_entry(path: &Path) {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(listed.matches(":(").count(), 1, "{listed}");
+        assert!(listed.contains("(F)"), "{listed}");
+    }
+
     #[cfg(windows)]
     #[test]
     fn refuses_what_others_can_reach() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         create_new(&path).unwrap();
-        // Windows' own view: one entry, and it isn't inherited.
-        let listed = std::process::Command::new("icacls")
-            .arg(&path)
-            .output()
-            .unwrap();
-        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-        assert_eq!(listed.matches(":(").count(), 1, "{listed}");
-        assert!(listed.contains(":(F)"), "{listed}");
+        assert_one_entry(&path);
 
         icacls(&path, &["/grant", "*S-1-1-0:R"]);
         refused(&path, Others::Nothing);
@@ -223,7 +228,10 @@ mod tests {
     }
 
     /// What others get from the directory above doesn't reach what is made
-    /// in it, and a file made there by other means is as private.
+    /// in it, and a file made there by other means has the same one entry.
+    /// Its owner may be another, so it isn't checked for that: an elevated
+    /// process makes files that belong to the Administrators group, unless
+    /// it says otherwise, as this crate does.
     #[cfg(windows)]
     #[test]
     fn inherits_nothing_and_passes_its_own_on() {
@@ -240,7 +248,7 @@ mod tests {
         create_dir_all(&inner).unwrap();
         let plain = inner.join("plain");
         std::fs::write(&plain, b"").unwrap();
-        check(&open(&plain).unwrap(), Others::Nothing).unwrap();
+        assert_one_entry(&plain);
     }
 
     #[cfg(windows)]
