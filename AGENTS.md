@@ -116,7 +116,9 @@ Push relay and distro packaging live in separate repos.
   of it but `link::local` builds on Windows. Its tests run a client
   against a daemon started in the test process (Unix only), and
   `tests/network.rs` pairs and connects on every platform, with a stand-in
-  for the server. Feature `ghostty` switches it to libghostty-vt.
+  for the server. The `remote` example pairs with a real server and checks
+  a connection to it, for platforms with no app or CLI yet. Feature
+  `ghostty` switches it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the `session.*` methods (create, close, split, focus, label, move), the
