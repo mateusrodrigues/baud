@@ -155,6 +155,18 @@ pub fn open_journal(path: &Path) -> Result<File, PersistError> {
     Ok(file)
 }
 
+/// Cuts a journal to its first `len` bytes. It opens the file itself, because
+/// Windows does not let a handle opened for appending shorten it.
+pub fn truncate_journal(path: &Path, len: u64) -> Result<(), PersistError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io_err(path))?;
+    file.set_len(len)
+        .and_then(|()| file.sync_all())
+        .map_err(io_err(path))
+}
+
 /// Reads a journal. What a crash in the middle of an append leaves ends it:
 /// a frame cut short by the end of the file, a last frame failing its
 /// checksum, or zeros where the rest of a frame should be (a file extended

@@ -240,10 +240,7 @@ impl Store {
             Some(good_len) => {
                 let journal = file::open_journal(&journal_path)?;
                 if recovery.torn_bytes_discarded > 0 {
-                    journal
-                        .set_len(good_len)
-                        .and_then(|()| journal.sync_all())
-                        .map_err(io_err(&journal_path))?;
+                    file::truncate_journal(&journal_path, good_len)?;
                 }
                 (journal, good_len)
             }
