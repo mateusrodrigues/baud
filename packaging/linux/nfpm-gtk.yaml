@@ -28,7 +28,8 @@ description: |-
 # What the binary links (build-gtk.sh checks the list), and a Vulkan driver,
 # which it draws with: Mesa's works without a GPU too. fontconfig and the
 # Vulkan loader are loaded at run time; GTK depends on both, but the app
-# doesn't count on that.
+# doesn't count on that. GTK also loads the GLES library at run time, and ends
+# the app if it isn't there: Debian's GTK depends on it, Fedora's doesn't.
 overrides:
   deb:
     depends:
@@ -49,6 +50,7 @@ overrides:
       - libadwaita >= 1.5
       - fontconfig
       - vulkan-loader
+      - libglvnd-gles
     recommends:
       - baud
       - mesa-vulkan-drivers

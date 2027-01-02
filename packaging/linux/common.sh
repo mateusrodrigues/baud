@@ -60,8 +60,10 @@ export LIBGHOSTTY_VT_SYS_OPTIMIZE="${LIBGHOSTTY_VT_SYS_OPTIMIZE:-ReleaseSafe}"
 # with the version as tagged: nfpm's own would carry Debian's and Fedora's
 # 0.1.0~dogfood.1, and GitHub renames release assets whose names have
 # special characters, which would break SHA256SUMS. The package metadata
-# keeps the ~.
+# keeps the ~. Those of an earlier version go, so that the directory has one
+# of each to install.
 packages() {
+	rm -f "$dist/$1"_*"_$pkg_arch.deb" "$dist/$1"-[0-9]*".$arch.rpm"
 	for pkg in "deb $1_${version}_$pkg_arch.deb" "rpm $1-$version.$arch.rpm"; do
 		file=${pkg#* }
 		echo "==> $dist/$file"

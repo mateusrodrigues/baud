@@ -23,9 +23,12 @@ echo "==> $PRETTY_NAME"
 if command -v apt-get >/dev/null; then
 	export DEBIAN_FRONTEND=noninteractive
 	apt-get update -q
+	# The directory may have the packages of both architectures.
+	arch=$(dpkg --print-architecture)
+	set -- "$dist"/baud_*_"$arch".deb "$dist"/baud-gtk_*_"$arch".deb
 	old=$(mktemp -d)
 	chmod 755 "$old"
-	for deb in "$dist"/baud_*.deb "$dist"/baud-gtk_*.deb; do
+	for deb in "$@"; do
 		name=$(dpkg-deb -f "$deb" Package)
 		version=$(dpkg-deb -f "$deb" Version)
 		# The same package from a commit a second older, or for a tag's
@@ -44,8 +47,8 @@ if command -v apt-get >/dev/null; then
 	done
 	apt-get install -y -q "$old/baud.deb" "$old/baud-gtk.deb"
 	# A person's `apt install`: it would refuse a downgrade.
-	apt-get install -y -q "$dist"/baud_*.deb "$dist"/baud-gtk_*.deb
-	for deb in "$dist"/baud_*.deb "$dist"/baud-gtk_*.deb; do
+	apt-get install -y -q "$@"
+	for deb in "$@"; do
 		name=$(dpkg-deb -f "$deb" Package)
 		want=$(dpkg-deb -f "$deb" Version)
 		# shellcheck disable=SC2016 # dpkg-query's own variable
@@ -61,7 +64,8 @@ else
 	# dnf installs a local package without an OpenPGP signature (with a
 	# warning); plain `rpm -i` refuses it on Fedora 45's rpm unless given
 	# --nosignature.
-	dnf install -y -q "$dist"/baud-[0-9]*.rpm "$dist"/baud-gtk-[0-9]*.rpm
+	arch=$(uname -m)
+	dnf install -y -q "$dist"/baud-[0-9]*."$arch".rpm "$dist"/baud-gtk-[0-9]*."$arch".rpm
 	rpm -q mesa-vulkan-drivers || die "the app brought no Vulkan driver"
 	dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon xwininfo
 	rpm -ql baud baud-gtk
