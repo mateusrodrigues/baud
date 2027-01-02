@@ -1,4 +1,5 @@
-# deb and rpm packages of baud-server and the baud CLI, built by nfpm
+# deb and rpm packages of baud-server and the baud CLI (nfpm-gtk.yaml has
+# the Linux app's), built by nfpm
 # (https://nfpm.goreleaser.com) from the directory build.sh stages for the
 # tarball, which nfpm runs in: every src below is relative to it. build.sh
 # sets the variables below too; run it rather than nfpm.

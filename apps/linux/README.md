@@ -61,7 +61,13 @@ of the one the window shows.
 Not yet: servers reached through ssh, scaling a window sized for another
 client, and Flatpak packaging.
 
-## Running it
+## Installing it
+
+The `baud-gtk` package, a deb and an rpm, has the app with its launcher entry;
+`baud` has the server it shows. [packaging/linux](../../packaging/linux) has
+how to install and upgrade both from the latest build of `main`.
+
+## Building it
 
 It needs the GTK 4 and libadwaita development files: GTK 4.14 and
 libadwaita 1.5 (GNOME 46, as Ubuntu 24.04 has) or later.
@@ -292,11 +298,15 @@ that on its one connection per server (`host`), so notifications come once howev
 from sessions that no window shows.
 
 GNOME shows notifications only from apps it knows, by their desktop entry.
-Until there are packages, install it next to the program:
+The package has it. For a build from source without the package, install it
+next to the program, and remove it before installing the package, which it
+would hide:
 
 ```sh
 cargo build --release -p baud-gtk
 install -Dm755 target/release/baud-gtk ~/.local/bin/baud-gtk
+install -Dm644 -t ~/.local/share/icons/hicolor/scalable/apps \
+  apps/linux/data/icons/scalable/apps/io.github.mateusrodrigues.Baud.svg
 mkdir -p ~/.local/share/applications
 sed "s|^Exec=.*|Exec=$HOME/.local/bin/baud-gtk|" \
   apps/linux/data/io.github.mateusrodrigues.Baud.desktop \

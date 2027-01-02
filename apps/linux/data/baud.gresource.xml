@@ -4,6 +4,8 @@
   <gresource prefix="/io/github/mateusrodrigues/Baud">
     <file>style.css</file>
     <file>style-dark.css</file>
+    <file preprocess="xml-stripblanks">icons/scalable/apps/io.github.mateusrodrigues.Baud.svg</file>
+    <file preprocess="xml-stripblanks">icons/symbolic/apps/io.github.mateusrodrigues.Baud-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-blocked-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-done-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/status/baud-error-symbolic.svg</file>

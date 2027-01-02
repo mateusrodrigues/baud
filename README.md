@@ -31,7 +31,7 @@ show what is next.
 
 | Platform | App | Server and `baud` command |
 |---|---|---|
-| Linux | 🚧 In progress: [usable, built from source](apps/linux) (GTK 4) | 🚧 In progress: usable |
+| Linux | 🚧 In progress: [usable](apps/linux), with [packages of the latest build](packaging/linux) (GTK 4) | 🚧 In progress: usable |
 | macOS | ⬜ To do (SwiftUI) | 🚧 In progress: builds and passes its tests |
 | Windows | 🚧 In progress: [a first trial](apps/windows) (WinUI 3) | ⬜ To do |
 | iOS and iPadOS | ⬜ To do (SwiftUI) | – |
@@ -39,6 +39,9 @@ show what is next.
 | FreeBSD | – | 🚧 In progress: builds and passes its tests |
 
 ## Build and run
+
+For Linux, [packaging/linux](packaging/linux) has how to install the latest
+build as a deb or rpm instead.
 
 You need [Rust](https://rustup.rs) and a C compiler. The Linux app also needs
 GTK 4.14 and libadwaita 1.5 or later:
