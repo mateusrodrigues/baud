@@ -452,6 +452,7 @@ dependencies = [
  "baud-auth",
  "baud-proto",
  "quinn",
+ "quinn-proto",
  "rustls",
  "serde_json",
  "tokio",

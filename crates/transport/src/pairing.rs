@@ -334,7 +334,9 @@ fn client_config(
         .map_err(|e| e.to_string())?;
     tls.alpn_protocols = vec![PAIR_ALPN.to_vec()];
     tls.resumption = Resumption::disabled();
-    Ok(quinn::ClientConfig::new(Arc::new(quic_client_crypto(tls)?)))
+    let mut config = quinn::ClientConfig::new(Arc::new(quic_client_crypto(tls)?));
+    config.transport_config(Arc::new(crate::transport_config()));
+    Ok(config)
 }
 
 /// Pairs `device` with the server `invitation` came from, asking to be
@@ -357,7 +359,7 @@ pub async fn pair(
             label,
         )
         .await;
-        connection.close(close::NORMAL.into(), b"");
+        close::connection(&connection, close::NORMAL, b"");
         paired
     }
     .await;

@@ -491,10 +491,13 @@ impl Daemon {
         // connection threads.
         drop(rx);
         let listener = acceptor.join();
+        let threads = conns.close_all();
         if let Some(network) = &network {
             network.stop_accepting();
         }
-        conns.close_all();
+        for thread in threads {
+            let _ = thread.join();
+        }
         if let Some(network) = network {
             network.shutdown();
         }
@@ -622,9 +625,9 @@ impl Connections {
         Ok(())
     }
 
-    /// Ends every connection's transport, which ends its thread's read,
-    /// and waits for the threads.
-    fn close_all(&self) {
+    /// Ends every connection's transport, which ends its thread's read.
+    /// Returns the threads, to wait for.
+    fn close_all(&self) -> Vec<JoinHandle<()>> {
         let open = {
             let mut state = self.lock();
             state.closing = true;
@@ -633,9 +636,7 @@ impl Connections {
         for (close, _) in open.values() {
             close();
         }
-        for (_, (_, thread)) in open {
-            let _ = thread.join();
-        }
+        open.into_values().map(|(_, thread)| thread).collect()
     }
 }
 
