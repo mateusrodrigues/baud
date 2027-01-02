@@ -116,7 +116,9 @@ Push relay and distro packaging live in separate repos.
   of it but `link::local` builds on Windows. Its tests run a client
   against a daemon started in the test process (Unix only), and
   `tests/network.rs` pairs and connects on every platform, with a stand-in
-  for the server. Feature `ghostty` switches it to libghostty-vt.
+  for the server. The `remote` example pairs with a real server and checks
+  a connection to it, for platforms with no app or CLI yet. Feature
+  `ghostty` switches it to libghostty-vt.
 - `crates/proto` (`baud-proto`): wire protocol types. The control plane:
   the JSON-RPC envelope, error codes, methods (the handshake, introspection,
   the `session.*` methods (create, close, split, focus, label, move), the
@@ -169,8 +171,12 @@ Push relay and distro packaging live in separate repos.
   and pairing connections (`pairing`: their own ALPN, `baud-pair/1`, on
   which alone an unknown key passes the handshake, what binds the proofs to
   the connection, and the client's side).
-- `crates/ffi` (`baud-ffi`): bindings that expose the client core to native
-  shells.
+- `crates/ffi` (`baud-ffi`): the client core as native shells see it, through
+  UniFFI: the servers this device has paired with, and a connection to one
+  that reports its state and sessions to a listener. The WinUI 3 app uses it
+  through uniffi-bindgen-cs, which supports one UniFFI version per release, so
+  `uniffi` is pinned to that (see `apps/windows/README.md`). Text from
+  programs and servers is made safe to show here.
 - `crates/cli` (`baud-cli`): the `baud` binary, a client of the daemon's
   control plane: `run`, `wait`, `capture`, `send`, `events`,
   `api list|describe|call`, the `session` verbs, `devices` and
@@ -212,8 +218,6 @@ Push relay and distro packaging live in separate repos.
 - `crates/xtask` (`xtask`): the `cargo xtask` task runner (alias in
   `.cargo/config.toml`); `cargo xtask --help` lists commands and targets.
 
-`ffi` is still a stub.
-
 Outside the crates:
 
 - `apps/`: native UI shells (`linux/`, `macos-ios/`, `android/`, `windows/`).
@@ -247,6 +251,10 @@ Outside the crates:
   (`pair`).
   Building it needs the GTK 4 (4.14 or later) and libadwaita (1.5 or
   later) development files. See its README.
+  `apps/windows` (`Baud.csproj`, no workspace member) is the WinUI 3 app in
+  C#, so far a trial: one window with the sessions of every paired server
+  (`MainWindow`, `ServerView`). Its build runs cargo for `baud-ffi` and
+  generates the C# bindings. See its README.
 - `design/`: design tokens and terminal themes, generated per platform.
 - `docs/`: proposals, and the README's screenshots (`images/`, a light and a
   dark one of each). When an app's state or look changes, update the README's
@@ -297,6 +305,10 @@ cargo run -p baud-server
 cargo run -p baud-cli -- session list
 # The Linux app, on that server (needs GTK 4 and libadwaita dev files)
 cargo run -p baud-gtk
+# The Windows app (needs the .NET 10 SDK); the first line once, for the
+# generator of its bindings
+dotnet msbuild apps/windows -t:InstallBindgen
+dotnet run --project apps/windows
 # Render terminal output to a PNG offscreen (any GPU adapter, software ones
 # such as Mesa's lavapipe included); options at the top of the example
 cargo run -p baud-render --example render_png -- out.png
@@ -337,7 +349,9 @@ and `crates/private-file/**`). On macOS: `macos` (`cargo xtask ci server`, `carg
 ci core` and `cargo xtask ci render`, each on its own target's paths) and `vt-ghostty-macos` (the same
 six ghostty commands, on the same paths). On Windows: `windows` (the same
 three targets as `macos`; the daemon, the CLI and their tests are Unix only
-and build to nothing there). On FreeBSD: `freebsd` runs
+and build to nothing there) and `windows-app` (builds the WinUI 3 app, on
+`apps/windows/**`, `crates/ffi/**` and the crates that depends on). On
+FreeBSD: `freebsd` runs
 `cargo xtask ci server` in a FreeBSD VM (`vmactions/freebsd-vm`) on the
 server's paths, with `--features baud-server/ghostty`, then `cargo test -p
 baud-vt --features ghostty`: the server builds on libghostty-vt there too,

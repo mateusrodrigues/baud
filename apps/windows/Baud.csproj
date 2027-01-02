@@ -1,0 +1,73 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Baud</AssemblyName>
+    <RootNamespace>Baud</RootNamespace>
+    <Version>0.1.0</Version>
+    <!-- .NET 10 is the long-term support release. -->
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <!-- Windows 11: Mica, which the window's backdrop is. -->
+    <TargetPlatformMinVersion>10.0.22000.0</TargetPlatformMinVersion>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <UseWinUI>true</UseWinUI>
+    <!-- Runs from the build folder: no MSIX, nothing to install first but
+         .NET. -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- The generated bindings pass pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+  </ItemGroup>
+
+  <!-- The client core: cargo builds it, and uniffi-bindgen-cs writes the C#
+       that calls it. The generator's version goes with that of uniffi in
+       crates/ffi/Cargo.toml. -->
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</RepoRoot>
+    <CargoTargetDir>$(CARGO_TARGET_DIR)</CargoTargetDir>
+    <CargoTargetDir Condition="'$(CargoTargetDir)' == ''">$(RepoRoot)target</CargoTargetDir>
+    <CargoProfileDir>debug</CargoProfileDir>
+    <CargoProfileDir Condition="'$(Configuration)' == 'Release'">release</CargoProfileDir>
+    <CargoArgs Condition="'$(Configuration)' == 'Release'">--release</CargoArgs>
+    <CoreLibrary>$(CargoTargetDir)\$(CargoProfileDir)\baud_ffi.dll</CoreLibrary>
+    <BindgenVersion>v0.12.1+v0.32.2</BindgenVersion>
+    <BindgenRoot>$(RepoRoot)target\tools\uniffi-bindgen-cs-$(BindgenVersion)</BindgenRoot>
+    <Bindgen>$(BindgenRoot)\bin\uniffi-bindgen-cs.exe</Bindgen>
+  </PropertyGroup>
+
+  <Target Name="InstallBindgen">
+    <Exec Condition="!Exists('$(Bindgen)')" WorkingDirectory="$(RepoRoot)"
+          Command="cargo install uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bindgen-cs --tag $(BindgenVersion) --locked --root &quot;$(BindgenRoot)&quot;" />
+  </Target>
+
+  <Target Name="BuildCore" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="!Exists('$(Bindgen)')"
+           Text="The generator of the C# bindings isn't here. Install it into the repo's target folder with: dotnet msbuild apps/windows -t:InstallBindgen" />
+    <Exec Command="cargo build -p baud-ffi $(CargoArgs)" WorkingDirectory="$(RepoRoot)" />
+  </Target>
+
+  <Target Name="GenerateBindings" AfterTargets="BuildCore" Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="$(CoreLibrary);$(RepoRoot)crates\ffi\uniffi.toml;$(MSBuildProjectFullPath)"
+          Outputs="$(IntermediateOutputPath)core\baud.cs">
+    <Exec WorkingDirectory="$(RepoRoot)"
+          Command="&quot;$(Bindgen)&quot; --library &quot;$(CoreLibrary)&quot; --no-format --out-dir &quot;$(MSBuildProjectDirectory)\$(IntermediateOutputPath)core&quot;" />
+  </Target>
+
+  <Target Name="IncludeCore" AfterTargets="GenerateBindings">
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)core\baud.cs" Condition="Exists('$(IntermediateOutputPath)core\baud.cs')" />
+      <None Include="$(CoreLibrary)" Link="baud_ffi.dll" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+</Project>

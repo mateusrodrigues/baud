@@ -36,6 +36,7 @@ jobs:
       core: ${{ steps.filter.outputs.core }}
       render: ${{ steps.filter.outputs.render }}
       linux: ${{ steps.filter.outputs.linux }}
+      winapp: ${{ steps.filter.outputs.winapp }}
       netsim: ${{ steps.filter.outputs.netsim }}
       vt: ${{ steps.filter.outputs.vt }}
       xtask: ${{ steps.filter.outputs.xtask }}
@@ -89,6 +90,10 @@ jobs:
         # baud-transport), baud-proto and baud-render, so
         # `linux` matches those crates' directories.
         #
+        # The Windows app (apps/windows/) is built on baud-ffi, which depends
+        # on baud-client-core and baud-proto, so `winapp` matches those and
+        # what baud-client-core depends on.
+        #
         # `fuzz` is baud-auth's cargo-fuzz crate, which depends on baud-auth
         # alone (and so baud-private-file).
         #
@@ -106,6 +111,7 @@ jobs:
             [core]="crates/(client-core|ffi|vt|proto|osc|server|auth|private-file|transport)/"
             [render]="crates/(render|vt)/"
             [linux]="apps/linux/|crates/(client-core|proto|osc|auth|private-file|transport|vt|render)/"
+            [winapp]="apps/windows/|crates/(ffi|client-core|proto|osc|auth|private-file|transport|vt)/"
             [netsim]="crates/(netsim|server|proto|osc|auth|private-file|transport|vt)/"
             [vt]="crates/(vt|server|proto|osc|auth|private-file|transport|client-core)/"
             [xtask]="crates/xtask/"
@@ -373,6 +379,31 @@ jobs:
       - if: ${{ (success() || steps.server.outcome == 'failure' || steps.core.outcome == 'failure') && needs.changes.outputs.render == 'true' }}
         run: cargo xtask ci render
 
+  # The WinUI 3 app, warnings denied. Building it runs the generator of its
+  # bindings on baud-ffi and compiles what that writes, so it also checks
+  # that the interface still fits the app. The generator takes minutes to
+  # build and is cached under its version, which is in Baud.csproj.
+  windows-app:
+    needs: changes
+    if: needs.changes.outputs.winapp == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/tools
+          key: bindgen-${{ runner.os }}-${{ hashFiles('apps/windows/Baud.csproj') }}
+      - run: dotnet msbuild apps/windows -t:InstallBindgen
+      - run: dotnet build apps/windows
+
   # The libghostty-vt backend on macOS, as vt-ghostty does on Linux. The
   # macos job above only builds baud-vt's default (alacritty) backend, and
   # the macOS clients will ship on libghostty-vt, which links a Zig-built
@@ -475,7 +506,7 @@ jobs:
   # its paths didn't change. When you add a job, add it to `needs`.
   ci-ok:
     if: always()
-    needs: [changes, server, core, render, linux, netsim, vt-ghostty, xtask, fuzz, macos, windows, vt-ghostty-macos, freebsd, dist]
+    needs: [changes, server, core, render, linux, netsim, vt-ghostty, xtask, fuzz, macos, windows, windows-app, vt-ghostty-macos, freebsd, dist]
     runs-on: ubuntu-latest
     steps:
       - env:
