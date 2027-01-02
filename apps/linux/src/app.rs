@@ -2416,6 +2416,7 @@ impl AppWindow {
     fn about(&self) {
         adw::AboutDialog::builder()
             .application_name("Baud")
+            .application_icon(APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .website(env!("CARGO_PKG_REPOSITORY"))
             .license_type(gtk::License::MitX11)

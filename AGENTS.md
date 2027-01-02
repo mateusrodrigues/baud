@@ -266,10 +266,14 @@ Outside the crates:
   by `crates/server/tests/scopes.rs` (`BAUD_UPDATE_SCOPES=1` rewrites it).
 - `packaging/`: build recipes only; `systemd/` has the server's user units
   (service and socket activation) and the linger guidance, `launchd/` the
-  macOS LaunchAgent and its install script, `linux/` the dogfood builds:
-  static musl binaries on libghostty-vt (`build.sh`, through
-  cargo-zigbuild), deb and rpm (`nfpm.yaml`), CycloneDX SBOMs, and
-  `smoke-test.sh`.
+  macOS LaunchAgent and its install script, `linux/` the dogfood builds as
+  deb and rpm with CycloneDX SBOMs: the `baud` package, static musl binaries
+  on libghostty-vt (`build.sh`, through cargo-zigbuild; `nfpm.yaml`), the
+  `baud-gtk` package, the app on the system's GTK, with the desktop entry,
+  icons and metadata in `apps/linux/data` (`build-gtk.sh`, `nfpm-gtk.yaml`),
+  the version both get (`common.sh`: without a tag, one that sorts by the
+  commit's time), and the smoke tests, run on the installed packages in clean
+  containers (`install-test.sh`).
 - `spikes/` (none at the moment): throwaway prototypes that answer a
   question with tests, each its own workspace outside the root one, deleted
   once what they found is ported into the crates.
@@ -331,6 +335,10 @@ cargo test -p baud-client-core --features ghostty
 # packaging/linux/README.md)
 packaging/linux/build.sh x86_64
 packaging/linux/smoke-test.sh target/x86_64-unknown-linux-musl/release
+# The app's packages (natively, on Ubuntu 24.04), then all of them as a
+# person would install them
+packaging/linux/build-gtk.sh
+docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:24.04 packaging/linux/install-test.sh target/dist
 ```
 
 CI is one workflow, `.github/workflows/ci.yml`, for every PR and every push
@@ -360,10 +368,11 @@ baud-vt --features ghostty`: the server builds on libghostty-vt there too,
 with Zig 0.17.1 from ziglang.org. netsim runs on Linux only; its job also
 runs on server, proto, osc, auth, private-file, transport and vt changes, for
 the real server's sync gate. `dist` calls the reusable `dist.yml` on
-`packaging/linux/**`, `packaging/systemd/**` and the dist and release
-workflows: it builds the Linux dogfood artifacts for x86_64 and aarch64
-(each on its own native runner), smoke-tests the tarball, the deb on Ubuntu
-and the rpm in a Fedora container, and uploads them. `release.yml` runs on
+`packaging/linux/**`, `packaging/systemd/**`, `apps/linux/data/**` and the dist
+and release workflows: it builds the Linux dogfood artifacts, the app's
+included, for x86_64 and aarch64 (each on its own native runner), uploads
+them, and installs, upgrades and smoke-tests the packages in Ubuntu, Debian
+and Fedora containers. `release.yml` runs on
 a `server-v*` tag: `dist.yml` again, then keyless Sigstore signatures
 (cosign), `SHA256SUMS` and a GitHub prerelease (see
 `packaging/linux/README.md`).

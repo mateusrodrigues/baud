@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mateusrodrigues.Baud</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Baud</name>
+  <summary>Terminals that keep running</summary>
+  <developer id="io.github.mateusrodrigues">
+    <name>Mateus Rodrigues de Morais</name>
+  </developer>
+  <description>
+    <p>
+      Baud keeps your terminals alive in a server, and this app picks them up
+      where you left off, on this computer or another one you have paired with.
+      Close the window or lose the network, and your programs keep running.
+    </p>
+    <ul>
+      <li>Sessions, tabs and splits that outlive the window</li>
+      <li>Shows which program is working, done or waiting for you</li>
+      <li>Connects directly to paired computers, with keys</li>
+    </ul>
+    <p>It needs a Baud server to show: the baud package has one.</p>
+  </description>
+  <launchable type="desktop-id">io.github.mateusrodrigues.Baud.desktop</launchable>
+  <provides>
+    <binary>baud-gtk</binary>
+  </provides>
+  <url type="homepage">https://github.com/mateusrodrigues/baud</url>
+  <url type="bugtracker">https://github.com/mateusrodrigues/baud/issues</url>
+  <url type="vcs-browser">https://github.com/mateusrodrigues/baud</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A tab split into panes, next to the sessions</caption>
+      <image>https://raw.githubusercontent.com/mateusrodrigues/baud/main/docs/images/linux-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Finding a session</caption>
+      <image>https://raw.githubusercontent.com/mateusrodrigues/baud/main/docs/images/linux-picker-light.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+</component>

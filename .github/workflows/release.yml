@@ -1,9 +1,9 @@
 name: release
 
-# Dogfood prereleases of baud-server and the baud CLI for Linux, on a tag
+# Dogfood prereleases of baud-server, the baud CLI and the Linux app, on a tag
 # server-v<version> (the plan's per-artifact tags), such as
 # server-v0.1.0-dogfood.1. The part before any suffix must be the version in
-# crates/server/Cargo.toml and crates/cli/Cargo.toml.
+# the Cargo.toml of crates/server, crates/cli and apps/linux.
 #
 # dist.yml builds and smoke-tests the artifacts; this signs every one with
 # keyless Sigstore (cosign, through GitHub's OIDC token: no key or secret to
@@ -79,10 +79,11 @@ jobs:
         run: |
           identity="$SERVER_URL/$REPO/.github/workflows/release.yml@refs/tags/$TAG"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Dogfood build of baud-server and the baud CLI for Linux (x86_64 and aarch64), from $(echo "$GITHUB_SHA" | cut -c1-12). Not a stable release: expect breaking changes from one build to the next.
+          Dogfood build of Baud for Linux (x86_64 and aarch64): the server, the baud CLI and the app, from $(echo "$GITHUB_SHA" | cut -c1-12). Not a stable release: expect breaking changes from one build to the next.
 
           - \`baud-$VERSION-<arch>-unknown-linux-musl.tar.gz\`: static binaries (any distribution, no dependencies), the systemd user units and their README.
-          - \`.deb\` and \`.rpm\`: the same binaries in \`/usr/bin\` and the units in \`/usr/lib/systemd/user\`. Nothing is enabled on install.
+          - \`baud-gtk\`, as \`.deb\` and \`.rpm\`: the app, for Ubuntu 24.04, Debian 13, Fedora 40 and newer.
+          - \`baud\`, as \`.deb\` and \`.rpm\`: the same binaries as the tarball in \`/usr/bin\` and the units in \`/usr/lib/systemd/user\`. Nothing is enabled on install.
           - \`.cdx.json\`: a CycloneDX SBOM per binary. It lists every Rust crate linked in, but not ghostty's own Zig dependencies inside libghostty-vt.
           - \`SHA256SUMS\`, and a Sigstore bundle (\`.sigstore.json\`) for every file.
 
@@ -95,7 +96,7 @@ jobs:
             FILE
           \`\`\`
 
-          Or verify \`SHA256SUMS\` that way and check the rest against it with \`sha256sum -c --ignore-missing SHA256SUMS\`. Then install: \`sudo apt install ./baud_*.deb\`, or \`sudo dnf install ./baud-*.rpm\` (dnf warns that the rpm has no OpenPGP signature: the Sigstore bundle is its signature), or put the tarball's binaries on your PATH.
+          Or verify \`SHA256SUMS\` that way and check the rest against it with \`sha256sum -c --ignore-missing SHA256SUMS\`. Then install: \`sudo apt install ./baud_*.deb ./baud-gtk_*.deb\`, or \`sudo dnf install ./baud-[0-9]*.rpm ./baud-gtk-*.rpm\` (dnf warns that the rpm has no OpenPGP signature: the Sigstore bundle is its signature), or put the tarball's binaries on your PATH.
 
           Then start the server on demand for your user:
 

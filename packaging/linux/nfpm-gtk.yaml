@@ -1,0 +1,101 @@
+# deb and rpm packages of baud-gtk, the Linux app, built by nfpm from the
+# directory build-gtk.sh stages, which sets the same variables as for
+# nfpm.yaml; run it rather than nfpm.
+#
+# A package of its own, so that a server doesn't pull in GTK. The app can also
+# show only other computers' sessions, so it recommends baud, the server,
+# rather than require it.
+name: baud-gtk
+version: ${BAUD_VERSION}
+version_schema: semver
+release: "1"
+arch: ${BAUD_ARCH}
+platform: linux
+section: x11
+priority: optional
+maintainer: Mateus Rodrigues de Morais <mateus@mateus.tech>
+vendor: Baud
+homepage: https://github.com/mateusrodrigues/baud
+license: MIT
+description: |-
+  Terminal app for sessions that keep running
+  Baud's GTK 4 and libadwaita app. It shows the terminals that a Baud server
+  keeps alive, on this computer (the baud package) or on another one it has
+  paired with: sessions, tabs and splits, which program is waiting for you,
+  and everything still there after the window closes. Dogfood build: no
+  stable release yet.
+
+# What the binary links (build-gtk.sh checks the list), and a Vulkan driver,
+# which it draws with: Mesa's works without a GPU too. fontconfig and the
+# Vulkan loader are loaded at run time; GTK depends on both, but the app
+# doesn't count on that. GTK also loads the GLES library at run time, and ends
+# the app if it isn't there: Debian's GTK depends on it, Fedora's doesn't.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.39)
+      - libgcc-s1
+      - libgtk-4-1 (>= 4.14)
+      - libadwaita-1-0 (>= 1.5)
+      - libfontconfig1
+      - libvulkan1
+    recommends:
+      - baud
+      - mesa-vulkan-drivers | vulkan-icd
+  rpm:
+    depends:
+      - glibc >= 2.39
+      - libgcc
+      - gtk4 >= 4.14
+      - libadwaita >= 1.5
+      - fontconfig
+      - vulkan-loader
+      - libglvnd-gles
+    recommends:
+      - baud
+      - mesa-vulkan-drivers
+
+contents:
+  - src: baud-gtk
+    dst: /usr/bin/baud-gtk
+    file_info:
+      mode: 0755
+  # Named after the app's ID, which desktops match its windows and
+  # notifications with. Provisional, as the ID is (#172).
+  - src: io.github.mateusrodrigues.Baud.desktop
+    dst: /usr/share/applications/io.github.mateusrodrigues.Baud.desktop
+    file_info:
+      mode: 0644
+  - src: io.github.mateusrodrigues.Baud.metainfo.xml
+    dst: /usr/share/metainfo/io.github.mateusrodrigues.Baud.metainfo.xml
+    file_info:
+      mode: 0644
+  - src: io.github.mateusrodrigues.Baud.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.mateusrodrigues.Baud.svg
+    file_info:
+      mode: 0644
+  - src: io.github.mateusrodrigues.Baud-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/io.github.mateusrodrigues.Baud-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/baud-gtk/README.md
+    file_info:
+      mode: 0644
+  # As in nfpm.yaml.
+  - src: LICENSE
+    dst: /usr/share/doc/baud-gtk/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/baud-gtk/LICENSE
+    type: license
+    packager: rpm
+    file_info:
+      mode: 0644
+
+rpm:
+  group: Applications/System
+  summary: Terminal app for sessions that keep running
+  compression: zstd

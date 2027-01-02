@@ -1,11 +1,12 @@
 name: dist
 
 # Linux dogfood artifacts (packaging/linux/): static musl baud-server and
-# baud on libghostty-vt, deb and rpm packages and CycloneDX SBOMs, for
-# x86_64 and aarch64, each built natively on its own runner and
-# smoke-tested from the tarball, the installed deb (Ubuntu) and the
-# installed rpm (Fedora, in a container). Uploaded as the artifacts
-# dist-x86_64 and dist-aarch64.
+# baud, and the Linux app, baud-gtk, all on libghostty-vt, as deb and rpm
+# packages (and a tarball of the static ones) with CycloneDX SBOMs, for x86_64
+# and aarch64, each built natively on its own runner. The packages are then
+# installed, upgraded and smoke-tested in clean containers. Uploaded as the
+# artifacts dist-x86_64 and dist-aarch64, and dist-gtk-x86_64 and
+# dist-gtk-aarch64 for the app's.
 #
 # Reusable only: ci.yml calls it when packaging changes and on every push to
 # main (unsigned artifacts, kept 14 days), and release.yml on a server-v*
@@ -97,31 +98,100 @@ jobs:
           mkdir "$RUNNER_TEMP/tarball"
           tar -xzf target/dist/baud-*-"$TARGET".tar.gz -C "$RUNNER_TEMP/tarball"
           packaging/linux/smoke-test.sh "$RUNNER_TEMP"/tarball/baud-*
-      - name: Smoke-test the deb
-        run: |
-          sudo apt-get install -y ./target/dist/baud_*.deb
-          dpkg -L baud
-          packaging/linux/smoke-test.sh
-          sudo apt-get remove -y baud
-          test ! -e /usr/bin/baud-server
-      # Fedora's image is multi-arch, so this runs natively on both runners.
-      # The rpm has no dependencies, so no repository is needed. dnf
-      # installs a local package without an OpenPGP signature (with a
-      # warning); plain `rpm -i` refuses it on Fedora 45's rpm unless given
-      # --nosignature.
-      - name: Smoke-test the rpm
-        run: |
-          docker run --rm -v "$PWD:/src:ro" -w /src fedora:latest sh -ec '
-            cat /etc/fedora-release
-            dnf install -y --disablerepo="*" target/dist/baud-*.rpm
-            rpm -ql baud
-            packaging/linux/smoke-test.sh
-            rpm -e baud
-            test ! -e /usr/bin/baud-server
-          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}
           path: target/dist/
           if-no-files-found: error
           retention-days: 14
+
+  # On Ubuntu 24.04, whose GTK 4.14 and libadwaita 1.5 are the oldest the app
+  # runs with: it links the system's.
+  build-gtk:
+    name: build-gtk (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            nfpm_asset: Linux_x86_64
+            # From nfpm's checksums.txt for the release above.
+            nfpm_sha256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            nfpm_asset: Linux_arm64
+            nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev desktop-file-utils appstream
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      # As in ci.yml's ghostty jobs: use Zig's default global cache, which
+      # the cache step below saves.
+      - run: echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zig
+          key: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/vt/Cargo.toml') }}
+          restore-keys: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}-
+      # One of ghostty's Zig packages, so that no build depends on Codeberg.
+      - run: crates/vt/fetch-aro.sh
+      # Also caches ~/.cargo/bin, so the cargo installs below are skipped
+      # when the pinned versions are already there.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dist-gtk-${{ matrix.arch }}-${{ env.CARGO_CYCLONEDX }}
+      - run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX" --locked
+      - name: Install nfpm
+        env:
+          ASSET: nfpm_${{ env.NFPM }}_${{ matrix.nfpm_asset }}.tar.gz
+          SHA256: ${{ matrix.nfpm_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL -o "$RUNNER_TEMP/$ASSET" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM/$ASSET"
+          echo "$SHA256  $RUNNER_TEMP/$ASSET" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$ASSET" -C "$RUNNER_TEMP/bin" nfpm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build
+        env:
+          BAUD_VERSION: ${{ inputs.version }}
+        run: packaging/linux/build-gtk.sh "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-gtk-${{ matrix.arch }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # As a person installs them: the packages of both jobs together, on the
+  # distributions they are for, with nothing there but what the packages ask
+  # for. The apt ones also upgrade an older build.
+  install:
+    name: install (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: [build, build-gtk]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ['ubuntu:24.04', 'debian:13', 'fedora:latest']
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*${{ matrix.arch }}
+          merge-multiple: true
+          path: target/dist
+      - run: docker run --rm -v "$PWD:/src:ro" -w /src "${{ matrix.image }}" packaging/linux/install-test.sh target/dist
