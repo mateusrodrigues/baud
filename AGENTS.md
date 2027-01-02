@@ -162,8 +162,10 @@ Push relay and distro packaging live in separate repos.
   server and clients: mutual TLS 1.3 with RFC 7250 raw public keys on
   aws-lc-rs, the pinning verifiers (Ed25519 and P-256 only), the rustls
   configs (ALPN `baud/1`, no SNI), the signer adapter for `baud-auth`
-  keys, QUIC close codes, the resync request, the one thing QUIC 0-RTT may
-  carry (`resync`: its builder and the server's scanner), and the client
+  keys, QUIC close codes and a close that gets out of a full congestion
+  window (`close`; use it, not quinn's), the resync request, the one thing
+  QUIC 0-RTT may carry (`resync`: its builder and the server's scanner), and
+  the client
   `Connector` that rebuilds its config whenever a server's pins change,
   tries all of a server's addresses (`reach`, which pairing uses too) and
   sends early data only through `resync`, host key rotation

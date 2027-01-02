@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod close;
 pub mod pairing;
 mod reach;
 pub mod resync;
@@ -71,18 +72,12 @@ pub const DEFAULT_PORT: u16 = 19200;
 /// identity, so it never leaves the machine and is never checked.
 pub const SERVER_NAME: &str = "baud.invalid";
 
-/// QUIC application error codes a Baud server closes a connection with.
-/// The client reads them from `quinn::ConnectionError::ApplicationClosed`.
-pub mod close {
-    /// The connection is done (either side).
-    pub const NORMAL: u32 = 0;
-    /// The device's key isn't trusted: a resumed session of a device that
-    /// was revoked meanwhile, refused before any request.
-    pub const UNAUTHORIZED: u32 = 1;
-    /// The device was revoked, or its scope changed, while connected.
-    pub const REVOKED: u32 = 2;
-    /// The server is shutting down.
-    pub const SHUTDOWN: u32 = 3;
+/// The QUIC settings every Baud connection starts from, on both sides:
+/// quinn's defaults, and what [`close::connection`] needs.
+pub fn transport_config() -> quinn::TransportConfig {
+    let mut config = quinn::TransportConfig::default();
+    config.congestion_controller_factory(Arc::new(close::ClosableConfig::default()));
+    config
 }
 
 /// The crypto provider both sides use: aws-lc-rs, with its default key

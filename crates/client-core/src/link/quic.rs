@@ -243,7 +243,7 @@ impl QuicDialer {
             Ok(greeted) => greeted,
             Err(e) => {
                 let ended = connection.close_reason().map(|e| Ended::from(&e));
-                connection.close(close::NORMAL.into(), b"");
+                close::connection(&connection, close::NORMAL, b"");
                 return Err(refused(&self.name, e, ended));
             }
         };
@@ -266,7 +266,7 @@ impl QuicDialer {
         let stop = {
             let (connection, network) = (connection.clone(), Arc::clone(network));
             move || {
-                connection.close(close::NORMAL.into(), b"");
+                close::connection(&connection, close::NORMAL, b"");
                 // Its sockets are needed until then.
                 let _ = &network;
             }
@@ -559,7 +559,7 @@ impl Drop for QuicSink {
     /// A client that can't send any more is gone: says so, rather than leave
     /// the server to wait for it.
     fn drop(&mut self) {
-        self.connection.close(close::NORMAL.into(), b"");
+        close::connection(&self.connection, close::NORMAL, b"");
     }
 }
 

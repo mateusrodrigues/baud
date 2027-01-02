@@ -326,7 +326,7 @@ impl Connector {
         let tls =
             client_config(Arc::clone(&self.device), pins.clone()).map_err(|e| e.to_string())?;
         let mut config = quinn::ClientConfig::new(Arc::new(quic_client_crypto(tls)?));
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = crate::transport_config();
         transport.keep_alive_interval(Some(KEEP_ALIVE));
         transport.max_concurrent_uni_streams(MAX_PANE_STREAMS.into());
         config.transport_config(Arc::new(transport));

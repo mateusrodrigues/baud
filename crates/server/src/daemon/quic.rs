@@ -287,7 +287,7 @@ fn quic_config(tls: rustls::ServerConfig) -> Result<quinn::ServerConfig, String>
     let crypto =
         baud_transport::quic_server_crypto(tls).map_err(|e| format!("cannot set up QUIC: {e}"))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = baud_transport::transport_config();
     // The control stream, and one input stream at a time.
     transport.max_concurrent_bidi_streams(1u8.into());
     transport.max_concurrent_uni_streams(1u8.into());
@@ -406,8 +406,9 @@ impl Network {
         });
     }
 
-    /// Stops accepting and closes every connection's transport. Their
-    /// threads end on their own; the daemon joins them.
+    /// Stops accepting, and closes the connections that no thread serves:
+    /// those in their handshake, or pairing. The daemon has closed the rest
+    /// by now ([`close::connection`] says why not here).
     pub(super) fn stop_accepting(&self) {
         self.endpoint
             .close(close::SHUTDOWN.into(), b"the server is shutting down");
@@ -550,7 +551,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
                 {
                     count(&ctx.stats, &connection, remote, outcome(&connection));
                 }
-                connection.close(close::UNAUTHORIZED.into(), b"not authorized");
+                close::connection(&connection, close::UNAUTHORIZED, b"not authorized");
                 return;
             }
         }
@@ -587,7 +588,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
             Ok(t) => t,
             Err(why) => {
                 refused(&ctx, remote, &why);
-                connection.close(close::UNAUTHORIZED.into(), b"not authorized");
+                close::connection(&connection, close::UNAUTHORIZED, b"not authorized");
                 return;
             }
         },
@@ -628,7 +629,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
         .clone();
     let closer = {
         let c = connection.clone();
-        Box::new(move || c.close(close::SHUTDOWN.into(), b"the server is shutting down"))
+        Box::new(move || close::connection(&c, close::SHUTDOWN, b"the server is shutting down"))
     };
     let (handle, data) = (ctx.handle.clone(), Arc::clone(&ctx.data));
     let served = ctx.conns.spawn_with(closer, move || {
@@ -643,7 +644,7 @@ async fn handle(incoming: quinn::Incoming, ctx: Arc<Ctx>) {
             &tx,
             &data,
         );
-        connection.close(close::NORMAL.into(), b"");
+        close::connection(&connection, close::NORMAL, b"");
         drop(registration);
     });
     if let Err(e) = served {
@@ -710,7 +711,7 @@ async fn enroll_on(
             "pairing connection from {remote} sent no request in time"
         )),
     }
-    connection.close(close::NORMAL.into(), b"");
+    close::connection(&connection, close::NORMAL, b"");
 }
 
 /// Reads a line of at most [`MAX_LINE`] bytes, or what comes before the
@@ -859,7 +860,7 @@ fn recheck(connection: &quinn::Connection, ctx: &Ctx) -> Result<Trusted, String>
             // First, so the connection thread handles nothing more it has
             // queued, then the transport.
             cutoff.cut();
-            c.close(close::REVOKED.into(), b"device no longer trusted");
+            close::connection(&c, close::REVOKED, b"device no longer trusted");
         })
     });
     if !registration.recheck() {
@@ -1057,7 +1058,7 @@ fn serve(
             let retired = Arc::new(Mutex::new(Vec::new()));
             let close = {
                 let connection = connection.clone();
-                move || connection.close(close::NORMAL.into(), b"")
+                move || close::connection(&connection, close::NORMAL, b"")
             };
             Ok(FramesIo {
                 source: Box::new(QuicSource(frames_rx)),
