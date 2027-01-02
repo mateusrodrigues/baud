@@ -13,10 +13,16 @@ use gtk::{pango, prelude::*};
 /// wlroots (Sway and others) announce the focus only to text inputs that
 /// exist when it moves, so the input method would stay off until the person
 /// left the window and came back.
+///
+/// GTK learns what the compositor offers from its answer, and until then
+/// its Wayland context ignores losing the focus: GTK would go on using this
+/// one after it is freed, and crash when the window gets the focus. So this
+/// waits for the answer in between.
 pub fn prepare(window: &impl IsA<gtk::Widget>) {
     let im = gtk::IMMulticontext::new();
     im.set_client_widget(Some(window));
     im.focus_in();
+    window.display().sync();
     im.focus_out();
     im.set_client_widget(gtk::Widget::NONE);
 }

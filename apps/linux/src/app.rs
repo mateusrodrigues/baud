@@ -867,7 +867,11 @@ impl AppWindow {
             .application(&app.app)
             .title("Baud")
             .build();
-        compose::prepare(&window);
+        // GTK keeps what this sets up for the display. Again, it would take
+        // the input method from the window that has the focus.
+        if app.windows().is_empty() {
+            compose::prepare(&window);
+        }
         match Self::build(app, &window, options) {
             Ok(win) => {
                 let first = app.windows().is_empty();
